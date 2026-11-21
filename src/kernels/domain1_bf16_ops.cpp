@@ -1,0 +1,813 @@
+#include "aurex/ops.hpp"
+#include "internal/kernel_registry.hpp"
+
+#include <sycl/ext/oneapi/group_local_memory.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+
+namespace aurex {
+
+namespace {
+
+// --- bf16 RMSNorm (WG=64, SG=16 -> 4 sub-groups, vec<bf16, 8> coalesced path + odd fallback) ---
+struct RmsNormBf16Kernel {
+    const bf16* x;
+    const bf16* weight;
+    bf16* out;
+    int cols;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[4]>(grp);
+        const int row = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        const bf16* x_row = x + static_cast<size_t>(row) * cols;
+        bf16* o_row = out + static_cast<size_t>(row) * cols;
+
+        float sum_sq = 0.0f;
+        if ((cols & 7) == 0) {
+            const int nvec = cols / 8;
+            const auto* xv = reinterpret_cast<const sycl::vec<bf16, 8>*>(x_row);
+            for (int v = lid; v < nvec; v += 64) {
+                sycl::vec<float, 8> d = xv[v].template convert<float>();
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sum_sq = sycl::fma(d[i], d[i], sum_sq);
+            }
+        } else {
+            for (int c = lid; c < cols; c += 64) {
+                const float v = static_cast<float>(x_row[c]);
+                sum_sq = sycl::fma(v, v, sum_sq);
+            }
+        }
+
+        const float sg_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+        if (lane == 0) (*smem)[sg_id] = sg_sum;
+        sycl::group_barrier(grp);
+
+        if (sg_id == 0) {
+            const float val = (lane < 4) ? (*smem)[lane] : 0.0f;
+            const float tot = sycl::reduce_over_group(sg, val, sycl::plus<float>{});
+            if (lane == 0) (*smem)[0] = sycl::rsqrt(tot / static_cast<float>(cols) + eps);
+        }
+        sycl::group_barrier(grp);
+        const float inv_rms = (*smem)[0];
+
+        if ((cols & 7) == 0) {
+            const int nvec = cols / 8;
+            const auto* xv = reinterpret_cast<const sycl::vec<bf16, 8>*>(x_row);
+            const auto* wv = reinterpret_cast<const sycl::vec<bf16, 8>*>(weight);
+            auto* ov = reinterpret_cast<sycl::vec<bf16, 8>*>(o_row);
+            for (int v = lid; v < nvec; v += 64) {
+                sycl::vec<float, 8> d = xv[v].template convert<float>();
+                sycl::vec<float, 8> w = wv[v].template convert<float>();
+                ov[v] = (d * inv_rms * w).template convert<bf16>();
+            }
+        } else {
+            for (int c = lid; c < cols; c += 64) {
+                const float v = static_cast<float>(x_row[c]);
+                const float w = static_cast<float>(weight[c]);
+                o_row[c] = bf16(v * inv_rms * w);
+            }
+        }
+    }
+};
+
+// --- bf16 Fused ResidualAdd + RMSNorm (supports y_sum_out == x in-place Aila semantics) ---
+struct FusedAddRmsNormBf16Kernel {
+    const bf16* x;
+    const bf16* residual;
+    const bf16* weight;
+    bf16* y_sum_out;
+    bf16* norm_out;
+    int cols;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[4]>(grp);
+        const int row = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        const size_t base = static_cast<size_t>(row) * cols;
+        const bf16* x_row = x + base;
+        const bf16* r_row = residual + base;
+        bf16* y_row = y_sum_out + base;
+        bf16* n_row = norm_out + base;
+
+        float sum_sq = 0.0f;
+        if ((cols & 7) == 0) {
+            const int nvec = cols / 8;
+            const auto* xv = reinterpret_cast<const sycl::vec<bf16, 8>*>(x_row);
+            const auto* rv = reinterpret_cast<const sycl::vec<bf16, 8>*>(r_row);
+            auto* yv = reinterpret_cast<sycl::vec<bf16, 8>*>(y_row);
+            for (int v = lid; v < nvec; v += 64) {
+                sycl::vec<float, 8> s =
+                    xv[v].template convert<float>() + rv[v].template convert<float>();
+                yv[v] = s.template convert<bf16>();
+                // Aila semantics: sum_sq uses f32 sum before rounding (or matching y_row).
+#pragma unroll
+                for (int i = 0; i < 8; ++i) sum_sq = sycl::fma(s[i], s[i], sum_sq);
+            }
+        } else {
+            for (int c = lid; c < cols; c += 64) {
+                const float s = static_cast<float>(x_row[c]) + static_cast<float>(r_row[c]);
+                y_row[c] = bf16(s);
+                sum_sq = sycl::fma(s, s, sum_sq);
+            }
+        }
+
+        const float sg_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>{});
+        if (lane == 0) (*smem)[sg_id] = sg_sum;
+        sycl::group_barrier(grp);
+
+        if (sg_id == 0) {
+            const float val = (lane < 4) ? (*smem)[lane] : 0.0f;
+            const float tot = sycl::reduce_over_group(sg, val, sycl::plus<float>{});
+            if (lane == 0) (*smem)[0] = sycl::rsqrt(tot / static_cast<float>(cols) + eps);
+        }
+        sycl::group_barrier(grp);
+        const float inv_rms = (*smem)[0];
+
+        if ((cols & 7) == 0) {
+            const int nvec = cols / 8;
+            const auto* yv = reinterpret_cast<const sycl::vec<bf16, 8>*>(y_row);
+            const auto* wv = reinterpret_cast<const sycl::vec<bf16, 8>*>(weight);
+            auto* nv = reinterpret_cast<sycl::vec<bf16, 8>*>(n_row);
+            for (int v = lid; v < nvec; v += 64) {
+                sycl::vec<float, 8> y = yv[v].template convert<float>();
+                sycl::vec<float, 8> w = wv[v].template convert<float>();
+                nv[v] = (y * inv_rms * w).template convert<bf16>();
+            }
+        } else {
+            for (int c = lid; c < cols; c += 64) {
+                const float y = static_cast<float>(y_row[c]);
+                const float w = static_cast<float>(weight[c]);
+                n_row[c] = bf16(y * inv_rms * w);
+            }
+        }
+    }
+};
+
+// --- bf16 RoPE in-place (Aila half-rotation: i0 = d, i1 = d + rotary_dim/2) ---
+struct RopeBf16QKKernel {
+    bf16* q;
+    bf16* k;
+    int seq_len;
+    int num_heads_q;
+    int num_heads_kv;
+    int head_dim;
+    int rotary_dim;
+    int start_pos;
+    float theta;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int half_rot = rotary_dim / 2;
+        const int total_heads = num_heads_q + num_heads_kv;
+        const int total_pairs = seq_len * total_heads * half_rot;
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total_pairs) return;
+
+        const int d = idx % half_rot;
+        const int tmp = idx / half_rot;
+        const int h_all = tmp % total_heads;
+        const int s = tmp / total_heads;
+
+        const float pos = static_cast<float>(start_pos + s);
+        const float exp_arg = (2.0f * static_cast<float>(d)) / static_cast<float>(rotary_dim);
+        const float freq = 1.0f / sycl::pow(theta, exp_arg);
+        const float angle = pos * freq;
+        const float c = sycl::cos(angle);
+        const float sn = sycl::sin(angle);
+
+        bf16* ptr = nullptr;
+        if (h_all < num_heads_q) {
+            ptr = q + (static_cast<size_t>(s) * num_heads_q + h_all) * head_dim;
+        } else {
+            const int hk = h_all - num_heads_q;
+            ptr = k + (static_cast<size_t>(s) * num_heads_kv + hk) * head_dim;
+        }
+        const float x0 = static_cast<float>(ptr[d]);
+        const float x1 = static_cast<float>(ptr[d + half_rot]);
+        ptr[d] = bf16(x0 * c - x1 * sn);
+        ptr[d + half_rot] = bf16(x1 * c + x0 * sn);
+    }
+};
+
+struct RopeBf16QOnlyKernel {
+    bf16* q;
+    int seq_len;
+    int num_heads_q;
+    int head_dim;
+    int rotary_dim;
+    int start_pos;
+    float theta;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int half_rot = rotary_dim / 2;
+        const int total_pairs = seq_len * num_heads_q * half_rot;
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total_pairs) return;
+
+        const int d = idx % half_rot;
+        const int tmp = idx / half_rot;
+        const int h = tmp % num_heads_q;
+        const int s = tmp / num_heads_q;
+
+        const float pos = static_cast<float>(start_pos + s);
+        const float exp_arg = (2.0f * static_cast<float>(d)) / static_cast<float>(rotary_dim);
+        const float angle = pos / sycl::pow(theta, exp_arg);
+        const float c = sycl::cos(angle);
+        const float sn = sycl::sin(angle);
+
+        bf16* ptr = q + (static_cast<size_t>(s) * num_heads_q + h) * head_dim;
+        const float x0 = static_cast<float>(ptr[d]);
+        const float x1 = static_cast<float>(ptr[d + half_rot]);
+        ptr[d] = bf16(x0 * c - x1 * sn);
+        ptr[d + half_rot] = bf16(x1 * c + x0 * sn);
+    }
+};
+
+// --- bf16 GEMV (Y[rows, M] = X[rows, K] @ W[M, K]^T, SG=16, WG=256 -> 16 rows/WG) ---
+// Templated over Rows (1..4) for weight reuse in decode & MTP speculative verification.
+template <int StaticRows>
+struct GemvBf16Kernel {
+    const bf16* W;
+    const bf16* X;
+    bf16* Y;
+    int M;
+    int K;
+    int rows;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int m = static_cast<int>(it.get_group(0)) * 16 + sg_id;
+        if (m >= M) return;
+
+        const bf16* w_row = W + static_cast<size_t>(m) * K;
+
+        if constexpr (StaticRows > 0) {
+            // Keep `rows` live in ABI (equals StaticRows) via harmless check.
+            const int active_rows = (rows > 0) ? StaticRows : 0;
+            float acc[StaticRows];
+#pragma unroll
+            for (int r = 0; r < StaticRows; ++r) acc[r] = 0.0f;
+
+            if ((K & 7) == 0) {
+                const int nvec = K / 8;
+                const auto* wv = reinterpret_cast<const sycl::vec<bf16, 8>*>(w_row);
+                for (int v = lane; v < nvec; v += 16) {
+                    const sycl::vec<float, 8> wf = wv[v].template convert<float>();
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        const auto* xv =
+                            reinterpret_cast<const sycl::vec<bf16, 8>*>(X + static_cast<size_t>(r) * K);
+                        const sycl::vec<float, 8> xf = xv[v].template convert<float>();
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[r] = sycl::fma(wf[i], xf[i], acc[r]);
+                    }
+                }
+            } else {
+                for (int k = lane; k < K; k += 16) {
+                    const float wf = static_cast<float>(w_row[k]);
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        acc[r] = sycl::fma(wf, static_cast<float>(X[static_cast<size_t>(r) * K + k]),
+                                           acc[r]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < StaticRows; ++r) {
+                const float sum = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>{});
+                if (lane == 0 && r < active_rows) {
+                    Y[static_cast<size_t>(r) * M + m] = bf16(sum);
+                }
+            }
+        } else {
+            for (int r = 0; r < rows; ++r) {
+                const bf16* x_row = X + static_cast<size_t>(r) * K;
+                float acc = 0.0f;
+                if ((K & 7) == 0) {
+                    const int nvec = K / 8;
+                    const auto* wv = reinterpret_cast<const sycl::vec<bf16, 8>*>(w_row);
+                    const auto* xv = reinterpret_cast<const sycl::vec<bf16, 8>*>(x_row);
+                    for (int v = lane; v < nvec; v += 16) {
+                        const sycl::vec<float, 8> wf = wv[v].template convert<float>();
+                        const sycl::vec<float, 8> xf = xv[v].template convert<float>();
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc = sycl::fma(wf[i], xf[i], acc);
+                    }
+                } else {
+                    for (int k = lane; k < K; k += 16) {
+                        acc = sycl::fma(static_cast<float>(w_row[k]), static_cast<float>(x_row[k]),
+                                        acc);
+                    }
+                }
+                const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>{});
+                if (lane == 0) Y[static_cast<size_t>(r) * M + m] = bf16(sum);
+            }
+        }
+    }
+};
+
+// --- Additional Elementwise Ops (for Graph / Tier-3 Fusion Baselines) ---
+struct MulBf16Kernel {
+    const bf16* a;
+    const bf16* b;
+    bf16* out;
+    int total;
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total) return;
+        out[idx] = bf16(static_cast<float>(a[idx]) * static_cast<float>(b[idx]));
+    }
+};
+
+struct MulF32Kernel {
+    const float* a;
+    const float* b;
+    float* out;
+    int total;
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total) return;
+        out[idx] = a[idx] * b[idx];
+    }
+};
+
+struct BiasAddF32Kernel {
+    const float* x;
+    const float* bias;
+    float* out;
+    int total;
+    int cols;
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total) return;
+        out[idx] = x[idx] + bias[idx % cols];
+    }
+};
+
+struct SiLUF32Kernel {
+    const float* x;
+    float* out;
+    int total;
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total) return;
+        const float v = x[idx];
+        out[idx] = v / (1.0f + sycl::exp(-v));
+    }
+};
+
+struct GELUF32Kernel {
+    const float* x;
+    float* out;
+    int total;
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total) return;
+        const float v = x[idx];
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        const float inner = kSqrt2OverPi * (v + 0.044715f * v * v * v);
+        out[idx] = 0.5f * v * (1.0f + sycl::tanh(inner));
+    }
+};
+
+struct ScaleF32Kernel {
+    const float* x;
+    float* out;
+    int total;
+    float alpha;
+    float beta;
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total) return;
+        out[idx] = x[idx] * alpha + beta;
+    }
+};
+
+template <int StaticRows>
+std::string append_gemv_bf16_impl(Context& ctx, ze_command_list_handle_t cmd_list,
+                                  const TensorView& W_nk, const TensorView& x,
+                                  const TensorView& y, int rows) {
+    const bf16* wp = W_nk.ptr<bf16>();
+    const bf16* xp = x.ptr<bf16>();
+    bf16* yp = y.ptr<bf16>();
+    const int M = static_cast<int>(W_nk.shape[0]);
+    const int K = static_cast<int>(W_nk.shape[1]);
+    const std::string key = "gemv_bf16_r" + std::to_string(StaticRows);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<GemvBf16Kernel<StaticRows>>(ctx, key, 6).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "gemv_bf16 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(xp), &xp), "gemv_bf16 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(yp), &yp), "gemv_bf16 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(M), &M), "gemv_bf16 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "gemv_bf16 arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(rows), &rows), "gemv_bf16 arg5");
+    const uint32_t wgs = static_cast<uint32_t>((M + 15) / 16);
+    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(gemv_bf16)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(gemv_bf16)");
+    return key;
+}
+
+} // namespace
+
+void rmsnorm_bf16(Context& ctx, const TensorView& x, const TensorView& weight,
+                  const TensorView& out, float eps) {
+    if (!x.valid() || !weight.valid() || !out.valid() || x.ndim != 2 || out.ndim != 2 ||
+        x.dtype != DType::BF16 || weight.dtype != DType::BF16 || out.dtype != DType::BF16) {
+        throw AurexException("rmsnorm_bf16 requires valid 2D BF16 x, out and 1D BF16 weight");
+    }
+    const int rows = static_cast<int>(x.shape[0]);
+    const int cols = static_cast<int>(x.shape[1]);
+    constexpr int wg = 64;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * wg), sycl::range<1>(wg)),
+        RmsNormBf16Kernel{x.ptr<bf16>(), weight.ptr<bf16>(), out.ptr<bf16>(), cols, eps});
+}
+
+void fused_add_rmsnorm_bf16(Context& ctx, const TensorView& x,
+                            const TensorView& residual, const TensorView& weight,
+                            const TensorView& y_sum_out, const TensorView& norm_out,
+                            float eps) {
+    if (!x.valid() || !residual.valid() || !weight.valid() ||
+        !y_sum_out.valid() || !norm_out.valid() || x.dtype != DType::BF16) {
+        throw AurexException("fused_add_rmsnorm_bf16 invalid tensor arguments");
+    }
+    const int rows = static_cast<int>(x.shape[0]);
+    const int cols = static_cast<int>(x.shape[1]);
+    constexpr int wg = 64;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * wg), sycl::range<1>(wg)),
+        FusedAddRmsNormBf16Kernel{x.ptr<bf16>(), residual.ptr<bf16>(), weight.ptr<bf16>(),
+                                  y_sum_out.ptr<bf16>(), norm_out.ptr<bf16>(), cols, eps});
+}
+
+void rope_bf16(Context& ctx, const TensorView& q, const TensorView* k,
+               int num_heads_q, int num_heads_kv,
+               int head_dim, int rotary_dim, int start_pos, float theta) {
+    if (!q.valid() || q.dtype != DType::BF16 || num_heads_q <= 0 ||
+        head_dim <= 0 || rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim) {
+        throw AurexException("rope_bf16 invalid arguments");
+    }
+    const int seq_len = static_cast<int>(q.shape[0]);
+    const int half_rot = rotary_dim / 2;
+    constexpr int wg = 256;
+    if (k && k->valid() && num_heads_kv > 0) {
+        const int total = seq_len * (num_heads_q + num_heads_kv) * half_rot;
+        const int wgs = (total + wg - 1) / wg;
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+            RopeBf16QKKernel{q.ptr<bf16>(), k->ptr<bf16>(), seq_len, num_heads_q,
+                             num_heads_kv, head_dim, rotary_dim, start_pos, theta});
+    } else {
+        const int total = seq_len * num_heads_q * half_rot;
+        const int wgs = (total + wg - 1) / wg;
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+            RopeBf16QOnlyKernel{q.ptr<bf16>(), seq_len, num_heads_q, head_dim,
+                                rotary_dim, start_pos, theta});
+    }
+}
+
+void gemv_bf16(Context& ctx, const TensorView& W_nk, const TensorView& x,
+               const TensorView& y) {
+    if (!W_nk.valid() || !x.valid() || !y.valid() || W_nk.ndim != 2 ||
+        W_nk.dtype != DType::BF16 || x.dtype != DType::BF16 || y.dtype != DType::BF16) {
+        throw AurexException("gemv_bf16 requires valid BF16 W[M,K], x, y");
+    }
+    const int M = static_cast<int>(W_nk.shape[0]);
+    const int K = static_cast<int>(W_nk.shape[1]);
+    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    constexpr int wg = 256;
+    const int wgs = (M + 15) / 16;
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg));
+    if (rows == 1) {
+        ctx.sycl_queue().parallel_for(
+            ndr, GemvBf16Kernel<1>{W_nk.ptr<bf16>(), x.ptr<bf16>(), y.ptr<bf16>(), M, K, 1});
+    } else if (rows == 2) {
+        ctx.sycl_queue().parallel_for(
+            ndr, GemvBf16Kernel<2>{W_nk.ptr<bf16>(), x.ptr<bf16>(), y.ptr<bf16>(), M, K, 2});
+    } else if (rows == 4) {
+        ctx.sycl_queue().parallel_for(
+            ndr, GemvBf16Kernel<4>{W_nk.ptr<bf16>(), x.ptr<bf16>(), y.ptr<bf16>(), M, K, 4});
+    } else {
+        ctx.sycl_queue().parallel_for(
+            ndr, GemvBf16Kernel<0>{W_nk.ptr<bf16>(), x.ptr<bf16>(), y.ptr<bf16>(), M, K, rows});
+    }
+}
+
+void mul_bf16(Context& ctx, const TensorView& a, const TensorView& b, const TensorView& out) {
+    const int total = static_cast<int>(a.numel());
+    constexpr int wg = 256;
+    const int wgs = (total + wg - 1) / wg;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+        MulBf16Kernel{a.ptr<bf16>(), b.ptr<bf16>(), out.ptr<bf16>(), total});
+}
+
+void mul_f32(Context& ctx, const TensorView& a, const TensorView& b, const TensorView& out) {
+    const int total = static_cast<int>(a.numel());
+    constexpr int wg = 256;
+    const int wgs = (total + wg - 1) / wg;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+        MulF32Kernel{a.ptr<float>(), b.ptr<float>(), out.ptr<float>(), total});
+}
+
+void bias_add_f32(Context& ctx, const TensorView& x, const TensorView& bias, const TensorView& out) {
+    const int total = static_cast<int>(x.numel());
+    const int cols = static_cast<int>(x.shape[1]);
+    constexpr int wg = 256;
+    const int wgs = (total + wg - 1) / wg;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+        BiasAddF32Kernel{x.ptr<float>(), bias.ptr<float>(), out.ptr<float>(), total, cols});
+}
+
+void silu_f32(Context& ctx, const TensorView& x, const TensorView& out) {
+    const int total = static_cast<int>(x.numel());
+    constexpr int wg = 256;
+    const int wgs = (total + wg - 1) / wg;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+        SiLUF32Kernel{x.ptr<float>(), out.ptr<float>(), total});
+}
+
+void gelu_f32(Context& ctx, const TensorView& x, const TensorView& out) {
+    const int total = static_cast<int>(x.numel());
+    constexpr int wg = 256;
+    const int wgs = (total + wg - 1) / wg;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+        GELUF32Kernel{x.ptr<float>(), out.ptr<float>(), total});
+}
+
+void scale_f32(Context& ctx, const TensorView& x, float alpha, float beta, const TensorView& out) {
+    const int total = static_cast<int>(x.numel());
+    constexpr int wg = 256;
+    const int wgs = (total + wg - 1) / wg;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+        ScaleF32Kernel{x.ptr<float>(), out.ptr<float>(), total, alpha, beta});
+}
+
+namespace detail {
+
+std::string append_rmsnorm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                   const TensorView& x, const TensorView& weight,
+                                   const TensorView& out, float eps) {
+    const bf16* xp = x.ptr<bf16>();
+    const bf16* wp = weight.ptr<bf16>();
+    bf16* op = out.ptr<bf16>();
+    const int rows = static_cast<int>(x.shape[0]);
+    const int cols = static_cast<int>(x.shape[1]);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<RmsNormBf16Kernel>(ctx, "rmsnorm_bf16", 5).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "rms_bf16 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "rms_bf16 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "rms_bf16 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cols), &cols), "rms_bf16 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(eps), &eps), "rms_bf16 arg4");
+    ze_check(zeKernelSetGroupSize(zk, 64, 1, 1), "setGroupSize(rmsnorm_bf16)");
+    ze_group_count_t d{static_cast<uint32_t>(rows), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(rmsnorm_bf16)");
+    return "rmsnorm_bf16";
+}
+
+std::string append_fused_add_rmsnorm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                             const TensorView& x,
+                                             const TensorView& residual,
+                                             const TensorView& weight,
+                                             const TensorView& y_sum_out,
+                                             const TensorView& norm_out,
+                                             float eps) {
+    const bf16* xp = x.ptr<bf16>();
+    const bf16* rp = residual.ptr<bf16>();
+    const bf16* wp = weight.ptr<bf16>();
+    bf16* yp = y_sum_out.ptr<bf16>();
+    bf16* np = norm_out.ptr<bf16>();
+    const int rows = static_cast<int>(x.shape[0]);
+    const int cols = static_cast<int>(x.shape[1]);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<FusedAddRmsNormBf16Kernel>(ctx, "fused_add_rmsnorm_bf16", 7)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "frms_bf16 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(rp), &rp), "frms_bf16 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wp), &wp), "frms_bf16 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(yp), &yp), "frms_bf16 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(np), &np), "frms_bf16 arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(cols), &cols), "frms_bf16 arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(eps), &eps), "frms_bf16 arg6");
+    ze_check(zeKernelSetGroupSize(zk, 64, 1, 1), "setGroupSize(fused_add_rmsnorm_bf16)");
+    ze_group_count_t d{static_cast<uint32_t>(rows), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(fused_add_rmsnorm_bf16)");
+    return "fused_add_rmsnorm_bf16";
+}
+
+std::string append_rope_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& q, const TensorView* k,
+                                int num_heads_q, int num_heads_kv,
+                                int head_dim, int rotary_dim,
+                                int start_pos, float theta) {
+    bf16* qp = q.ptr<bf16>();
+    const int seq_len = static_cast<int>(q.shape[0]);
+    const int half_rot = rotary_dim / 2;
+    constexpr uint32_t wg = 256;
+    if (k && k->valid() && num_heads_kv > 0) {
+        bf16* kp = k->ptr<bf16>();
+        ze_kernel_handle_t zk =
+            ctx.kernel_registry().get_or_load<RopeBf16QKKernel>(ctx, "rope_bf16_qk", 9).ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "rope arg0");
+        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "rope arg1");
+        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(seq_len), &seq_len), "rope arg2");
+        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(num_heads_q), &num_heads_q), "rope arg3");
+        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads_kv), &num_heads_kv), "rope arg4");
+        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(head_dim), &head_dim), "rope arg5");
+        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(rotary_dim), &rotary_dim), "rope arg6");
+        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(start_pos), &start_pos), "rope arg7");
+        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(theta), &theta), "rope arg8");
+        const uint32_t total = static_cast<uint32_t>(seq_len * (num_heads_q + num_heads_kv) * half_rot);
+        const uint32_t wgs = (total + wg - 1) / wg;
+        ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(rope_qk)");
+        ze_group_count_t d{wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+                 "append(rope_qk)");
+        return "rope_bf16_qk";
+    }
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<RopeBf16QOnlyKernel>(ctx, "rope_bf16_q", 7).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "rope_q arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(seq_len), &seq_len), "rope_q arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(num_heads_q), &num_heads_q), "rope_q arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(head_dim), &head_dim), "rope_q arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rotary_dim), &rotary_dim), "rope_q arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(start_pos), &start_pos), "rope_q arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(theta), &theta), "rope_q arg6");
+    const uint32_t total = static_cast<uint32_t>(seq_len * num_heads_q * half_rot);
+    const uint32_t wgs = (total + wg - 1) / wg;
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(rope_q)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(rope_q)");
+    return "rope_bf16_q";
+}
+
+std::string append_gemv_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& W_nk, const TensorView& x,
+                                const TensorView& y) {
+    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    if (rows == 1) return append_gemv_bf16_impl<1>(ctx, cmd_list, W_nk, x, y, 1);
+    if (rows == 2) return append_gemv_bf16_impl<2>(ctx, cmd_list, W_nk, x, y, 2);
+    if (rows == 4) return append_gemv_bf16_impl<4>(ctx, cmd_list, W_nk, x, y, 4);
+    return append_gemv_bf16_impl<0>(ctx, cmd_list, W_nk, x, y, rows);
+}
+
+std::string append_mul_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                               const TensorView& a, const TensorView& b,
+                               const TensorView& out) {
+    const bf16* ap = a.ptr<bf16>();
+    const bf16* bp = b.ptr<bf16>();
+    bf16* op = out.ptr<bf16>();
+    const int total = static_cast<int>(a.numel());
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<MulBf16Kernel>(ctx, "mul_bf16", 4).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mul_bf16 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "mul_bf16 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "mul_bf16 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "mul_bf16 arg3");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(mul_bf16)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(mul_bf16)");
+    return "mul_bf16";
+}
+
+std::string append_mul_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                              const TensorView& a, const TensorView& b,
+                              const TensorView& out) {
+    const float* ap = a.ptr<float>();
+    const float* bp = b.ptr<float>();
+    float* op = out.ptr<float>();
+    const int total = static_cast<int>(a.numel());
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<MulF32Kernel>(ctx, "mul_f32", 4).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mul_f32 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "mul_f32 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "mul_f32 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "mul_f32 arg3");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(mul_f32)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(mul_f32)");
+    return "mul_f32";
+}
+
+std::string append_bias_add_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                   const TensorView& x, const TensorView& bias,
+                                   const TensorView& out) {
+    const float* xp = x.ptr<float>();
+    const float* bp = bias.ptr<float>();
+    float* op = out.ptr<float>();
+    const int total = static_cast<int>(x.numel());
+    const int cols = static_cast<int>(x.shape[1]);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<BiasAddF32Kernel>(ctx, "bias_add_f32", 5).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "bias_f32 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "bias_f32 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "bias_f32 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "bias_f32 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cols), &cols), "bias_f32 arg4");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(bias_f32)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(bias_f32)");
+    return "bias_add_f32";
+}
+
+std::string append_silu_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                               const TensorView& x, const TensorView& out) {
+    const float* xp = x.ptr<float>();
+    float* op = out.ptr<float>();
+    const int total = static_cast<int>(x.numel());
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<SiLUF32Kernel>(ctx, "silu_f32", 3).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "silu_f32 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "silu_f32 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "silu_f32 arg2");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(silu_f32)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(silu_f32)");
+    return "silu_f32";
+}
+
+std::string append_gelu_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                               const TensorView& x, const TensorView& out) {
+    const float* xp = x.ptr<float>();
+    float* op = out.ptr<float>();
+    const int total = static_cast<int>(x.numel());
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<GELUF32Kernel>(ctx, "gelu_f32", 3).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "gelu_f32 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "gelu_f32 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "gelu_f32 arg2");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(gelu_f32)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(gelu_f32)");
+    return "gelu_f32";
+}
+
+std::string append_scale_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& x, float alpha, float beta,
+                                const TensorView& out) {
+    const float* xp = x.ptr<float>();
+    float* op = out.ptr<float>();
+    const int total = static_cast<int>(x.numel());
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<ScaleF32Kernel>(ctx, "scale_f32", 5).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "scale_f32 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "scale_f32 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "scale_f32 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(alpha), &alpha), "scale_f32 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(beta), &beta), "scale_f32 arg4");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(scale_f32)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(scale_f32)");
+    return "scale_f32";
+}
+
+} // namespace detail
+} // namespace aurex

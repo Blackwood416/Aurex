@@ -21,6 +21,7 @@ enum class DType : uint8_t {
     I8 = 2,
     I32 = 3,
     U32 = 4,
+    U8 = 5,
 };
 
 inline constexpr size_t dtype_size(DType dt) noexcept {
@@ -30,6 +31,7 @@ inline constexpr size_t dtype_size(DType dt) noexcept {
         case DType::I8: return 1;
         case DType::I32: return 4;
         case DType::U32: return 4;
+        case DType::U8: return 1;
     }
     return 0;
 }
@@ -41,9 +43,35 @@ inline constexpr const char* dtype_name(DType dt) noexcept {
         case DType::I8: return "i8";
         case DType::I32: return "i32";
         case DType::U32: return "u32";
+        case DType::U8: return "u8";
     }
     return "unknown";
 }
+
+enum class QuantKind : uint8_t {
+    NF4 = 0,      // bitsandbytes / Aila standard NF4 (high nibble = even, low nibble = odd)
+    INT4Sym = 1,  // Symmetric signed INT4 in [-8, 7] stored as (q + 8) nibble (high=even, low=odd)
+};
+
+// Standard bitsandbytes / Aila 16-entry NF4 lookup table (bit-exact with Aila kDefaultNf4QuantMap).
+inline constexpr std::array<float, 16> kDefaultNf4QuantMap = {
+    -1.0f,
+    -0.6961928009986877f,
+    -0.5250730514526367f,
+    -0.39491748809814453f,
+    -0.28444138169288635f,
+    -0.18477343022823334f,
+    -0.09105003625154495f,
+    0.0f,
+    0.07958029955625534f,
+    0.16093020141124725f,
+    0.24611230194568634f,
+    0.33791524171829224f,
+    0.4407079219818115f,
+    0.5626170039176941f,
+    0.7229568362236023f,
+    1.0f,
+};
 
 enum class BLayout : uint8_t {
     RowMajor = 0,   // Standard B[K, N] row-major (zero prepack)
@@ -111,6 +139,26 @@ struct TensorView {
         v.ndim = 2;
         v.dtype = dt;
         v.layout = lay;
+        return v;
+    }
+
+    static TensorView make_3d(void* ptr, int64_t d0, int64_t d1, int64_t d2,
+                              DType dt) noexcept {
+        TensorView v;
+        v.data = ptr;
+        v.shape = {d0, d1, d2, 1};
+        v.ndim = 3;
+        v.dtype = dt;
+        return v;
+    }
+
+    static TensorView make_4d(void* ptr, int64_t d0, int64_t d1, int64_t d2,
+                              int64_t d3, DType dt) noexcept {
+        TensorView v;
+        v.data = ptr;
+        v.shape = {d0, d1, d2, d3};
+        v.ndim = 4;
+        v.dtype = dt;
         return v;
     }
 

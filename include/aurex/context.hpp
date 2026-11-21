@@ -37,6 +37,7 @@ struct DeviceInfo {
 namespace detail {
 class KernelRegistry;
 }
+class Tier3FusionCompiler;
 
 // Native Level Zero + SYCL execution context tailored for Intel Arc (DG2).
 // - Owns a SYCL in-order compute queue (for eager ESIMD/SYCL dispatch and kernel bundles).
@@ -89,6 +90,7 @@ public:
                               bool sync = true);
 
     detail::KernelRegistry& kernel_registry() noexcept { return *registry_; }
+    Tier3FusionCompiler& tier3_compiler();
 
 private:
     void init_level_zero();
@@ -100,6 +102,7 @@ private:
     ze_command_list_handle_t ze_copy_imm_ = nullptr;
     DeviceInfo info_;
     std::unique_ptr<detail::KernelRegistry> registry_;
+    std::unique_ptr<Tier3FusionCompiler> tier3_compiler_;
 };
 
 } // namespace aurex

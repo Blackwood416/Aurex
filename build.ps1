@@ -24,17 +24,17 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($RunTests) {
-    $TestCmd = "call `"$Setvars`" --force >nul 2>&1 && `"$BuildDir\test_aurex_mvp.exe`""
+    $TestCmd = "call `"$Setvars`" --force >nul 2>&1 && `"$BuildDir\test_aurex_mvp.exe`" && `"$BuildDir\test_aurex_v02.exe`""
     cmd.exe /c $TestCmd
     if ($LASTEXITCODE -ne 0) {
-        throw "test_aurex_mvp failed with exit code $LASTEXITCODE"
+        throw "Aurex tests failed with exit code $LASTEXITCODE"
     }
 }
 
 if ($RunBench) {
-    $BenchCmd = "call `"$Setvars`" --force >nul 2>&1 && `"$BuildDir\bench_aurex_mvp.exe`""
+    $BenchCmd = "call `"$Setvars`" --force >nul 2>&1 && `"$BuildDir\bench_aurex_mvp.exe`" && `"$BuildDir\bench_aurex_v02.exe`""
     cmd.exe /c $BenchCmd
     if ($LASTEXITCODE -ne 0) {
-        throw "bench_aurex_mvp failed with exit code $LASTEXITCODE"
+        throw "Aurex benchmarks failed with exit code $LASTEXITCODE"
     }
 }

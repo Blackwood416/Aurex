@@ -1,0 +1,132 @@
+#pragma once
+
+#include "aurex/types.hpp"
+
+#include <level_zero/ze_api.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace aurex {
+
+class Context;
+
+// Domain-I DAG operation kinds supported by the Tier-3 OpenCL-C/SPIR-V fusion compiler.
+enum class Tier3OpKind : uint8_t {
+    Add = 0,          // out = a + b (same shape)
+    Mul = 1,          // out = a * b (same shape)
+    BiasAdd = 2,      // out[r,c] = a[r,c] + bias[c] (1D broadcast over cols)
+    SiLU = 3,         // out = x / (1 + exp(-x))
+    GELU = 4,         // out = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    Scale = 5,        // out = x * alpha + beta
+    RmsNorm = 6,      // row reduction: out[r,c] = x[r,c] * rsqrt(mean(x^2) + eps) * w[c]
+    Softmax = 7,      // row reduction: out[r,c] = exp(x[r,c] - max) / sum(exp)
+};
+
+// Describes a single node inside a fused Tier-3 Domain-I DAG cluster.
+struct Tier3NodeSpec {
+    Tier3OpKind kind = Tier3OpKind::Add;
+    int32_t in0 = -1;       // local value id
+    int32_t in1 = -1;       // local value id (-1 if unary)
+    int32_t out = -1;       // local value id
+    float param0 = 0.0f;    // alpha or eps
+    float param1 = 0.0f;    // beta
+};
+
+// Describes a value (external input, external output, or internal register temporary) in a Tier-3 cluster.
+struct Tier3ValueSpec {
+    DType dtype = DType::F32;
+    bool is_input = false;
+    bool is_output = false;
+    bool is_1d_broadcast = false; // true for [cols] vectors (bias / rmsnorm weight)
+};
+
+// Complete structural specification of a Domain-I fused cluster.
+struct Tier3ClusterSpec {
+    int64_t rows = 0;
+    int64_t cols = 0;
+    bool has_row_reduction = false;
+    Tier3OpKind reduction_kind = Tier3OpKind::RmsNorm;
+    std::vector<Tier3ValueSpec> values;
+    std::vector<Tier3NodeSpec> nodes;
+};
+
+struct Tier3CompiledKernel {
+    ze_module_handle_t ze_module = nullptr;
+    ze_kernel_handle_t ze_kernel = nullptr;
+    std::string hash_hex;
+    std::string kernel_name;
+    std::string ocl_source;
+    uint32_t wg_size = 256;
+    bool is_row_kernel = false;
+    bool from_memory_cache = false;
+    bool from_disk_cache = false;
+    double compile_ms = 0.0;
+};
+
+struct Tier3CacheStats {
+    size_t memory_hits = 0;
+    size_t disk_hits = 0;
+    size_t jit_compiles = 0;
+    double total_compile_ms = 0.0;
+};
+
+// Tier-3 Generic Domain-I DAG Fusion Compiler:
+// - Lowers arbitrary chains/DAGs of pointwise + broadcast + trailing row reduction (RMSNorm/Softmax)
+//   into a single coalesced OpenCL-C kernel.
+// - Compiles via in-process ocloc64.dll (oclocInvoke -spv_only -device dg2, with ocloc.exe fallback)
+//   -> zeModuleCreate(ZE_MODULE_FORMAT_IL_SPIRV) -> zeModuleGetNativeBinary()
+// - Persists native driver binaries (.zebin) keyed by SHA-256(source + deviceId + driverVersion)
+//   for sub-millisecond warm startup and zero-JIT reuse.
+class Tier3FusionCompiler {
+public:
+    explicit Tier3FusionCompiler(Context& ctx, const std::string& cache_dir = "");
+    ~Tier3FusionCompiler();
+
+    Tier3FusionCompiler(const Tier3FusionCompiler&) = delete;
+    Tier3FusionCompiler& operator=(const Tier3FusionCompiler&) = delete;
+
+    // Generates OpenCL-C source for a cluster specification.
+    static std::string generate_opencl_source(const Tier3ClusterSpec& spec,
+                                              std::string& out_kernel_name,
+                                              uint32_t& out_wg_size,
+                                              bool& out_is_row_kernel);
+
+    // Computes lowercase hex SHA-256 of arbitrary bytes.
+    static std::string sha256_hex(const void* data, size_t len);
+
+    // Compiles or loads cached native L0 kernel for the given cluster spec.
+    const Tier3CompiledKernel& compile_or_load(const Tier3ClusterSpec& spec);
+
+    // Appends a compiled Tier-3 fused kernel directly into a native Level Zero Regular Command List.
+    void append_to_command_list(ze_command_list_handle_t cmd_list,
+                                const Tier3CompiledKernel& compiled,
+                                const std::vector<void*>& input_ptrs,
+                                const std::vector<void*>& output_ptrs,
+                                int64_t rows, int64_t cols);
+
+    // Eagerly executes a compiled Tier-3 fused kernel via a temporary Regular Command List or sync.
+    void execute_eager(const Tier3CompiledKernel& compiled,
+                       const std::vector<void*>& input_ptrs,
+                       const std::vector<void*>& output_ptrs,
+                       int64_t rows, int64_t cols, bool sync = true);
+
+    void set_cache_dir(const std::string& dir);
+    const std::string& cache_dir() const noexcept { return cache_dir_; }
+    const Tier3CacheStats& stats() const noexcept { return stats_; }
+    void clear_memory_cache();
+
+private:
+    std::vector<uint8_t> compile_ocl_to_spirv(const std::string& ocl_src,
+                                              const std::string& kernel_name);
+
+    Context& ctx_;
+    std::string cache_dir_;
+    Tier3CacheStats stats_;
+    std::unordered_map<std::string, std::unique_ptr<Tier3CompiledKernel>> mem_cache_;
+};
+
+} // namespace aurex

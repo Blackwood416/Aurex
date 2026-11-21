@@ -1,0 +1,810 @@
+#include "aurex/aurex.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace aurex;
+
+namespace {
+
+void check_true(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        std::exit(1);
+    }
+}
+
+void fill_bf16(std::vector<bf16>& v, uint32_t seed, float lo = -0.5f, float hi = 0.5f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (auto& x : v) x = bf16(dist(rng));
+}
+
+void fill_f32(std::vector<float>& v, uint32_t seed, float lo = -1.0f, float hi = 1.0f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (auto& x : v) x = dist(rng);
+}
+
+void fill_i8(std::vector<int8_t>& v, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(-10, 10);
+    for (auto& x : v) x = static_cast<int8_t>(dist(rng));
+}
+
+// --- Test A1: bf16 Decode SDPA (SDPA_ORDER=1 aligned + tail + GQA + D=64/128/256 + generic) ---
+void test_a1_sdpa_decode(Context& ctx) {
+    std::printf("[Test A1] bf16 Decode SDPA (SDPA_ORDER=1, GQA, D=64/128/256/48, aligned + odd)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    struct Cfg { int B, Hq, Hkv, S, maxS, D; };
+    const Cfg cfgs[] = {
+        {2, 16, 8, 512, 512, 128},  // Aligned ORDER=1 fast path, GQA 2:1
+        {1, 24, 2, 193, 256, 256},  // Qwen4Exp GQA 12:1, D=256, odd seq + padded kv_stride
+        {2, 8, 2, 37, 64, 64},      // D=64, GQA 4:1, odd short seq
+        {1, 4, 2, 29, 29, 48},      // Generic fallback D=48
+    };
+
+    for (const auto& c : cfgs) {
+        arena.reset();
+        const int bh = c.B * c.Hq;
+        const int kv_bh = c.B * c.Hkv;
+        std::vector<bf16> hQ(bh * c.D), hK(kv_bh * c.maxS * c.D), hV(kv_bh * c.maxS * c.D), hO(bh * c.D);
+        fill_bf16(hQ, 101 + c.D);
+        fill_bf16(hK, 202 + c.S);
+        fill_bf16(hV, 303 + c.Hq);
+
+        auto dQ = TensorView::make_3d(arena.allocate(hQ.size() * 2), c.B, c.Hq, c.D, DType::BF16);
+        auto dK = TensorView::make_4d(arena.allocate(hK.size() * 2), c.B, c.Hkv, c.maxS, c.D, DType::BF16);
+        auto dV = TensorView::make_4d(arena.allocate(hV.size() * 2), c.B, c.Hkv, c.maxS, c.D, DType::BF16);
+        auto dO = TensorView::make_3d(arena.allocate(hO.size() * 2), c.B, c.Hq, c.D, DType::BF16);
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+
+        // Test via GraphBuilder (native L0 Regular Command List + ABI check!)
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tQ = gb.bind_external(dQ), tK = gb.bind_external(dK), tV = gb.bind_external(dV), tO = gb.bind_external(dO);
+        gb.sdpa_decode_bf16(tQ, tK, tV, c.Hq, c.Hkv, c.S, c.maxS, 0.0f, tO);
+        ExecutableGraph g = gb.compile(true);
+        g.replay(true);
+        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+
+        const double scale = 1.0 / std::sqrt(static_cast<double>(c.D));
+        int errs = 0;
+        double max_err = 0.0;
+        for (int idx = 0; idx < bh; ++idx) {
+            const int b = idx / c.Hq;
+            const int h = idx % c.Hq;
+            const int kvh = b * c.Hkv + h / (c.Hq / c.Hkv);
+            std::vector<double> scores(c.S);
+            double mx = -1e30;
+            for (int t = 0; t < c.S; ++t) {
+                double dot = 0.0;
+                for (int d = 0; d < c.D; ++d) {
+                    dot += static_cast<double>(static_cast<float>(hQ[idx * c.D + d])) *
+                           static_cast<double>(static_cast<float>(hK[(static_cast<size_t>(kvh) * c.maxS + t) * c.D + d]));
+                }
+                scores[t] = dot * scale;
+                mx = std::max(mx, scores[t]);
+            }
+            double denom = 0.0;
+            for (int t = 0; t < c.S; ++t) {
+                scores[t] = std::exp(scores[t] - mx);
+                denom += scores[t];
+            }
+            for (int d = 0; d < c.D; ++d) {
+                double acc = 0.0;
+                for (int t = 0; t < c.S; ++t) {
+                    acc += (scores[t] / denom) *
+                           static_cast<double>(static_cast<float>(hV[(static_cast<size_t>(kvh) * c.maxS + t) * c.D + d]));
+                }
+                const float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                const float got = static_cast<float>(hO[idx * c.D + d]);
+                const double diff = std::abs(static_cast<double>(got) - ref);
+                max_err = std::max(max_err, diff);
+                if (!(diff <= 2e-2 + 2e-2 * std::abs(ref)) || std::isnan(got)) ++errs;
+            }
+        }
+        if (errs != 0) {
+            std::fprintf(stderr, "SDPA decode fail D=%d S=%d errs=%d max_err=%.4f\n", c.D, c.S, errs, max_err);
+        }
+        check_true(errs == 0, "sdpa_decode_bf16 0 errors");
+    }
+    std::printf("  [PASS] Test A1 (4 decode configs incl. ORDER=1 D=128/256/64 & GQA 12:1: 0 errors)\n");
+}
+
+// --- Test A2: bf16 Prefill SDPA (Causal + Bidi + GQA) ---
+void test_a2_sdpa_prefill(Context& ctx) {
+    std::printf("[Test A2] bf16 Prefill SDPA (Online-Softmax FlashAttention, Causal/Bidi + GQA)...\n");
+    DeviceArena arena(ctx, 32 * 1024 * 1024);
+
+    struct Cfg { int Sq, Skv, start_pos, Hq, Hkv, D; bool causal; };
+    const Cfg cfgs[] = {
+        {64, 96, 32, 8, 2, 128, true},
+        {19, 35, 0, 4, 2, 256, false},
+        {17, 23, 6, 4, 2, 64, true},
+    };
+    for (const auto& c : cfgs) {
+        arena.reset();
+        std::vector<bf16> hQ(c.Sq * c.Hq * c.D), hK(c.Hkv * c.Skv * c.D), hV(c.Hkv * c.Skv * c.D), hO(hQ.size());
+        fill_bf16(hQ, 401 + c.D);
+        fill_bf16(hK, 402 + c.Sq);
+        fill_bf16(hV, 403 + c.Skv);
+        auto dQ = TensorView::make_2d(arena.allocate(hQ.size() * 2), c.Sq, c.Hq * c.D, DType::BF16);
+        auto dK = TensorView::make_3d(arena.allocate(hK.size() * 2), c.Hkv, c.Skv, c.D, DType::BF16);
+        auto dV = TensorView::make_3d(arena.allocate(hV.size() * 2), c.Hkv, c.Skv, c.D, DType::BF16);
+        auto dO = TensorView::make_2d(arena.allocate(hO.size() * 2), c.Sq, c.Hq * c.D, DType::BF16);
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+
+        sdpa_prefill_bf16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, c.Sq, c.Skv, c.causal, c.start_pos);
+        ctx.sync_compute();
+        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+
+        const double scale = 1.0 / std::sqrt(static_cast<double>(c.D));
+        int errs = 0;
+        for (int q = 0; q < c.Sq; ++q) {
+            const int max_k = c.causal ? std::min(c.Skv - 1, c.start_pos + q) : (c.Skv - 1);
+            for (int h = 0; h < c.Hq; ++h) {
+                const int kvh = h / (c.Hq / c.Hkv);
+                std::vector<double> sc(max_k + 1);
+                double mx = -1e30;
+                for (int t = 0; t <= max_k; ++t) {
+                    double dot = 0.0;
+                    for (int d = 0; d < c.D; ++d) {
+                        dot += static_cast<double>(static_cast<float>(hQ[(q * c.Hq + h) * c.D + d])) *
+                               static_cast<double>(static_cast<float>(hK[(kvh * c.Skv + t) * c.D + d]));
+                    }
+                    sc[t] = dot * scale;
+                    mx = std::max(mx, sc[t]);
+                }
+                double denom = 0.0;
+                for (int t = 0; t <= max_k; ++t) { sc[t] = std::exp(sc[t] - mx); denom += sc[t]; }
+                for (int d = 0; d < c.D; ++d) {
+                    double acc = 0.0;
+                    for (int t = 0; t <= max_k; ++t) {
+                        acc += (sc[t] / denom) * static_cast<double>(static_cast<float>(hV[(kvh * c.Skv + t) * c.D + d]));
+                    }
+                    const float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                    const float got = static_cast<float>(hO[(q * c.Hq + h) * c.D + d]);
+                    if (!(std::abs(got - ref) <= 2e-2 + 2e-2 * std::abs(ref)) || std::isnan(got)) ++errs;
+                }
+            }
+        }
+        check_true(errs == 0, "sdpa_prefill_bf16 0 errors");
+    }
+    std::printf("  [PASS] Test A2 (Prefill Causal & Bidi + GQA D=64/128/256: 0 errors)\n");
+}
+
+// --- Test A3: bf16 RMSNorm / FusedAddRMSNorm / RoPE / GEMV ---
+void test_a3_bf16_domain1(Context& ctx) {
+    std::printf("[Test A3] bf16 RMSNorm, FusedAddRMSNorm, RoPE (full + partial), GEMV (rows=1,2,4 + odd)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    // 1. RMSNorm & FusedAddRMSNorm (aligned 32x2560 + odd 13x333)
+    for (auto [rows, cols] : std::vector<std::pair<int, int>>{{32, 2560}, {13, 333}}) {
+        arena.reset();
+        std::vector<bf16> hx(rows * cols), hr(rows * cols), hw(cols), hy(rows * cols), ho(rows * cols);
+        fill_bf16(hx, 501); fill_bf16(hr, 502); fill_bf16(hw, 503);
+        auto dx = TensorView::make_2d(arena.allocate(hx.size() * 2), rows, cols, DType::BF16);
+        auto dr = TensorView::make_2d(arena.allocate(hr.size() * 2), rows, cols, DType::BF16);
+        auto dw = TensorView::make_1d(arena.allocate(hw.size() * 2), cols, DType::BF16);
+        auto dy = TensorView::make_2d(arena.allocate(hy.size() * 2), rows, cols, DType::BF16);
+        auto dout = TensorView::make_2d(arena.allocate(ho.size() * 2), rows, cols, DType::BF16);
+        ctx.copy_sync(dx.data, hx.data(), dx.nbytes());
+        ctx.copy_sync(dr.data, hr.data(), dr.nbytes());
+        ctx.copy_sync(dw.data, hw.data(), dw.nbytes());
+
+        const float eps = 1e-6f;
+        rmsnorm_bf16(ctx, dx, dw, dout, eps);
+        ctx.sync_compute();
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < cols; ++c) { double v = static_cast<float>(hx[r * cols + c]); s += v * v; }
+            double inv = 1.0 / std::sqrt(s / cols + eps);
+            for (int c = 0; c < cols; ++c) {
+                float ref = static_cast<float>(bf16(static_cast<float>(static_cast<float>(hx[r * cols + c]) * inv * static_cast<float>(hw[c]))));
+                float got = static_cast<float>(ho[r * cols + c]);
+                if (std::abs(got - ref) > 2e-2f + 2e-2f * std::abs(ref)) ++errs;
+            }
+        }
+        check_true(errs == 0, "rmsnorm_bf16 0 errors");
+
+        // FusedAddRMSNorm via GraphBuilder (auto-fuse ResidualAddBF16 + RmsNormBF16!)
+        DeviceArena work(ctx, 8 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tx = gb.bind_external(dx), tr = gb.bind_external(dr), tw = gb.bind_external(dw);
+        auto ty = gb.bind_external(dy), to = gb.bind_external(dout);
+        gb.residual_add_bf16(tx, tr, ty);
+        gb.rmsnorm_bf16(ty, tw, eps, to);
+        ExecutableGraph g = gb.compile(true);
+        check_true(g.stats().lowered_kernels == 1 && g.stats().fused_domain1_ops == 1,
+                   "bf16 Add+RMSNorm auto-fused into 1 kernel");
+        g.replay(true);
+        ctx.copy_sync(hy.data(), dy.data, dy.nbytes());
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        for (int r = 0; r < rows; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                double sum = static_cast<double>(static_cast<float>(hx[r * cols + c])) +
+                             static_cast<double>(static_cast<float>(hr[r * cols + c]));
+                if (std::abs(static_cast<float>(hy[r * cols + c]) - static_cast<float>(bf16(static_cast<float>(sum)))) > 2e-2f) ++errs;
+                s += sum * sum;
+            }
+            double inv = 1.0 / std::sqrt(s / cols + eps);
+            for (int c = 0; c < cols; ++c) {
+                double sum = static_cast<double>(static_cast<float>(hy[r * cols + c]));
+                float ref = static_cast<float>(bf16(static_cast<float>(sum * inv * static_cast<float>(hw[c]))));
+                float got = static_cast<float>(ho[r * cols + c]);
+                if (std::abs(got - ref) > 2e-2f + 2e-2f * std::abs(ref)) ++errs;
+            }
+        }
+        check_true(errs == 0, "fused_add_rmsnorm_bf16 0 errors");
+    }
+
+    // 2. RoPE (Full rotary D=128 + Qwen4Exp Partial rotary D=256 rot=64)
+    struct RopeCfg { int seq, hq, hkv, dim, rot, start_pos; };
+    for (const auto& rc : std::vector<RopeCfg>{{17, 8, 2, 128, 128, 13}, {9, 24, 2, 256, 64, 1024}}) {
+        arena.reset();
+        std::vector<bf16> hq(rc.seq * rc.hq * rc.dim), hk(rc.seq * rc.hkv * rc.dim);
+        fill_bf16(hq, 601 + rc.dim); fill_bf16(hk, 602 + rc.rot);
+        std::vector<bf16> hq_ref = hq, hk_ref = hk;
+
+        auto dq = TensorView::make_2d(arena.allocate(hq.size() * 2), rc.seq, rc.hq * rc.dim, DType::BF16);
+        auto dk = TensorView::make_2d(arena.allocate(hk.size() * 2), rc.seq, rc.hkv * rc.dim, DType::BF16);
+        ctx.copy_sync(dq.data, hq.data(), dq.nbytes());
+        ctx.copy_sync(dk.data, hk.data(), dk.nbytes());
+
+        const float theta = 1000000.0f;
+        rope_bf16(ctx, dq, &dk, rc.hq, rc.hkv, rc.dim, rc.rot, rc.start_pos, theta);
+        ctx.sync_compute();
+        ctx.copy_sync(hq.data(), dq.data, dq.nbytes());
+        ctx.copy_sync(hk.data(), dk.data, dk.nbytes());
+
+        auto ref_rope = [&](std::vector<bf16>& arr, int nh) {
+            const int half = rc.rot / 2;
+            for (int s = 0; s < rc.seq; ++s) {
+                const double pos = static_cast<double>(rc.start_pos + s);
+                for (int h = 0; h < nh; ++h) {
+                    bf16* p = arr.data() + (static_cast<size_t>(s) * nh + h) * rc.dim;
+                    for (int d = 0; d < half; ++d) {
+                        const double angle = pos / std::pow(static_cast<double>(theta), (2.0 * d) / rc.rot);
+                        const double c = std::cos(angle), sn = std::sin(angle);
+                        const double x0 = static_cast<float>(p[d]), x1 = static_cast<float>(p[d + half]);
+                        p[d] = bf16(static_cast<float>(x0 * c - x1 * sn));
+                        p[d + half] = bf16(static_cast<float>(x1 * c + x0 * sn));
+                    }
+                }
+            }
+        };
+        ref_rope(hq_ref, rc.hq);
+        ref_rope(hk_ref, rc.hkv);
+        int errs = 0;
+        for (size_t i = 0; i < hq.size(); ++i)
+            if (std::abs(static_cast<float>(hq[i]) - static_cast<float>(hq_ref[i])) > 2e-2f) ++errs;
+        for (size_t i = 0; i < hk.size(); ++i)
+            if (std::abs(static_cast<float>(hk[i]) - static_cast<float>(hk_ref[i])) > 2e-2f) ++errs;
+        check_true(errs == 0, "rope_bf16 0 errors");
+    }
+
+    // 3. bf16 GEMV (aligned rows=1,4 + odd rows=3)
+    for (auto [rows, M, K] : std::vector<std::tuple<int, int, int>>{{1, 2560, 1024}, {4, 1024, 2560}, {3, 137, 211}}) {
+        arena.reset();
+        std::vector<bf16> hW(M * K), hX(rows * K), hY(rows * M);
+        fill_bf16(hW, 701 + M); fill_bf16(hX, 702 + rows);
+        auto dW = TensorView::make_2d(arena.allocate(hW.size() * 2), M, K, DType::BF16);
+        auto dX = (rows == 1) ? TensorView::make_1d(arena.allocate(hX.size() * 2), K, DType::BF16)
+                              : TensorView::make_2d(arena.allocate(hX.size() * 2), rows, K, DType::BF16);
+        auto dY = (rows == 1) ? TensorView::make_1d(arena.allocate(hY.size() * 2), M, DType::BF16)
+                              : TensorView::make_2d(arena.allocate(hY.size() * 2), rows, M, DType::BF16);
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+        gemv_bf16(ctx, dW, dX, dY);
+        ctx.sync_compute();
+        ctx.copy_sync(hY.data(), dY.data, dY.nbytes());
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int m = 0; m < M; ++m) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(static_cast<float>(hX[r * K + k])) *
+                           static_cast<double>(static_cast<float>(hW[m * K + k]));
+                }
+                float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                float got = static_cast<float>(hY[r * M + m]);
+                if (!(std::abs(got - ref) <= 2e-2f + 2e-2f * std::abs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "gemv_bf16 0 errors");
+    }
+    std::printf("  [PASS] Test A3 (bf16 RMSNorm/FusedAddRMSNorm/RoPE/GEMV aligned + odd: 0 errors)\n");
+}
+
+// --- Test A4: INT4 / NF4 Weight-Only GEMV & ESIMD XMX GEMM ---
+void test_a4_int4_nf4(Context& ctx) {
+    std::printf("[Test A4] INT4 / NF4 weight-only GEMV & ESIMD XMX dpasw GEMM (aligned + odd)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    auto dequant_ref = [](QuantKind kind, const std::vector<uint8_t>& packed,
+                          const std::vector<float>& scales, int N, int K, int gs) {
+        std::vector<float> out(static_cast<size_t>(N) * K);
+        const int half_k = K / 2;
+        const int ng = (K + gs - 1) / gs;
+        for (int n = 0; n < N; ++n) {
+            for (int b = 0; b < half_k; ++b) {
+                const uint8_t byte_v = packed[static_cast<size_t>(n) * half_k + b];
+                const int k0 = b * 2, k1 = k0 + 1;
+                const uint32_t c0 = (byte_v >> 4) & 0xFu;
+                const uint32_t c1 = byte_v & 0xFu;
+                const float s0 = scales[static_cast<size_t>(n) * ng + k0 / gs];
+                const float s1 = scales[static_cast<size_t>(n) * ng + k1 / gs];
+                if (kind == QuantKind::NF4) {
+                    out[static_cast<size_t>(n) * K + k0] = static_cast<float>(bf16(kDefaultNf4QuantMap[c0] * s0));
+                    out[static_cast<size_t>(n) * K + k1] = static_cast<float>(bf16(kDefaultNf4QuantMap[c1] * s1));
+                } else {
+                    out[static_cast<size_t>(n) * K + k0] = static_cast<float>(bf16(static_cast<float>(static_cast<int>(c0) - 8) * s0));
+                    out[static_cast<size_t>(n) * K + k1] = static_cast<float>(bf16(static_cast<float>(static_cast<int>(c1) - 8) * s1));
+                }
+            }
+        }
+        return out;
+    };
+
+    for (QuantKind kind : {QuantKind::NF4, QuantKind::INT4Sym}) {
+        // GEMV (rows=1 & rows=4, aligned + odd N)
+        for (auto [rows, N, K, gs] : std::vector<std::tuple<int, int, int, int>>{
+                 {1, 512, 1024, 64}, {4, 137, 192, 64}, {1, 129, 130, 32}}) {
+            arena.reset();
+            std::vector<float> hWf(N * K);
+            fill_f32(hWf, 801 + N);
+            std::vector<uint8_t> hWp;
+            std::vector<float> hSc;
+            if (kind == QuantKind::NF4) quantize_nf4_host(hWf.data(), N, K, gs, hWp, hSc);
+            else quantize_int4_sym_host(hWf.data(), N, K, gs, hWp, hSc);
+            std::vector<float> hWdq = dequant_ref(kind, hWp, hSc, N, K, gs);
+
+            std::vector<bf16> hX(rows * K), hY(rows * N);
+            fill_bf16(hX, 802 + rows);
+            auto dWp = TensorView::make_2d(arena.allocate(hWp.size()), N, K / 2, DType::U8);
+            auto dSc = TensorView::make_2d(arena.allocate(hSc.size() * 4), N, (K + gs - 1) / gs, DType::F32);
+            auto dX = (rows == 1) ? TensorView::make_1d(arena.allocate(hX.size() * 2), K, DType::BF16)
+                                  : TensorView::make_2d(arena.allocate(hX.size() * 2), rows, K, DType::BF16);
+            auto dY = (rows == 1) ? TensorView::make_1d(arena.allocate(hY.size() * 2), N, DType::BF16)
+                                  : TensorView::make_2d(arena.allocate(hY.size() * 2), rows, N, DType::BF16);
+            ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+            ctx.copy_sync(dSc.data, hSc.data(), dSc.nbytes());
+            ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+
+            if (kind == QuantKind::NF4) gemv_nf4_bf16(ctx, dWp, dSc, dX, dY, gs);
+            else gemv_int4_bf16(ctx, dWp, dSc, dX, dY, gs);
+            ctx.sync_compute();
+            ctx.copy_sync(hY.data(), dY.data, dY.nbytes());
+
+            int errs = 0;
+            for (int r = 0; r < rows; ++r) {
+                for (int n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k)
+                        acc += static_cast<double>(static_cast<float>(hX[r * K + k])) * hWdq[n * K + k];
+                    float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                    float got = static_cast<float>(hY[r * N + n]);
+                    if (!(std::abs(got - ref) <= 2e-2f + 2e-2f * std::abs(ref))) ++errs;
+                }
+            }
+            check_true(errs == 0, "4-bit GEMV 0 errors");
+        }
+
+        // ESIMD XMX dpasw GEMM (aligned 128x256x256 + odd 73x139x192)
+        for (auto [M, N, K, gs] : std::vector<std::tuple<int, int, int, int>>{
+                 {128, 256, 256, 64}, {73, 139, 192, 64}, {67, 131, 140, 32}}) {
+            arena.reset();
+            std::vector<float> hWf(N * K);
+            fill_f32(hWf, 901 + M + N);
+            std::vector<uint8_t> hWp;
+            std::vector<float> hSc;
+            if (kind == QuantKind::NF4) quantize_nf4_host(hWf.data(), N, K, gs, hWp, hSc);
+            else quantize_int4_sym_host(hWf.data(), N, K, gs, hWp, hSc);
+            std::vector<float> hWdq = dequant_ref(kind, hWp, hSc, N, K, gs);
+
+            std::vector<bf16> hA(M * K), hC(M * N);
+            fill_bf16(hA, 902 + K);
+            auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), M, K, DType::BF16);
+            auto dWp = TensorView::make_2d(arena.allocate(hWp.size()), N, K / 2, DType::U8);
+            auto dSc = TensorView::make_2d(arena.allocate(hSc.size() * 4), N, (K + gs - 1) / gs, DType::F32);
+            auto dC = TensorView::make_2d(arena.allocate(hC.size() * 2), M, N, DType::BF16);
+            ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+            ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+            ctx.copy_sync(dSc.data, hSc.data(), dSc.nbytes());
+
+            // Test via GraphBuilder (verifies L0 native ABI!)
+            DeviceArena work(ctx, 4 * 1024 * 1024);
+            GraphBuilder gb(ctx, work);
+            auto tA = gb.bind_external(dA), tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tC = gb.bind_external(dC);
+            if (kind == QuantKind::NF4) gb.gemm_nf4_bf16(tA, tW, tS, gs, {}, tC);
+            else gb.gemm_int4_bf16(tA, tW, tS, gs, tC);
+            ExecutableGraph g = gb.compile(true);
+            g.replay(true);
+            ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+
+            int errs = 0;
+            for (int r = 0; r < M; ++r) {
+                for (int n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k)
+                        acc += static_cast<double>(static_cast<float>(hA[r * K + k])) * hWdq[n * K + k];
+                    float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                    float got = static_cast<float>(hC[r * N + n]);
+                    if (!(std::abs(got - ref) <= 3e-2f + 3e-2f * std::abs(ref))) ++errs;
+                }
+            }
+            check_true(errs == 0, "4-bit ESIMD XMX GEMM 0 errors");
+        }
+    }
+    std::printf("  [PASS] Test A4 (NF4 + INT4Sym GEMV & ESIMD XMX GEMM aligned + odd: 0 errors)\n");
+}
+
+// --- Test B1: Dual-Tile Horizontal-Fused SwiGLU GEMM + Graph Auto-Fusion ---
+void test_b1_swiglu_gemm(Context& ctx) {
+    std::printf("[Test B1] Dual-Tile Horizontal-Fused SwiGLU GEMM (aligned, odd, packed & Graph Auto-Fusion)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    for (auto [M, N, K] : std::vector<std::tuple<int, int, int>>{{256, 256, 128}, {73, 141, 97}}) {
+        arena.reset();
+        std::vector<bf16> hA(M * K), hWg(K * N), hWu(K * N), hBg(N), hBu(N), hOut(M * N);
+        fill_bf16(hA, 1001 + M); fill_bf16(hWg, 1002 + N); fill_bf16(hWu, 1003 + K);
+        fill_bf16(hBg, 1004); fill_bf16(hBu, 1005);
+
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), M, K, DType::BF16);
+        auto dWg = TensorView::make_2d(arena.allocate(hWg.size() * 2), K, N, DType::BF16);
+        auto dWu = TensorView::make_2d(arena.allocate(hWu.size() * 2), K, N, DType::BF16);
+        auto dBg = TensorView::make_1d(arena.allocate(hBg.size() * 2), N, DType::BF16);
+        auto dBu = TensorView::make_1d(arena.allocate(hBu.size() * 2), N, DType::BF16);
+        auto dOut = TensorView::make_2d(arena.allocate(hOut.size() * 2), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dWg.data, hWg.data(), dWg.nbytes());
+        ctx.copy_sync(dWu.data, hWu.data(), dWu.nbytes());
+        ctx.copy_sync(dBg.data, hBg.data(), dBg.nbytes());
+        ctx.copy_sync(dBu.data, hBu.data(), dBu.nbytes());
+
+        // Test GraphBuilder automatic horizontal SwiGLU fusion (5 logical ops -> 1 kernel!).
+        DeviceArena work(ctx, 16 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA), tWg = gb.bind_external(dWg), tWu = gb.bind_external(dWu);
+        auto tBg = gb.bind_external(dBg), tBu = gb.bind_external(dBu), tOut = gb.bind_external(dOut);
+        auto g0 = gb.gemm_bf16(tA, tWg);
+        auto g1 = gb.bias_add_bf16(g0, tBg);
+        auto g2 = gb.silu_bf16(g1);
+        auto u0 = gb.gemm_bf16(tA, tWu);
+        auto u1 = gb.bias_add_bf16(u0, tBu);
+        gb.mul_bf16(g2, u1, tOut);
+        ExecutableGraph g = gb.compile(true);
+        check_true(g.stats().recorded_ops == 6 && g.stats().lowered_kernels == 1 &&
+                       g.stats().fused_swiglu_ops == 1,
+                   "SwiGLU 6-op graph auto-fused into 1 kernel");
+        g.replay(true);
+        ctx.copy_sync(hOut.data(), dOut.data, dOut.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < M; ++r) {
+            for (int c = 0; c < N; ++c) {
+                double ag = static_cast<float>(hBg[c]), au = static_cast<float>(hBu[c]);
+                for (int k = 0; k < K; ++k) {
+                    const double a = static_cast<float>(hA[r * K + k]);
+                    ag += a * static_cast<float>(hWg[k * N + c]);
+                    au += a * static_cast<float>(hWu[k * N + c]);
+                }
+                const double val = (ag / (1.0 + std::exp(-ag))) * au;
+                const float ref = static_cast<float>(bf16(static_cast<float>(val)));
+                const float got = static_cast<float>(hOut[r * N + c]);
+                if (!(std::abs(got - ref) <= 3e-2f + 3e-2f * std::abs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "SwiGLU fused GEMM 0 errors");
+
+        // Also test packed W_gate_up[K, 2*N] API
+        std::vector<bf16> hWpack(K * 2 * N);
+        for (int k = 0; k < K; ++k) {
+            for (int c = 0; c < N; ++c) {
+                hWpack[k * (2 * N) + c] = hWg[k * N + c];
+                hWpack[k * (2 * N) + N + c] = hWu[k * N + c];
+            }
+        }
+        auto dWpack = TensorView::make_2d(arena.allocate(hWpack.size() * 2), K, 2 * N, DType::BF16);
+        ctx.copy_sync(dWpack.data, hWpack.data(), dWpack.nbytes());
+        swiglu_gemm_packed_bf16(ctx, dA, dWpack, dOut);
+        ctx.sync_compute();
+        ctx.copy_sync(hOut.data(), dOut.data, dOut.nbytes());
+        for (int r = 0; r < M; ++r) {
+            for (int c = 0; c < N; ++c) {
+                double ag = 0.0, au = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    const double a = static_cast<float>(hA[r * K + k]);
+                    ag += a * static_cast<float>(hWg[k * N + c]);
+                    au += a * static_cast<float>(hWu[k * N + c]);
+                }
+                const float ref = static_cast<float>(bf16(static_cast<float>((ag / (1.0 + std::exp(-ag))) * au)));
+                const float got = static_cast<float>(hOut[r * N + c]);
+                if (!(std::abs(got - ref) <= 3e-2f + 3e-2f * std::abs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "SwiGLU packed GEMM 0 errors");
+    }
+    std::printf("  [PASS] Test B1 (SwiGLU aligned + odd + packed + 6->1 Graph Auto-Fusion: 0 errors)\n");
+}
+
+// --- Test B2: S2+ grf256 ESIMD GEMM + Large Unaligned ESIMD Tiled Tail (bf16 & int8) ---
+void test_b2_grf256_and_tiled_tail(Context& ctx) {
+    std::printf("[Test B2] S2+ grf256 Multi-Resident ESIMD GEMM + Unaligned Large ESIMD Tiled Tail...\n");
+    DeviceArena arena(ctx, 128 * 1024 * 1024);
+
+    // 1. S2 (2048x2304x512) grf256 with BiasSiLU + BiasResidualAdd
+    {
+        const int M = 2048, N = 2304, K = 512;
+        std::vector<bf16> hA(M * K), hB(K * N), hBias(N), hRes(M * N), hC(M * N);
+        fill_bf16(hA, 1101); fill_bf16(hB, 1102); fill_bf16(hBias, 1103); fill_bf16(hRes, 1104);
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), M, K, DType::BF16);
+        auto dB = TensorView::make_2d(arena.allocate(hB.size() * 2), K, N, DType::BF16);
+        auto dBias = TensorView::make_1d(arena.allocate(hBias.size() * 2), N, DType::BF16);
+        auto dRes = TensorView::make_2d(arena.allocate(hRes.size() * 2), M, N, DType::BF16);
+        auto dC = TensorView::make_2d(arena.allocate(hC.size() * 2), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        ctx.copy_sync(dBias.data, hBias.data(), dBias.nbytes());
+        ctx.copy_sync(dRes.data, hRes.data(), dRes.nbytes());
+
+        for (EpilogueKind epi : {EpilogueKind::None, EpilogueKind::BiasSiLU, EpilogueKind::BiasResidualAdd}) {
+            DeviceArena work(ctx, 4 * 1024 * 1024);
+            GraphBuilder gb(ctx, work);
+            auto tA = gb.bind_external(dA), tB = gb.bind_external(dB), tC = gb.bind_external(dC);
+            auto tBi = gb.bind_external(dBias), tRe = gb.bind_external(dRes);
+            gb.gemm_bf16(tA, tB, tC, epi, tBi, tRe);
+            ExecutableGraph g = gb.compile(true);
+            check_true(g.stats().lowered_plan[0].find("grf256") != std::string::npos,
+                       "S2 auto-routed to grf256 path");
+            g.replay(true);
+            ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+
+            int errs = 0;
+            for (int r = 0; r < M; r += 64) {
+                for (int c = 0; c < N; c += 17) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k)
+                        acc += static_cast<double>(static_cast<float>(hA[static_cast<size_t>(r) * K + k])) *
+                               static_cast<double>(static_cast<float>(hB[static_cast<size_t>(k) * N + c]));
+                    if (epi == EpilogueKind::BiasSiLU || epi == EpilogueKind::BiasResidualAdd)
+                        acc += static_cast<float>(hBias[c]);
+                    if (epi == EpilogueKind::BiasSiLU) acc = acc / (1.0 + std::exp(-acc));
+                    if (epi == EpilogueKind::BiasResidualAdd)
+                        acc += static_cast<float>(hRes[static_cast<size_t>(r) * N + c]);
+                    float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                    float got = static_cast<float>(hC[static_cast<size_t>(r) * N + c]);
+                    if (!(std::abs(got - ref) <= 3e-2f + 3e-2f * std::abs(ref))) ++errs;
+                }
+            }
+            check_true(errs == 0, "S2 grf256 GEMM 0 errors");
+        }
+    }
+
+    // 2. Large unaligned Aila shape bf16 (300x2560x512) & odd int8 (197x313x195)
+    arena.reset();
+    {
+        const int M = 300, N = 2560, K = 512;
+        std::vector<bf16> hA(M * K), hB(K * N), hC(M * N);
+        fill_bf16(hA, 1201); fill_bf16(hB, 1202);
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), M, K, DType::BF16);
+        auto dB = TensorView::make_2d(arena.allocate(hB.size() * 2), K, N, DType::BF16);
+        auto dC = TensorView::make_2d(arena.allocate(hC.size() * 2), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        gemm_bf16(ctx, dA, dB, dC);
+        ctx.sync_compute();
+        ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+        int errs = 0;
+        for (int r = 0; r < M; r += 11) {
+            for (int c = 0; c < N; c += 19) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k)
+                    acc += static_cast<double>(static_cast<float>(hA[r * K + k])) *
+                           static_cast<double>(static_cast<float>(hB[k * N + c]));
+                float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                float got = static_cast<float>(hC[r * N + c]);
+                if (!(std::abs(got - ref) <= 3e-2f + 3e-2f * std::abs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "Large unaligned bf16 ESIMD tiled tail 0 errors");
+    }
+    arena.reset();
+    {
+        const int M = 197, N = 313, K = 195;
+        std::vector<int8_t> hA(M * K), hB(K * N);
+        std::vector<int32_t> hC(M * N);
+        fill_i8(hA, 1203); fill_i8(hB, 1204);
+        auto dA = TensorView::make_2d(arena.allocate(hA.size()), M, K, DType::I8);
+        auto dB = TensorView::make_2d(arena.allocate(hB.size()), K, N, DType::I8);
+        auto dC = TensorView::make_2d(arena.allocate(hC.size() * 4), M, N, DType::I32);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        gemm_int8(ctx, dA, dB, dC);
+        ctx.sync_compute();
+        ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+        int errs = 0;
+        for (int r = 0; r < M; ++r) {
+            for (int c = 0; c < N; ++c) {
+                int64_t acc = 0;
+                for (int k = 0; k < K; ++k) acc += static_cast<int64_t>(hA[r * K + k]) * hB[k * N + c];
+                if (hC[r * N + c] != acc) ++errs;
+            }
+        }
+        check_true(errs == 0, "Odd int8 ESIMD tiled tail exact int64 0 errors");
+    }
+    std::printf("  [PASS] Test B2 (S2 grf256 + unaligned bf16/int8 ESIMD tiled tail: 0 errors)\n");
+}
+
+// --- Test C1: Tier-3 Generic Domain-I DAG Fusion + ocloc + Persistent Disk Cache ---
+void test_c1_tier3_fusion(Context& ctx) {
+    std::printf("[Test C1] Tier-3 Generic Domain-I DAG Fusion (OpenCL-C + ocloc + .zebin disk cache)...\n");
+    namespace fs = std::filesystem;
+    const fs::path test_cache = fs::temp_directory_path() / "aurex_v02_test_tier3_cache";
+    std::error_code ec;
+    fs::remove_all(test_cache, ec);
+    ctx.tier3_compiler().clear_memory_cache();
+    ctx.tier3_compiler().set_cache_dir(test_cache.string());
+
+    DeviceArena io_arena(ctx, 64 * 1024 * 1024);
+    DeviceArena work_arena(ctx, 32 * 1024 * 1024);
+
+    // 1. 5-op pointwise/broadcast chain: (x + r) -> bias -> scale -> silu -> mul(g) (aligned + odd!)
+    for (auto [rows, cols] : std::vector<std::pair<int, int>>{{128, 1024}, {17, 333}}) {
+        io_arena.reset();
+        std::vector<float> hx(rows * cols), hr(rows * cols), hb(cols), hg(rows * cols), ho(rows * cols);
+        fill_f32(hx, 1301 + rows); fill_f32(hr, 1302); fill_f32(hb, 1303); fill_f32(hg, 1304);
+        auto dx = TensorView::make_2d(io_arena.allocate(hx.size() * 4), rows, cols, DType::F32);
+        auto dr = TensorView::make_2d(io_arena.allocate(hr.size() * 4), rows, cols, DType::F32);
+        auto db = TensorView::make_1d(io_arena.allocate(hb.size() * 4), cols, DType::F32);
+        auto dg = TensorView::make_2d(io_arena.allocate(hg.size() * 4), rows, cols, DType::F32);
+        auto dout = TensorView::make_2d(io_arena.allocate(ho.size() * 4), rows, cols, DType::F32);
+        ctx.copy_sync(dx.data, hx.data(), dx.nbytes());
+        ctx.copy_sync(dr.data, hr.data(), dr.nbytes());
+        ctx.copy_sync(db.data, hb.data(), db.nbytes());
+        ctx.copy_sync(dg.data, hg.data(), dg.nbytes());
+
+        work_arena.reset();
+        GraphBuilder gb(ctx, work_arena);
+        auto tx = gb.bind_external(dx), tr = gb.bind_external(dr), tb = gb.bind_external(db);
+        auto tg = gb.bind_external(dg), to = gb.bind_external(dout);
+        auto t0 = gb.residual_add_f32(tx, tr);
+        auto t1 = gb.bias_add_f32(t0, tb);
+        auto t2 = gb.scale_f32(t1, 1.25f, -0.1f);
+        auto t3 = gb.silu_f32(t2);
+        gb.mul_f32(t3, tg, to);
+        ExecutableGraph exec = gb.compile(true, true);
+        check_true(exec.stats().lowered_kernels == 1 && exec.stats().tier3_fused_clusters == 1 &&
+                       exec.stats().tier3_eliminated_ops == 4 && exec.stats().arena_bytes_used == 0,
+                   "Tier-3 5-op chain fused into 1 kernel with 0 arena bytes");
+        exec.replay(true);
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const int idx = r * cols + c;
+                double v = (static_cast<double>(hx[idx]) + hr[idx] + hb[c]) * 1.25 - 0.1;
+                v = (v / (1.0 + std::exp(-v))) * hg[idx];
+                if (std::abs(ho[idx] - v) > 1e-4 + 1e-4 * std::abs(v)) ++errs;
+            }
+        }
+        check_true(errs == 0, "Tier-3 5-op pointwise chain 0 errors");
+    }
+
+    // 2. 4-op trailing row-reduction chain: (x + r) -> bias -> gelu -> rmsnorm(w, eps)
+    //    AND verify cold compile -> memory cache hit -> disk .zebin cache hit!
+    {
+        const int rows = 32, cols = 512;
+        io_arena.reset();
+        std::vector<float> hx(rows * cols), hr(rows * cols), hb(cols), hw(cols), ho(rows * cols);
+        fill_f32(hx, 1401); fill_f32(hr, 1402); fill_f32(hb, 1403); fill_f32(hw, 1404);
+        auto dx = TensorView::make_2d(io_arena.allocate(hx.size() * 4), rows, cols, DType::F32);
+        auto dr = TensorView::make_2d(io_arena.allocate(hr.size() * 4), rows, cols, DType::F32);
+        auto db = TensorView::make_1d(io_arena.allocate(hb.size() * 4), cols, DType::F32);
+        auto dw = TensorView::make_1d(io_arena.allocate(hw.size() * 4), cols, DType::F32);
+        auto dout = TensorView::make_2d(io_arena.allocate(ho.size() * 4), rows, cols, DType::F32);
+        ctx.copy_sync(dx.data, hx.data(), dx.nbytes());
+        ctx.copy_sync(dr.data, hr.data(), dr.nbytes());
+        ctx.copy_sync(db.data, hb.data(), db.nbytes());
+        ctx.copy_sync(dw.data, hw.data(), dw.nbytes());
+
+        const float eps = 1e-5f;
+        auto build_red_graph = [&]() {
+            work_arena.reset();
+            GraphBuilder gb(ctx, work_arena);
+            auto tx = gb.bind_external(dx), tr = gb.bind_external(dr);
+            auto tb = gb.bind_external(db), tw = gb.bind_external(dw), to = gb.bind_external(dout);
+            auto t0 = gb.residual_add_f32(tx, tr);
+            auto t1 = gb.bias_add_f32(t0, tb);
+            auto t2 = gb.gelu_f32(t1);
+            gb.rmsnorm_f32(t2, tw, eps, to);
+            return gb.compile(true, true);
+        };
+
+        const size_t jit_before = ctx.tier3_compiler().stats().jit_compiles;
+        ExecutableGraph g1 = build_red_graph();
+        check_true(g1.stats().lowered_kernels == 1 && g1.stats().tier3_fused_clusters == 1,
+                   "Tier-3 4-op reduction chain fused into 1 kernel");
+        check_true(ctx.tier3_compiler().stats().jit_compiles == jit_before + 1, "Cold JIT recorded");
+
+        // Memory cache hit
+        const size_t mem_before = ctx.tier3_compiler().stats().memory_hits;
+        ExecutableGraph g2 = build_red_graph();
+        check_true(ctx.tier3_compiler().stats().memory_hits == mem_before + 1, "Memory cache hit");
+
+        // Clear memory cache -> simulate fresh process -> disk .zebin native binary hit!
+        ctx.tier3_compiler().clear_memory_cache();
+        const size_t disk_before = ctx.tier3_compiler().stats().disk_hits;
+        ExecutableGraph g3 = build_red_graph();
+        check_true(ctx.tier3_compiler().stats().disk_hits == disk_before + 1, "Persistent disk .zebin cache hit");
+
+        g3.replay(true);
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            std::vector<double> pre(cols);
+            double sum_sq = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                double v = static_cast<double>(hx[r * cols + c]) + hr[r * cols + c] + hb[c];
+                double inner = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+                double g = 0.5 * v * (1.0 + std::tanh(inner));
+                pre[c] = g;
+                sum_sq += g * g;
+            }
+            double inv = 1.0 / std::sqrt(sum_sq / cols + eps);
+            for (int c = 0; c < cols; ++c) {
+                double ref = pre[c] * inv * hw[c];
+                if (std::abs(ho[r * cols + c] - ref) > 2e-4 + 2e-4 * std::abs(ref)) ++errs;
+            }
+        }
+        check_true(errs == 0, "Tier-3 4-op GELU+RMSNorm fused chain 0 errors");
+        std::printf("  Cache stats: jit=%zu, mem_hits=%zu, disk_hits=%zu\n",
+                    ctx.tier3_compiler().stats().jit_compiles,
+                    ctx.tier3_compiler().stats().memory_hits,
+                    ctx.tier3_compiler().stats().disk_hits);
+    }
+
+    fs::remove_all(test_cache, ec);
+    std::printf("  [PASS] Test C1 (Tier-3 Pointwise + Reduction DAG Fusion + Disk .zebin Cache: 0 errors)\n");
+}
+
+} // namespace
+
+int main() {
+    try {
+        Context ctx;
+        const auto& info = ctx.device_info();
+        std::printf("=== Aurex v0.2 Verification Suite ===\n");
+        std::printf("Device: %s (EUs=%u, compute_ord=%u, copy_ord=%u)\n\n",
+                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal);
+        test_a1_sdpa_decode(ctx);
+        test_a2_sdpa_prefill(ctx);
+        test_a3_bf16_domain1(ctx);
+        test_a4_int4_nf4(ctx);
+        test_b1_swiglu_gemm(ctx);
+        test_b2_grf256_and_tiled_tail(ctx);
+        test_c1_tier3_fusion(ctx);
+        std::printf("\nALL 7 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
+        return 1;
+    }
+}

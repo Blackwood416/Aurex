@@ -65,7 +65,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<NativeKernelEntry>> entries_;
 };
 
-// --- Internal kernel emitters (defined in src/kernels/*.cpp, invoked by GraphBuilder::compile) ---
+// --- Internal kernel emitters (invoked by GraphBuilder::compile) ---
 
 std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& A, const TensorView& B,
@@ -73,11 +73,85 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView* bias,
                                 const TensorView* residual);
 
+std::string append_gemm_bf16_grf256_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& A, const TensorView& B,
+                                       const TensorView& C, EpilogueKind epi,
+                                       const TensorView* bias,
+                                       const TensorView* residual);
+
+std::string append_swiglu_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& A,
+                                       const TensorView& W_gate,
+                                       const TensorView& W_up,
+                                       const TensorView& Out,
+                                       const TensorView* bias_gate,
+                                       const TensorView* bias_up);
+
 std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& A, const TensorView& B,
                                 const TensorView& C, EpilogueKind epi,
                                 const TensorView* bias,
                                 const TensorView* residual);
+
+std::string append_sdpa_decode_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& Q,
+                                       const TensorView& K_cache,
+                                       const TensorView& V_cache,
+                                       const TensorView& Out,
+                                       int num_heads, int num_kv_heads,
+                                       int seq_len, int max_seq_len, float scale);
+
+std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                        const TensorView& Q,
+                                        const TensorView& K,
+                                        const TensorView& V,
+                                        const TensorView& Out,
+                                        int num_heads, int num_kv_heads,
+                                        int seq_len_q, int seq_len_kv,
+                                        bool causal, int start_pos,
+                                        int kv_stride, float scale);
+
+std::string append_rmsnorm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                   const TensorView& x, const TensorView& weight,
+                                   const TensorView& out, float eps);
+
+std::string append_fused_add_rmsnorm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                             const TensorView& x,
+                                             const TensorView& residual,
+                                             const TensorView& weight,
+                                             const TensorView& y_sum_out,
+                                             const TensorView& norm_out,
+                                             float eps);
+
+std::string append_rope_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& q, const TensorView* k,
+                                int num_heads_q, int num_heads_kv,
+                                int head_dim, int rotary_dim,
+                                int start_pos, float theta);
+
+std::string append_gemv_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& W_nk, const TensorView& x,
+                                const TensorView& y);
+
+std::string append_gemv_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                    const TensorView& W_packed, const TensorView& absmax,
+                                    const TensorView& x, const TensorView& y,
+                                    int group_size, const TensorView* quant_map);
+
+std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                     const TensorView& W_packed, const TensorView& scales,
+                                     const TensorView& x, const TensorView& y,
+                                     int group_size);
+
+std::string append_gemm_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                    const TensorView& A, const TensorView& W_packed,
+                                    const TensorView& absmax, const TensorView& C,
+                                    int group_size, const TensorView* quant_map);
+
+std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                     const TensorView& A, const TensorView& W_packed,
+                                     const TensorView& scales, const TensorView& C,
+                                     int group_size);
 
 std::string append_bias_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                     const TensorView& x, const TensorView& bias,
@@ -86,6 +160,10 @@ std::string append_bias_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_l
 std::string append_silu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& x, const TensorView& out);
 
+std::string append_mul_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                               const TensorView& a, const TensorView& b,
+                               const TensorView& out);
+
 std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& x, const TensorView& residual,
                                         const TensorView& out);
@@ -93,6 +171,24 @@ std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t c
 std::string append_residual_add_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                        const TensorView& x, const TensorView& residual,
                                        const TensorView& out);
+
+std::string append_mul_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                              const TensorView& a, const TensorView& b,
+                              const TensorView& out);
+
+std::string append_bias_add_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                   const TensorView& x, const TensorView& bias,
+                                   const TensorView& out);
+
+std::string append_silu_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                               const TensorView& x, const TensorView& out);
+
+std::string append_gelu_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                               const TensorView& x, const TensorView& out);
+
+std::string append_scale_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& x, float alpha, float beta,
+                                const TensorView& out);
 
 std::string append_rmsnorm_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& x, const TensorView& weight,

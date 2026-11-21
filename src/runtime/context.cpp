@@ -1,4 +1,5 @@
 #include "aurex/context.hpp"
+#include "aurex/fusion.hpp"
 #include "internal/kernel_registry.hpp"
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
@@ -35,6 +36,7 @@ Context::~Context() {
         sync_all();
     } catch (...) {
     }
+    tier3_compiler_.reset();
     registry_.reset();
     if (ze_copy_imm_) {
         (void)zeCommandListDestroy(ze_copy_imm_);
@@ -44,6 +46,13 @@ Context::~Context() {
         (void)zeCommandQueueDestroy(ze_compute_q_);
         ze_compute_q_ = nullptr;
     }
+}
+
+Tier3FusionCompiler& Context::tier3_compiler() {
+    if (!tier3_compiler_) {
+        tier3_compiler_ = std::make_unique<Tier3FusionCompiler>(*this);
+    }
+    return *tier3_compiler_;
 }
 
 void Context::init_level_zero() {

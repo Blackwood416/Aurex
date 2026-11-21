@@ -5,11 +5,11 @@
 #include "aurex/types.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace aurex {
 
-// Prepacks row-major B[K, N] into P13 64B-aligned 1:1 SLM-image Btile192 layout
-// (requires K % 32 == 0, N % 192 == 0 for bf16; K % 64 == 0, N % 192 == 0 for int8).
+// --- Prepack helpers (Btile192) ---
 size_t btile192_bf16_bytes(int64_t K, int64_t N);
 size_t btile192_int8_bytes(int64_t K, int64_t N);
 
@@ -19,17 +19,127 @@ void pack_b_btile192_bf16(Context& ctx, const TensorView& B_rowmajor,
 void pack_b_btile192_int8(Context& ctx, const TensorView& B_rowmajor,
                           const TensorView& B_packed_out);
 
-// Direct eager execution APIs (use the exact same precompiled kernels as GraphBuilder).
+// --- Domain-II Matrix Kernels (bf16 / int8 / SwiGLU / S2+ grf256) ---
 void gemm_bf16(Context& ctx, const TensorView& A, const TensorView& B,
                const TensorView& C, EpilogueKind epi = EpilogueKind::None,
                const TensorView* bias = nullptr,
                const TensorView* residual = nullptr);
+
+// Explicit S2+ wide-grid grf256 multi-resident ESIMD bf16 GEMM (M%256==0, N%128==0, K%32==0).
+void gemm_bf16_grf256(Context& ctx, const TensorView& A, const TensorView& B,
+                      const TensorView& C, EpilogueKind epi = EpilogueKind::None,
+                      const TensorView* bias = nullptr,
+                      const TensorView* residual = nullptr);
+
+// Explicit boundary-guarded ESIMD XMX dpasw tiled tail kernel (for benchmarking vs aligned/scalar).
+void gemm_bf16_tiled_tail(Context& ctx, const TensorView& A, const TensorView& B,
+                          const TensorView& C, EpilogueKind epi = EpilogueKind::None,
+                          const TensorView* bias = nullptr,
+                          const TensorView* residual = nullptr);
+
+// Dual-tile horizontal-fused SwiGLU GEMM:
+// Out[M, N] = SiLU(A[M, K] @ W_gate[K, N] + bias_gate) * (A[M, K] @ W_up[K, N] + bias_up)
+// Shares A in SLM and fuses both gate & up accumulators + SiLU*mul in GRF (zero extra DRAM pass).
+void swiglu_gemm_bf16(Context& ctx, const TensorView& A,
+                      const TensorView& W_gate, const TensorView& W_up,
+                      const TensorView& Out,
+                      const TensorView* bias_gate = nullptr,
+                      const TensorView* bias_up = nullptr);
+
+// Packed Aila-style SwiGLU GEMM with concatenated W_gate_up[K, 2*N] (columns [0..N-1]=gate, [N..2N-1]=up).
+void swiglu_gemm_packed_bf16(Context& ctx, const TensorView& A,
+                             const TensorView& W_gate_up, const TensorView& Out,
+                             const TensorView* bias_gate_up = nullptr);
 
 void gemm_int8(Context& ctx, const TensorView& A, const TensorView& B,
                const TensorView& C, EpilogueKind epi = EpilogueKind::None,
                const TensorView* bias = nullptr,
                const TensorView* residual = nullptr);
 
+// --- Direction A: Aila Core Operators ---
+
+// bf16 Decode SDPA (Q=1 per batch*head, SDPA_ORDER=1 round-robin K/V scan near 403 GB/s DRAM roof).
+// Q:       [B, num_heads, head_dim] (or flattened [B, num_heads * head_dim]) BF16
+// K_cache: [B, num_kv_heads, max_seq, head_dim] (or [num_kv_heads, max_seq, head_dim] when B==1) BF16
+// V_cache: same layout as K_cache, BF16
+// Out:     same layout as Q, BF16
+// scale <= 0 defaults to 1.0f / sqrt(head_dim).
+void sdpa_decode_bf16(Context& ctx, const TensorView& Q,
+                      const TensorView& K_cache, const TensorView& V_cache,
+                      const TensorView& Out,
+                      int num_heads, int num_kv_heads,
+                      int seq_len, int max_seq_len = 0,
+                      float scale = 0.0f);
+
+// bf16 Prefill SDPA (Online-Softmax FlashAttention, GQA + optional causal mask).
+// Q:   [seq_len_q, num_heads * head_dim] BF16
+// K/V: [num_kv_heads, max_seq_kv, head_dim] BHSD BF16 (kv_stride = max_seq_kv, defaults to seq_len_kv)
+// Out: [seq_len_q, num_heads * head_dim] BF16
+void sdpa_prefill_bf16(Context& ctx, const TensorView& Q,
+                       const TensorView& K, const TensorView& V,
+                       const TensorView& Out,
+                       int num_heads, int num_kv_heads,
+                       int seq_len_q, int seq_len_kv,
+                       bool causal = true, int start_pos = 0,
+                       int kv_stride = 0, float scale = 0.0f);
+
+// bf16 RMSNorm & Fused ResidualAdd + RMSNorm (Aila semantics: f32 reduction, bf16 IO).
+void rmsnorm_bf16(Context& ctx, const TensorView& x, const TensorView& weight,
+                  const TensorView& out, float eps = 1e-6f);
+
+void fused_add_rmsnorm_bf16(Context& ctx, const TensorView& x,
+                            const TensorView& residual, const TensorView& weight,
+                            const TensorView& y_sum_out, const TensorView& norm_out,
+                            float eps = 1e-6f);
+
+// bf16 RoPE in-place (Aila half-rotation: i0 = d, i1 = d + rotary_dim/2; supports partial rotary).
+// q: [seq_len, num_heads_q * head_dim] BF16 (modified in-place)
+// k: [seq_len, num_heads_kv * head_dim] BF16 (modified in-place, may be null/invalid to rotate Q only)
+void rope_bf16(Context& ctx, const TensorView& q, const TensorView* k,
+               int num_heads_q, int num_heads_kv,
+               int head_dim, int rotary_dim,
+               int start_pos, float theta = 1000000.0f);
+
+// bf16 GEMV aligned with Aila ops::bf16_gemv_bf16:
+// Y[rows, M] = X[rows, K] @ W[M, K]^T (W is [out_features, in_features] row-major, zero transpose).
+// Supports 1D x[K]/y[M] (rows=1) or 2D X[rows, K]/Y[rows, M] (optimized for rows=1..4 weight reuse).
+void gemv_bf16(Context& ctx, const TensorView& W_nk, const TensorView& x,
+               const TensorView& y);
+
+// --- INT4 / NF4 Weight-Only Quantization Helpers & Operators (Aila Bnb4BitLinear compatible) ---
+
+// Quantizes row-major f32/bf16 weights W[N, K] into packed u8[N, K/2] + f32 scales[N, K/group_size].
+// High nibble = even element (2*i), low nibble = odd element (2*i+1).
+void quantize_nf4_host(const float* w_nk, int N, int K, int group_size,
+                       std::vector<uint8_t>& packed_out,
+                       std::vector<float>& absmax_out,
+                       const float* quant_map = nullptr);
+
+void quantize_int4_sym_host(const float* w_nk, int N, int K, int group_size,
+                            std::vector<uint8_t>& packed_out,
+                            std::vector<float>& scales_out);
+
+// Weight-only 4-bit GEMV: Y[rows, N] = X[rows, K] @ dequant(W_packed[N, K/2], scales)^T.
+void gemv_nf4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& absmax,
+                   const TensorView& x, const TensorView& y,
+                   int group_size = 64, const TensorView* quant_map = nullptr);
+
+void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
+                    const TensorView& x, const TensorView& y,
+                    int group_size = 64);
+
+// Weight-only 4-bit GEMM: C[M, N] = A[M, K] @ dequant(W_packed[N, K/2], scales)^T.
+// Uses ESIMD XMX dpasw<8,8> on-the-fly dequantization in SLM staging (zero extra dequant buffer).
+void gemm_nf4_bf16(Context& ctx, const TensorView& A,
+                   const TensorView& W_packed, const TensorView& absmax,
+                   const TensorView& C, int group_size = 64,
+                   const TensorView* quant_map = nullptr);
+
+void gemm_int4_bf16(Context& ctx, const TensorView& A,
+                    const TensorView& W_packed, const TensorView& scales,
+                    const TensorView& C, int group_size = 64);
+
+// --- Domain-I f32 & bf16 Base Operators ---
 void rmsnorm_f32(Context& ctx, const TensorView& x, const TensorView& weight,
                  const TensorView& out, float eps = 1e-5f);
 
@@ -48,14 +158,29 @@ void bias_add_bf16(Context& ctx, const TensorView& x, const TensorView& bias,
 
 void silu_bf16(Context& ctx, const TensorView& x, const TensorView& out);
 
+void mul_bf16(Context& ctx, const TensorView& a, const TensorView& b,
+              const TensorView& out);
+
 void residual_add_bf16(Context& ctx, const TensorView& x,
                        const TensorView& residual, const TensorView& out);
 
 void residual_add_f32(Context& ctx, const TensorView& x,
                       const TensorView& residual, const TensorView& out);
 
-// Launches a single-thread TDR-calibrated GPU doorbell echo kernel over UncachedHostBuffer
-// for verifying CPU <-> GPU zero-exit ping-pong coherency.
+void mul_f32(Context& ctx, const TensorView& a, const TensorView& b,
+             const TensorView& out);
+
+void bias_add_f32(Context& ctx, const TensorView& x, const TensorView& bias,
+                  const TensorView& out);
+
+void silu_f32(Context& ctx, const TensorView& x, const TensorView& out);
+
+void gelu_f32(Context& ctx, const TensorView& x, const TensorView& out);
+
+void scale_f32(Context& ctx, const TensorView& x, float alpha, float beta,
+               const TensorView& out);
+
+// Launches a single-thread TDR-calibrated GPU doorbell echo kernel over UncachedHostBuffer.
 sycl::event launch_doorbell_pingpong(Context& ctx, DoorbellBlock* doorbell,
                                      uint32_t rounds, uint32_t max_spins);
 
