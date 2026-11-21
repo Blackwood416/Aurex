@@ -1,0 +1,684 @@
+#include "aurex/aurex.hpp"
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <thread>
+#include <vector>
+
+using namespace aurex;
+
+namespace {
+
+void check_true(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        std::exit(1);
+    }
+}
+
+void fill_bf16(std::vector<bf16>& v, uint32_t seed, float lo = -0.5f, float hi = 0.5f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (auto& x : v) x = bf16(dist(rng));
+}
+
+void fill_f32(std::vector<float>& v, uint32_t seed, float lo = -1.0f, float hi = 1.0f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (auto& x : v) x = dist(rng);
+}
+
+void fill_i8(std::vector<int8_t>& v, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(-12, 12);
+    for (auto& x : v) x = static_cast<int8_t>(dist(rng));
+}
+
+void fill_i32(std::vector<int32_t>& v, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int32_t> dist(-100, 100);
+    for (auto& x : v) x = dist(rng);
+}
+
+int compare_bf16_cpu_gemm(const std::vector<bf16>& A, const std::vector<bf16>& B,
+                          const std::vector<bf16>& C_gpu,
+                          const std::vector<bf16>* bias,
+                          const std::vector<bf16>* res,
+                          int M, int N, int K, EpilogueKind epi,
+                          double& max_err) {
+    int errors = 0;
+    max_err = 0.0;
+    // Sample all rows for small M, or 64 distributed rows for large M to keep test fast.
+    const int row_step = (M > 128) ? (M / 64) : 1;
+    for (int r = 0; r < M; r += row_step) {
+        for (int c = 0; c < N; ++c) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) {
+                acc += static_cast<double>(static_cast<float>(A[static_cast<size_t>(r) * K + k])) *
+                       static_cast<double>(static_cast<float>(B[static_cast<size_t>(k) * N + c]));
+            }
+            if (epi == EpilogueKind::Bias || epi == EpilogueKind::BiasSiLU ||
+                epi == EpilogueKind::BiasResidualAdd) {
+                acc += static_cast<double>(static_cast<float>((*bias)[c]));
+            }
+            if (epi == EpilogueKind::SiLU || epi == EpilogueKind::BiasSiLU) {
+                acc = acc / (1.0 + std::exp(-acc));
+            }
+            if (epi == EpilogueKind::ResidualAdd || epi == EpilogueKind::BiasResidualAdd) {
+                acc += static_cast<double>(static_cast<float>((*res)[static_cast<size_t>(r) * N + c]));
+            }
+            const float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+            const float got = static_cast<float>(C_gpu[static_cast<size_t>(r) * N + c]);
+            const double diff = std::abs(static_cast<double>(got) - static_cast<double>(ref));
+            const double tol = 2e-2 + 2e-2 * std::abs(static_cast<double>(ref));
+            if (diff > max_err) max_err = diff;
+            if (!(diff <= tol) || std::isnan(got)) ++errors;
+        }
+    }
+    return errors;
+}
+
+int compare_int8_cpu_gemm(const std::vector<int8_t>& A, const std::vector<int8_t>& B,
+                          const std::vector<int32_t>& C_gpu,
+                          const std::vector<int32_t>* bias,
+                          const std::vector<int32_t>* res,
+                          int M, int N, int K, EpilogueKind epi) {
+    int errors = 0;
+    const int row_step = (M > 128) ? (M / 64) : 1;
+    for (int r = 0; r < M; r += row_step) {
+        for (int c = 0; c < N; ++c) {
+            int64_t acc = 0;
+            for (int k = 0; k < K; ++k) {
+                acc += static_cast<int64_t>(A[static_cast<size_t>(r) * K + k]) *
+                       static_cast<int64_t>(B[static_cast<size_t>(k) * N + c]);
+            }
+            if (epi == EpilogueKind::Bias || epi == EpilogueKind::BiasResidualAdd) {
+                acc += static_cast<int64_t>((*bias)[c]);
+            }
+            if (epi == EpilogueKind::ResidualAdd || epi == EpilogueKind::BiasResidualAdd) {
+                acc += static_cast<int64_t>((*res)[static_cast<size_t>(r) * N + c]);
+            }
+            if (static_cast<int64_t>(C_gpu[static_cast<size_t>(r) * N + c]) != acc) {
+                ++errors;
+            }
+        }
+    }
+    return errors;
+}
+
+void test_1_context_memory_events(Context& ctx) {
+    std::printf("[Test 1] Context, L0 Topology, DeviceArena & Static EventPool...\n");
+    const auto& info = ctx.device_info();
+    std::printf("  Device: %s (EUs=%u, VRAM=%.2f GiB, compute_ord=%u, copy_ord=%u, dedicated_copy=%s, ur_v2=%s)\n",
+                info.name.c_str(), info.num_eus,
+                static_cast<double>(info.vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                info.compute_ordinal, info.copy_ordinal,
+                info.has_dedicated_copy_engine ? "true" : "false",
+                info.sycl_queue_is_immediate ? "true" : "false");
+    check_true(info.num_eus > 0, "num_eus > 0");
+    check_true(info.queue_groups.size() >= 1, "queue_groups >= 1");
+
+    DeviceArena arena(ctx, 4 * 1024 * 1024);
+    void* p0 = arena.allocate(100, 256);
+    void* p1 = arena.allocate(500, 256);
+    check_true((reinterpret_cast<uintptr_t>(p0) & 255u) == 0, "arena p0 aligned 256B");
+    check_true((reinterpret_cast<uintptr_t>(p1) & 255u) == 0, "arena p1 aligned 256B");
+    check_true(p1 > p0, "arena bump monotonic");
+    arena.reset();
+    check_true(arena.used() == 0, "arena reset to 0");
+
+    EventPool pool(ctx, 8, true, false);
+    pool.host_signal(0);
+    pool.host_sync(0);
+    pool.reset(0);
+    pool.reset_all();
+    std::printf("  [PASS] Test 1\n");
+}
+
+void test_2_bf16_gemm(Context& ctx) {
+    std::printf("[Test 2] bf16 GEMM (P13 dpasw fast-path RowMajor/Btile192 + all 6 epilogues + odd tail)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    // 2a: Aligned S1 (1024x1536x512) RowMajor + Btile192 + all 6 Epilogues
+    {
+        const int M = 1024, N = 1536, K = 512;
+        std::vector<bf16> hA(M * K), hB(K * N), hBias(N), hRes(M * N), hC(M * N);
+        fill_bf16(hA, 11);
+        fill_bf16(hB, 12);
+        fill_bf16(hBias, 13);
+        fill_bf16(hRes, 14);
+
+        auto dA = TensorView::make_2d(arena.allocate(M * K * 2), M, K, DType::BF16);
+        auto dB = TensorView::make_2d(arena.allocate(K * N * 2), K, N, DType::BF16);
+        auto dBp = TensorView::make_2d(arena.allocate(btile192_bf16_bytes(K, N)),
+                                       K, N, DType::BF16, BLayout::Btile192);
+        auto dBias = TensorView::make_1d(arena.allocate(N * 2), N, DType::BF16);
+        auto dRes = TensorView::make_2d(arena.allocate(M * N * 2), M, N, DType::BF16);
+        auto dC = TensorView::make_2d(arena.allocate(M * N * 2), M, N, DType::BF16);
+
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        ctx.copy_sync(dBias.data, hBias.data(), dBias.nbytes());
+        ctx.copy_sync(dRes.data, hRes.data(), dRes.nbytes());
+
+        pack_b_btile192_bf16(ctx, dB, dBp);
+        ctx.sync_compute();
+
+        const EpilogueKind epis[] = {
+            EpilogueKind::None, EpilogueKind::Bias, EpilogueKind::SiLU,
+            EpilogueKind::BiasSiLU, EpilogueKind::ResidualAdd, EpilogueKind::BiasResidualAdd};
+        for (int lay = 0; lay < 2; ++lay) {
+            const TensorView& Bv = (lay == 0) ? dB : dBp;
+            for (EpilogueKind epi : epis) {
+                gemm_bf16(ctx, dA, Bv, dC, epi, &dBias, &dRes);
+                ctx.sync_compute();
+                ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+                double max_err = 0.0;
+                int errs = compare_bf16_cpu_gemm(hA, hB, hC, &hBias, &hRes, M, N, K, epi, max_err);
+                if (errs != 0) {
+                    std::fprintf(stderr, "bf16 S1 fail layout=%d epi=%s errs=%d max_err=%.4f\n",
+                                 lay, epilogue_name(epi), errs, max_err);
+                }
+                check_true(errs == 0, "bf16 S1 GEMM 0 errors");
+            }
+        }
+    }
+
+    // 2b: Odd arbitrary shape (73x211x97)
+    arena.reset();
+    {
+        const int M = 73, N = 211, K = 97;
+        std::vector<bf16> hA(M * K), hB(K * N), hBias(N), hRes(M * N), hC(M * N);
+        fill_bf16(hA, 21);
+        fill_bf16(hB, 22);
+        fill_bf16(hBias, 23);
+        fill_bf16(hRes, 24);
+        auto dA = TensorView::make_2d(arena.allocate(M * K * 2), M, K, DType::BF16);
+        auto dB = TensorView::make_2d(arena.allocate(K * N * 2), K, N, DType::BF16);
+        auto dBias = TensorView::make_1d(arena.allocate(N * 2), N, DType::BF16);
+        auto dRes = TensorView::make_2d(arena.allocate(M * N * 2), M, N, DType::BF16);
+        auto dC = TensorView::make_2d(arena.allocate(M * N * 2), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        ctx.copy_sync(dBias.data, hBias.data(), dBias.nbytes());
+        ctx.copy_sync(dRes.data, hRes.data(), dRes.nbytes());
+
+        for (EpilogueKind epi : {EpilogueKind::None, EpilogueKind::BiasSiLU,
+                                 EpilogueKind::BiasResidualAdd}) {
+            gemm_bf16(ctx, dA, dB, dC, epi, &dBias, &dRes);
+            ctx.sync_compute();
+            ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+            double max_err = 0.0;
+            int errs = compare_bf16_cpu_gemm(hA, hB, hC, &hBias, &hRes, M, N, K, epi, max_err);
+            check_true(errs == 0, "bf16 odd tail GEMM 0 errors");
+        }
+    }
+    std::printf("  [PASS] Test 2 (12 S1 fast-path + 3 odd-tail variants: 0 errors)\n");
+}
+
+void test_3_int8_gemm(Context& ctx) {
+    std::printf("[Test 3] int8 GEMM (P13 BK=64 full-wave RowMajor/Btile192 + epilogues + odd tail)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    // 3a: Aligned S1 (1024x1536x512)
+    {
+        const int M = 1024, N = 1536, K = 512;
+        std::vector<int8_t> hA(M * K), hB(K * N);
+        std::vector<int32_t> hBias(N), hRes(M * N), hC(M * N);
+        fill_i8(hA, 31);
+        fill_i8(hB, 32);
+        fill_i32(hBias, 33);
+        fill_i32(hRes, 34);
+
+        auto dA = TensorView::make_2d(arena.allocate(M * K), M, K, DType::I8);
+        auto dB = TensorView::make_2d(arena.allocate(K * N), K, N, DType::I8);
+        auto dBp = TensorView::make_2d(arena.allocate(btile192_int8_bytes(K, N)),
+                                       K, N, DType::I8, BLayout::Btile192);
+        auto dBias = TensorView::make_1d(arena.allocate(N * 4), N, DType::I32);
+        auto dRes = TensorView::make_2d(arena.allocate(M * N * 4), M, N, DType::I32);
+        auto dC = TensorView::make_2d(arena.allocate(M * N * 4), M, N, DType::I32);
+
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        ctx.copy_sync(dBias.data, hBias.data(), dBias.nbytes());
+        ctx.copy_sync(dRes.data, hRes.data(), dRes.nbytes());
+
+        pack_b_btile192_int8(ctx, dB, dBp);
+        ctx.sync_compute();
+
+        for (int lay = 0; lay < 2; ++lay) {
+            const TensorView& Bv = (lay == 0) ? dB : dBp;
+            for (EpilogueKind epi : {EpilogueKind::None, EpilogueKind::Bias,
+                                     EpilogueKind::ResidualAdd, EpilogueKind::BiasResidualAdd}) {
+                gemm_int8(ctx, dA, Bv, dC, epi, &dBias, &dRes);
+                ctx.sync_compute();
+                ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+                int errs = compare_int8_cpu_gemm(hA, hB, hC, &hBias, &hRes, M, N, K, epi);
+                check_true(errs == 0, "int8 S1 GEMM exact 0 errors");
+            }
+        }
+    }
+
+    // 3b: Odd arbitrary shape (61x199x83)
+    arena.reset();
+    {
+        const int M = 61, N = 199, K = 83;
+        std::vector<int8_t> hA(M * K), hB(K * N);
+        std::vector<int32_t> hBias(N), hRes(M * N), hC(M * N);
+        fill_i8(hA, 41);
+        fill_i8(hB, 42);
+        fill_i32(hBias, 43);
+        fill_i32(hRes, 44);
+        auto dA = TensorView::make_2d(arena.allocate(M * K), M, K, DType::I8);
+        auto dB = TensorView::make_2d(arena.allocate(K * N), K, N, DType::I8);
+        auto dBias = TensorView::make_1d(arena.allocate(N * 4), N, DType::I32);
+        auto dRes = TensorView::make_2d(arena.allocate(M * N * 4), M, N, DType::I32);
+        auto dC = TensorView::make_2d(arena.allocate(M * N * 4), M, N, DType::I32);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        ctx.copy_sync(dBias.data, hBias.data(), dBias.nbytes());
+        ctx.copy_sync(dRes.data, hRes.data(), dRes.nbytes());
+
+        gemm_int8(ctx, dA, dB, dC, EpilogueKind::BiasResidualAdd, &dBias, &dRes);
+        ctx.sync_compute();
+        ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+        int errs = compare_int8_cpu_gemm(hA, hB, hC, &hBias, &hRes, M, N, K,
+                                         EpilogueKind::BiasResidualAdd);
+        check_true(errs == 0, "int8 odd tail GEMM exact 0 errors");
+    }
+    std::printf("  [PASS] Test 3 (8 S1 fast-path + odd-tail exact int64 match: 0 errors)\n");
+}
+
+void test_4_domain1_ops(Context& ctx) {
+    std::printf("[Test 4] Domain-I ops (RMSNorm, FusedAddRMSNorm, Softmax, GEMV, aligned + odd)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    for (auto [rows, cols] : std::vector<std::pair<int, int>>{{64, 4096}, {17, 333}}) {
+        arena.reset();
+        std::vector<float> hx(rows * cols), hr(rows * cols), hw(cols), hy(rows * cols), ho(rows * cols);
+        fill_f32(hx, 51);
+        fill_f32(hr, 52);
+        fill_f32(hw, 53);
+
+        auto dx = TensorView::make_2d(arena.allocate(rows * cols * 4), rows, cols, DType::F32);
+        auto dr = TensorView::make_2d(arena.allocate(rows * cols * 4), rows, cols, DType::F32);
+        auto dw = TensorView::make_1d(arena.allocate(cols * 4), cols, DType::F32);
+        auto dy = TensorView::make_2d(arena.allocate(rows * cols * 4), rows, cols, DType::F32);
+        auto dout = TensorView::make_2d(arena.allocate(rows * cols * 4), rows, cols, DType::F32);
+
+        ctx.copy_sync(dx.data, hx.data(), dx.nbytes());
+        ctx.copy_sync(dr.data, hr.data(), dr.nbytes());
+        ctx.copy_sync(dw.data, hw.data(), dw.nbytes());
+
+        // RMSNorm
+        const float eps = 1e-5f;
+        rmsnorm_f32(ctx, dx, dw, dout, eps);
+        ctx.sync_compute();
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                double v = hx[r * cols + c];
+                s += v * v;
+            }
+            double inv = 1.0 / std::sqrt(s / cols + eps);
+            for (int c = 0; c < cols; ++c) {
+                double ref = hx[r * cols + c] * inv * hw[c];
+                if (std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+            }
+        }
+        check_true(errs == 0, "rmsnorm_f32 0 errors");
+
+        // FusedAddRMSNorm
+        fused_add_rmsnorm_f32(ctx, dx, dr, dw, dy, dout, eps);
+        ctx.sync_compute();
+        ctx.copy_sync(hy.data(), dy.data, dy.nbytes());
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        for (int r = 0; r < rows; ++r) {
+            double s = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                double sum = static_cast<double>(hx[r * cols + c]) + hr[r * cols + c];
+                if (std::abs(hy[r * cols + c] - sum) > 1e-5) ++errs;
+                s += sum * sum;
+            }
+            double inv = 1.0 / std::sqrt(s / cols + eps);
+            for (int c = 0; c < cols; ++c) {
+                double sum = static_cast<double>(hx[r * cols + c]) + hr[r * cols + c];
+                double ref = sum * inv * hw[c];
+                if (std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+            }
+        }
+        check_true(errs == 0, "fused_add_rmsnorm_f32 0 errors");
+
+        // Softmax
+        softmax_f32(ctx, dx, dout);
+        ctx.sync_compute();
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        for (int r = 0; r < rows; ++r) {
+            double mx = -1e30;
+            for (int c = 0; c < cols; ++c) mx = std::max(mx, static_cast<double>(hx[r * cols + c]));
+            double denom = 0.0;
+            for (int c = 0; c < cols; ++c) denom += std::exp(hx[r * cols + c] - mx);
+            for (int c = 0; c < cols; ++c) {
+                double ref = std::exp(hx[r * cols + c] - mx) / denom;
+                if (std::abs(ho[r * cols + c] - ref) > 1e-4) ++errs;
+            }
+        }
+        check_true(errs == 0, "softmax_f32 0 errors");
+
+        // GEMV
+        auto dvec = TensorView::make_1d(arena.allocate(cols * 4), cols, DType::F32);
+        auto dgemv_out = TensorView::make_1d(arena.allocate(rows * 4), rows, DType::F32);
+        ctx.copy_sync(dvec.data, hw.data(), dvec.nbytes());
+        gemv_f32(ctx, dx, dvec, dgemv_out);
+        ctx.sync_compute();
+        std::vector<float> hgemv(rows);
+        ctx.copy_sync(hgemv.data(), dgemv_out.data, dgemv_out.nbytes());
+        for (int r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < cols; ++c) acc += static_cast<double>(hx[r * cols + c]) * hw[c];
+            if (std::abs(hgemv[r] - acc) > 1e-3 + 1e-3 * std::abs(acc)) ++errs;
+        }
+        check_true(errs == 0, "gemv_f32 0 errors");
+    }
+    std::printf("  [PASS] Test 4 (aligned + odd Domain-I ops: 0 errors)\n");
+}
+
+void test_5_graph_fusion_and_dynamic_replay(Context& ctx) {
+    std::printf("[Test 5] GraphBuilder Auto-Fusion + Arena Reuse + Native L0 Regular List + GraphControl...\n");
+    DeviceArena io_arena(ctx, 64 * 1024 * 1024);
+    DeviceArena work_arena(ctx, 64 * 1024 * 1024);
+
+    // 5a: FFN + Residual + AddRMSNorm pipeline (7 recorded ops -> fused to 3 kernels!)
+    const int M = 256, K1 = 256, N1 = 384, N2 = 192;
+    std::vector<bf16> hX(M * K1), hW1(K1 * N1), hB1(N1), hW2(N1 * N2), hRes(M * N2);
+    std::vector<float> hFx(64 * 512), hFr(64 * 512), hFw(512);
+    fill_bf16(hX, 61);
+    fill_bf16(hW1, 62);
+    fill_bf16(hB1, 63);
+    fill_bf16(hW2, 64);
+    fill_bf16(hRes, 65);
+    fill_f32(hFx, 66);
+    fill_f32(hFr, 67);
+    fill_f32(hFw, 68);
+
+    auto dX = TensorView::make_2d(io_arena.allocate(hX.size() * 2), M, K1, DType::BF16);
+    auto dW1 = TensorView::make_2d(io_arena.allocate(hW1.size() * 2), K1, N1, DType::BF16);
+    auto dB1 = TensorView::make_1d(io_arena.allocate(hB1.size() * 2), N1, DType::BF16);
+    auto dW2 = TensorView::make_2d(io_arena.allocate(hW2.size() * 2), N1, N2, DType::BF16);
+    auto dRes = TensorView::make_2d(io_arena.allocate(hRes.size() * 2), M, N2, DType::BF16);
+    auto dOutFused = TensorView::make_2d(io_arena.allocate(M * N2 * 2), M, N2, DType::BF16);
+    auto dOutUnfused = TensorView::make_2d(io_arena.allocate(M * N2 * 2), M, N2, DType::BF16);
+
+    auto dFx = TensorView::make_2d(io_arena.allocate(hFx.size() * 4), 64, 512, DType::F32);
+    auto dFr = TensorView::make_2d(io_arena.allocate(hFr.size() * 4), 64, 512, DType::F32);
+    auto dFw = TensorView::make_1d(io_arena.allocate(hFw.size() * 4), 512, DType::F32);
+    auto dFnormFused = TensorView::make_2d(io_arena.allocate(hFx.size() * 4), 64, 512, DType::F32);
+    auto dFnormUnfused = TensorView::make_2d(io_arena.allocate(hFx.size() * 4), 64, 512, DType::F32);
+
+    ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+    ctx.copy_sync(dW1.data, hW1.data(), dW1.nbytes());
+    ctx.copy_sync(dB1.data, hB1.data(), dB1.nbytes());
+    ctx.copy_sync(dW2.data, hW2.data(), dW2.nbytes());
+    ctx.copy_sync(dRes.data, hRes.data(), dRes.nbytes());
+    ctx.copy_sync(dFx.data, hFx.data(), dFx.nbytes());
+    ctx.copy_sync(dFr.data, hFr.data(), dFr.nbytes());
+    ctx.copy_sync(dFw.data, hFw.data(), dFw.nbytes());
+
+    auto build_pipeline = [&](bool enable_fusion, TensorView out_ffn, TensorView out_norm) {
+        work_arena.reset();
+        GraphBuilder gb(ctx, work_arena);
+        auto tX = gb.bind_external(dX);
+        auto tW1 = gb.bind_external(dW1);
+        auto tB1 = gb.bind_external(dB1);
+        auto tW2 = gb.bind_external(dW2);
+        auto tRes = gb.bind_external(dRes);
+        auto tOutFFN = gb.bind_external(out_ffn);
+
+        auto tFx = gb.bind_external(dFx);
+        auto tFr = gb.bind_external(dFr);
+        auto tFw = gb.bind_external(dFw);
+        auto tOutNorm = gb.bind_external(out_norm);
+
+        // 7 logical ops:
+        auto g1 = gb.gemm_bf16(tX, tW1);         // op 1
+        auto g1b = gb.bias_add_bf16(g1, tB1);    // op 2 -> absorbed into gemm1!
+        auto g1a = gb.silu_bf16(g1b);            // op 3 -> absorbed into gemm1 (BiasSiLU)!
+        auto g2 = gb.gemm_bf16(g1a, tW2);        // op 4
+        gb.residual_add_bf16(g2, tRes, tOutFFN); // op 5 -> absorbed into gemm2 (ResidualAdd)!
+
+        auto fsum = gb.residual_add_f32(tFx, tFr);            // op 6
+        gb.rmsnorm_f32(fsum, tFw, 1e-5f, tOutNorm);           // op 7 -> fused with op 6!
+
+        return gb.compile(enable_fusion);
+    };
+
+    ExecutableGraph g_fused = build_pipeline(true, dOutFused, dFnormFused);
+    std::printf("  Fused graph: recorded=%zu -> lowered=%zu kernels (absorbed_epi=%zu, fused_d1=%zu, compile=%.1f us, arena=%zu/%zu B)\n",
+                g_fused.stats().recorded_ops, g_fused.stats().lowered_kernels,
+                g_fused.stats().absorbed_epilogues, g_fused.stats().fused_domain1_ops,
+                g_fused.stats().compile_us, g_fused.stats().arena_bytes_used,
+                g_fused.stats().arena_bytes_unshared);
+    for (size_t i = 0; i < g_fused.stats().lowered_plan.size(); ++i) {
+        std::printf("    [%zu] %s\n", i, g_fused.stats().lowered_plan[i].c_str());
+    }
+    check_true(g_fused.stats().recorded_ops == 7, "recorded_ops == 7");
+    check_true(g_fused.stats().absorbed_epilogues == 3, "absorbed_epilogues == 3");
+    check_true(g_fused.stats().fused_domain1_ops == 1, "fused_domain1_ops == 1");
+    check_true(g_fused.stats().lowered_kernels == 3, "lowered_kernels == 3");
+
+    g_fused.replay(true);
+    std::vector<bf16> hOutFused(M * N2), hOutUnfused(M * N2);
+    std::vector<float> hNormFused(64 * 512), hNormUnfused(64 * 512);
+    ctx.copy_sync(hOutFused.data(), dOutFused.data, dOutFused.nbytes());
+    ctx.copy_sync(hNormFused.data(), dFnormFused.data, dFnormFused.nbytes());
+
+    ExecutableGraph g_unfused = build_pipeline(false, dOutUnfused, dFnormUnfused);
+    check_true(g_unfused.stats().lowered_kernels == 7, "unfused lowered_kernels == 7");
+    check_true(g_unfused.stats().arena_bytes_used < g_unfused.stats().arena_bytes_unshared,
+               "arena liveness reuse reduced memory");
+    g_unfused.replay(true);
+    ctx.copy_sync(hOutUnfused.data(), dOutUnfused.data, dOutUnfused.nbytes());
+    ctx.copy_sync(hNormUnfused.data(), dFnormUnfused.data, dFnormUnfused.nbytes());
+
+    // Verify BOTH graphs independently against their exact CPU math models:
+    //   - Fused graph rounds once in fp32 after GEMM1+Bias+SiLU (higher precision!)
+    //   - Unfused graph rounds to bf16 after each standalone op (GEMM1, Bias, SiLU, GEMM2, Res)
+    int ffn_fused_errs = 0, ffn_unfused_errs = 0, norm_errs = 0;
+    double max_fused_err = 0.0, max_unfused_err = 0.0, max_norm_diff = 0.0;
+    const int row_step = 4; // check 64 distributed rows across M=256
+    for (int r = 0; r < M; r += row_step) {
+        std::vector<float> mid_fused(N1), mid_unfused(N1);
+        for (int j = 0; j < N1; ++j) {
+            double acc = 0.0;
+            for (int k = 0; k < K1; ++k) {
+                acc += static_cast<double>(static_cast<float>(hX[r * K1 + k])) *
+                       static_cast<double>(static_cast<float>(hW1[k * N1 + j]));
+            }
+            const double b = static_cast<double>(static_cast<float>(hB1[j]));
+            const double f_val = (acc + b) / (1.0 + std::exp(-(acc + b)));
+            mid_fused[j] = static_cast<float>(bf16(static_cast<float>(f_val)));
+
+            const float u0 = static_cast<float>(bf16(static_cast<float>(acc)));
+            const float u1 = static_cast<float>(bf16(u0 + static_cast<float>(b)));
+            const float u2 = u1 / (1.0f + std::exp(-u1));
+            mid_unfused[j] = static_cast<float>(bf16(u2));
+        }
+        for (int c = 0; c < N2; ++c) {
+            double acc_f = 0.0, acc_u = 0.0;
+            for (int j = 0; j < N1; ++j) {
+                const double w = static_cast<double>(static_cast<float>(hW2[j * N2 + c]));
+                acc_f += static_cast<double>(mid_fused[j]) * w;
+                acc_u += static_cast<double>(mid_unfused[j]) * w;
+            }
+            const double res_v = static_cast<double>(static_cast<float>(hRes[r * N2 + c]));
+            const float ref_f = static_cast<float>(bf16(static_cast<float>(acc_f + res_v)));
+            const float ref_u = static_cast<float>(
+                bf16(static_cast<float>(bf16(static_cast<float>(acc_u))) + static_cast<float>(res_v)));
+            const float got_f = static_cast<float>(hOutFused[r * N2 + c]);
+            const float got_u = static_cast<float>(hOutUnfused[r * N2 + c]);
+            const double df = std::abs(static_cast<double>(got_f) - ref_f);
+            const double du = std::abs(static_cast<double>(got_u) - ref_u);
+            if (df > max_fused_err) max_fused_err = df;
+            if (du > max_unfused_err) max_unfused_err = du;
+            if (!(df <= 3e-2 + 3e-2 * std::abs(ref_f))) ++ffn_fused_errs;
+            if (!(du <= 3e-2 + 3e-2 * std::abs(ref_u))) ++ffn_unfused_errs;
+        }
+    }
+    for (size_t i = 0; i < hNormFused.size(); ++i) {
+        const double d = std::abs(hNormFused[i] - hNormUnfused[i]);
+        if (d > max_norm_diff) max_norm_diff = d;
+        if (d > 1e-4) ++norm_errs;
+    }
+    std::printf("  CPU verification: fused_errs=%d (max=%.5f), unfused_errs=%d (max=%.5f), norm_errs=%d (max=%.6f)\n",
+                ffn_fused_errs, max_fused_err, ffn_unfused_errs, max_unfused_err, norm_errs, max_norm_diff);
+    check_true(ffn_fused_errs == 0 && ffn_unfused_errs == 0 && norm_errs == 0,
+               "Fused & Unfused Graphs match exact CPU references");
+
+    // 5b: Dynamic GraphControl replay across 3 distinct control updates (ZERO graph rebuild!)
+    work_arena.reset();
+    std::vector<float> hDynIn(2560), hDynOut(2560);
+    fill_f32(hDynIn, 77);
+    auto dDynIn = TensorView::make_1d(io_arena.allocate(2560 * 4), 2560, DType::F32);
+    auto dDynOut = TensorView::make_1d(io_arena.allocate(2560 * 4), 2560, DType::F32);
+    ctx.copy_sync(dDynIn.data, hDynIn.data(), dDynIn.nbytes());
+
+    GraphBuilder gb_dyn(ctx, work_arena);
+    auto tid = gb_dyn.bind_external(dDynIn);
+    auto tout = gb_dyn.bind_external(dDynOut);
+    constexpr int kDepth = 16;
+    for (int s = 0; s < kDepth - 1; ++s) tid = gb_dyn.dynamic_scale_step_f32(tid);
+    gb_dyn.dynamic_scale_step_f32(tid, tout);
+    ExecutableGraph g_dyn = gb_dyn.compile(true);
+
+    for (int r = 0; r < 3; ++r) {
+        GraphControl ctrl{};
+        ctrl.alpha = 0.98f - 0.01f * static_cast<float>(r);
+        ctrl.beta = 0.05f * static_cast<float>(r + 1);
+        g_dyn.update_control(ctrl);
+        g_dyn.replay(true);
+        ctx.copy_sync(hDynOut.data(), dDynOut.data, dDynOut.nbytes());
+        int dyn_errs = 0;
+        for (int i = 0; i < 2560; ++i) {
+            float v = hDynIn[i];
+            for (int s = 0; s < kDepth; ++s) {
+                v = v * ctrl.alpha + (ctrl.beta + static_cast<float>(s) * 1e-4f);
+            }
+            if (std::abs(hDynOut[i] - v) > 1e-3f) ++dyn_errs;
+        }
+        check_true(dyn_errs == 0, "Dynamic GraphControl replay 0 errors");
+    }
+    std::printf("  [PASS] Test 5 (Auto-Fusion 7->3 kernels + Arena Reuse + 3x Dynamic GraphControl: 0 errors)\n");
+}
+
+void test_6_copy_engine_overlap(Context& ctx) {
+    std::printf("[Test 6] Dedicated ordinal 1 Main Copy Engine async H2D/D2H + Compute overlap...\n");
+    DeviceArena arena(ctx, 48 * 1024 * 1024);
+    EventPool events(ctx, 4, true, false);
+
+    const size_t copy_bytes = 8 * 1024 * 1024;
+    PinnedHostBuffer h_src(ctx, copy_bytes);
+    PinnedHostBuffer h_dst(ctx, copy_bytes);
+    auto* src_u32 = h_src.as<uint32_t>();
+    auto* dst_u32 = h_dst.as<uint32_t>();
+    for (size_t i = 0; i < copy_bytes / 4; ++i) src_u32[i] = static_cast<uint32_t>(i * 2654435761u);
+    std::memset(dst_u32, 0, copy_bytes);
+
+    void* d_copy_buf = arena.allocate(copy_bytes);
+
+    // Prepare S1 bf16 GEMM on compute engine concurrently with 8 MB H2D on copy engine.
+    const int M = 1024, N = 1536, K = 512;
+    std::vector<bf16> hA(M * K), hB(K * N), hC(M * N);
+    fill_bf16(hA, 81);
+    fill_bf16(hB, 82);
+    auto dA = TensorView::make_2d(arena.allocate(M * K * 2), M, K, DType::BF16);
+    auto dB = TensorView::make_2d(arena.allocate(K * N * 2), K, N, DType::BF16);
+    auto dC = TensorView::make_2d(arena.allocate(M * N * 2), M, N, DType::BF16);
+    ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+    ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+
+    events.reset_all();
+    // Issue async H2D on ordinal 1 Copy Engine + GEMM on ordinal 0 Compute Engine concurrently!
+    ctx.copy_async(d_copy_buf, h_src.data(), copy_bytes, events.event(0));
+    gemm_bf16(ctx, dA, dB, dC);
+    ctx.sync_compute();
+    events.host_sync(0);
+
+    // Read back via Copy Engine and verify both copy and compute outputs.
+    events.reset(1);
+    ctx.copy_async(h_dst.data(), d_copy_buf, copy_bytes, events.event(1));
+    events.host_sync(1);
+    ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+
+    int copy_errs = 0;
+    for (size_t i = 0; i < copy_bytes / 4; ++i) {
+        if (dst_u32[i] != src_u32[i]) ++copy_errs;
+    }
+    double max_err = 0.0;
+    int gemm_errs = compare_bf16_cpu_gemm(hA, hB, hC, nullptr, nullptr, M, N, K,
+                                          EpilogueKind::None, max_err);
+    check_true(copy_errs == 0, "Copy Engine 8 MB H2D/D2H exact 0 errors");
+    check_true(gemm_errs == 0, "Concurrent bf16 GEMM 0 errors");
+    std::printf("  [PASS] Test 6 (ordinal %u Copy Engine 8 MB + concurrent GEMM: 0 errors)\n",
+                ctx.copy_ordinal());
+}
+
+void test_7_uncached_doorbell(Context& ctx) {
+    std::printf("[Test 7] TDR-calibrated UncachedHostBuffer GPU doorbell ping-pong...\n");
+    UncachedHostBuffer db_buf(ctx, sizeof(DoorbellBlock));
+    auto* db = db_buf.as<DoorbellBlock>();
+    const uint32_t kRounds = 20;
+    const uint32_t max_spins = UncachedHostBuffer::max_spins_for_ms(40.0);
+
+    std::atomic<bool> host_ok{true};
+    std::thread host_thread([&]() {
+        for (uint32_t r = 1; r <= kRounds; ++r) {
+            auto t0 = std::chrono::steady_clock::now();
+            while (db->gpu_seq < r) {
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count() > 2000) {
+                    host_ok.store(false);
+                    return;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+            db->host_seq = r;
+        }
+    });
+
+    auto ev = launch_doorbell_pingpong(ctx, db, kRounds, max_spins);
+    ev.wait_and_throw();
+    host_thread.join();
+
+    check_true(host_ok.load(), "Doorbell host thread did not time out");
+    check_true(db->status == 0u, "Doorbell GPU kernel status == 0 (no timeout)");
+    check_true(db->gpu_seq == kRounds && db->host_seq == kRounds, "Doorbell reached all rounds");
+    std::printf("  [PASS] Test 7 (%u/%u ping-pong rounds, max_spins_40ms=%u, total_spins=%u)\n",
+                db->gpu_seq, kRounds, max_spins, db->total_spins);
+}
+
+} // namespace
+
+int main() {
+    try {
+        Context ctx;
+        test_1_context_memory_events(ctx);
+        test_2_bf16_gemm(ctx);
+        test_3_int8_gemm(ctx);
+        test_4_domain1_ops(ctx);
+        test_5_graph_fusion_and_dynamic_replay(ctx);
+        test_6_copy_engine_overlap(ctx);
+        test_7_uncached_doorbell(ctx);
+        std::printf("\nALL 7 AUREX MVP TESTS PASSED (0 ERRORS)\n");
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
+        return 1;
+    }
+}

@@ -1,0 +1,113 @@
+cmake_minimum_required(VERSION 3.24)
+
+if(WIN32)
+    set(CMAKE_CXX_COMPILER "icx-cl" CACHE STRING "Intel oneAPI DPC++/C++ compiler")
+    set(CMAKE_C_COMPILER "icx-cl" CACHE STRING "Intel oneAPI C compiler")
+else()
+    set(CMAKE_CXX_COMPILER "icpx" CACHE STRING "Intel oneAPI DPC++/C++ compiler")
+    set(CMAKE_C_COMPILER "icx" CACHE STRING "Intel oneAPI C compiler")
+endif()
+
+if(NOT DEFINED CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "")
+    set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
+endif()
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+project(Aurex VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+    message(FATAL_ERROR "Aurex requires the Intel oneAPI DPC++/C++ Compiler (IntelLLVM)")
+endif()
+
+option(AUREX_BUILD_TESTS "Build Aurex GPU verification tests" ON)
+option(AUREX_BUILD_BENCH "Build Aurex GPU benchmarks" ON)
+
+# --- Level Zero SDK discovery ---
+set(AUREX_LEVEL_ZERO_ROOT "" CACHE PATH "Level Zero SDK root directory")
+if(WIN32)
+    file(GLOB AUREX_L0_CANDIDATES LIST_DIRECTORIES true
+        "C:/Program Files/LevelZeroSDK/*")
+    list(SORT AUREX_L0_CANDIDATES COMPARE NATURAL ORDER DESCENDING)
+endif()
+
+find_path(AUREX_L0_INCLUDE_DIR
+    NAMES level_zero/ze_api.h
+    HINTS
+        "${AUREX_LEVEL_ZERO_ROOT}"
+        "$ENV{LEVEL_ZERO_ROOT}"
+        "$ENV{ZE_ROOT}"
+        ${AUREX_L0_CANDIDATES}
+    PATH_SUFFIXES include
+)
+find_library(AUREX_L0_LOADER_LIB
+    NAMES ze_loader
+    HINTS
+        "${AUREX_LEVEL_ZERO_ROOT}"
+        "$ENV{LEVEL_ZERO_ROOT}"
+        "$ENV{ZE_ROOT}"
+        ${AUREX_L0_CANDIDATES}
+    PATH_SUFFIXES lib
+)
+
+if(NOT AUREX_L0_INCLUDE_DIR OR NOT AUREX_L0_LOADER_LIB)
+    message(FATAL_ERROR
+        "Level Zero SDK not found (need level_zero/ze_api.h and ze_loader). "
+        "Set -DAUREX_LEVEL_ZERO_ROOT=<path>.")
+endif()
+message(STATUS "Aurex Level Zero include: ${AUREX_L0_INCLUDE_DIR}")
+message(STATUS "Aurex Level Zero loader : ${AUREX_L0_LOADER_LIB}")
+
+# --- Aurex Core Static Library ---
+add_library(aurex STATIC
+    src/runtime/context.cpp
+    src/runtime/memory.cpp
+    src/runtime/graph.cpp
+    src/kernels/gemm_bf16.cpp
+    src/kernels/gemm_int8.cpp
+    src/kernels/domain1_ops.cpp
+)
+add_library(Aurex::aurex ALIAS aurex)
+
+target_include_directories(aurex
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_include_directories(aurex SYSTEM PUBLIC "${AUREX_L0_INCLUDE_DIR}")
+
+if(MSVC)
+    target_compile_options(aurex PUBLIC
+        -fsycl
+        -O2
+        /EHsc
+        /Qstd=c++20
+    )
+    target_compile_options(aurex PRIVATE
+        -fsycl-device-code-split=per_kernel
+    )
+    target_link_options(aurex PUBLIC -fsycl)
+else()
+    target_compile_options(aurex PUBLIC -fsycl -O2 -std=c++20)
+    target_compile_options(aurex PRIVATE -fsycl-device-code-split=per_kernel)
+    target_link_options(aurex PUBLIC -fsycl)
+endif()
+
+target_link_libraries(aurex PUBLIC "${AUREX_L0_LOADER_LIB}")
+
+if(AUREX_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_aurex_mvp tests/test_aurex_mvp.cpp)
+    target_link_libraries(test_aurex_mvp PRIVATE Aurex::aurex)
+    add_test(NAME aurex_mvp_tests COMMAND test_aurex_mvp)
+endif()
+
+if(AUREX_BUILD_BENCH)
+    add_executable(bench_aurex_mvp bench/bench_aurex_mvp.cpp)
+    target_link_libraries(bench_aurex_mvp PRIVATE Aurex::aurex)
+endif()

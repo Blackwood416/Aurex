@@ -1,0 +1,658 @@
+#include "aurex/ops.hpp"
+#include "internal/kernel_registry.hpp"
+
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+
+#include <cstdint>
+#include <string>
+
+namespace aurex {
+
+namespace esimd = sycl::ext::intel::esimd;
+template <typename T, int N>
+using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
+
+namespace {
+
+// P13 winning int8 full-wave geometry (docs/97, C0344):
+// BM=256, BN=192, BK=64, TM=16, TN=24, WG=128 (32 WGs on S1 = 1.0 full wave, 8 barriers, SLM=57,344 B).
+constexpr int kBM = 256;
+constexpr int kBN = 192;
+constexpr int kBK = 64;
+constexpr int kTM = 16;
+constexpr int kTN = 24;
+constexpr int kDpasM = 8;
+constexpr int kDpasN = 8;
+constexpr int kDpasK = 32;
+constexpr int kTmHalves = kTM / kDpasM;   // 2
+constexpr int kNacc = kTN / kDpasN;       // 3
+constexpr int kThreadsM = kBM / kTM;      // 16
+constexpr int kThreadsN = kBN / kTN;      // 8
+constexpr int kWG = kThreadsM * kThreadsN; // 128
+constexpr int kAKsteps = kBK / kDpasK;    // 2
+constexpr int kBNtiles = kBN / kDpasN;    // 24
+constexpr int kARowBytes = kDpasK;        // 32
+constexpr int kAStepBytes = kBM * kARowBytes; // 8192
+constexpr int kABufBytes = kAKsteps * kAStepBytes; // 16384
+constexpr int kBOpBytes = kDpasK * kDpasN;         // 256
+constexpr int kBBufBytes = kAKsteps * kBNtiles * kBOpBytes; // 12288
+constexpr int kStageBytes = kABufBytes + kBBufBytes;        // 28672
+constexpr int kSlmBytes = 2 * kStageBytes;                  // 57344
+constexpr int kPackCol = 32;
+
+inline int choose_swizzle(int grid_m, int grid_n) noexcept {
+    const int wgs = grid_m * grid_n;
+    if (wgs >= 32 && (grid_m % 2 == 0) && grid_n >= 11) {
+        return 2;
+    }
+    return 1;
+}
+
+template <EpilogueKind Epi>
+SYCL_ESIMD_FUNCTION inline void apply_int8_epilogue_and_store(
+    esimd_simd<int32_t, 16>& row16,
+    esimd_simd<int32_t, 8>& row8,
+    int32_t* C, const int32_t* bias, const int32_t* residual,
+    size_t c_off, int col0) {
+    if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasResidualAdd) {
+        row16 += esimd::block_load<int32_t, 16>(bias + col0);
+        row8 += esimd::block_load<int32_t, 8>(bias + col0 + 16);
+    }
+    if constexpr (Epi == EpilogueKind::ResidualAdd ||
+                  Epi == EpilogueKind::BiasResidualAdd) {
+        row16 += esimd::block_load<int32_t, 16>(residual + c_off);
+        row8 += esimd::block_load<int32_t, 8>(residual + c_off + 16);
+    }
+    esimd::block_store<int32_t, 16>(C + c_off, row16);
+    esimd::block_store<int32_t, 8>(C + c_off + 16, row8);
+}
+
+template <int Prepack, EpilogueKind Epi>
+SYCL_ESIMD_FUNCTION inline void int8_gemm_fast_body(
+    sycl::nd_item<1> it,
+    const int8_t* A, const void* B_raw, int32_t* C,
+    const int32_t* bias, const int32_t* residual,
+    int N, int K, int grid_n, int swizzle) {
+    esimd::slm_init<kSlmBytes>();
+
+    const int gid = static_cast<int>(it.get_group(0));
+    const int tid = static_cast<int>(it.get_local_linear_id());
+    const int swz_band = swizzle * grid_n;
+    const int bm = (swizzle == 1)
+                       ? (gid / grid_n)
+                       : ((gid / swz_band) * swizzle + (gid % swz_band) % swizzle);
+    const int bn = (swizzle == 1)
+                       ? (gid % grid_n)
+                       : ((gid % swz_band) / swizzle);
+    const int tid_m = tid / kThreadsN;
+    const int tid_n = tid % kThreadsN;
+    const int nk = K / kBK;
+
+    const int slm_tid = (tid & ~6) | ((tid & 2) << 1) | ((tid & 4) >> 1);
+    const int a_load_off = tid_m * 512 + (tid & 1) * 256;
+
+    esimd_simd<int8_t, 128> a_reg;
+    esimd_simd<int32_t, 24> b_reg;
+
+    const int b_q4 = tid_m;
+    const int b_kstep = b_q4 >> 3;
+    const int b_q_in = b_q4 & 7;
+    const int b_slm_base0 = (b_kstep * kBNtiles + tid_n * 2) * kBOpBytes + b_q_in * 32;
+    const int b_slm_base2 = (b_kstep * kBNtiles + 16 + tid_n) * kBOpBytes + b_q_in * 32;
+
+    auto stage_load = [&](int kt) SYCL_ESIMD_FUNCTION {
+        const int k0 = kt * kBK;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = tid * 2 + r;
+            a_reg.template select<64, 1>(r * 64) = esimd::block_load<int8_t, 64>(
+                A + static_cast<size_t>(bm * kBM + row) * K + k0,
+                esimd::overaligned<64>);
+        }
+        if constexpr (Prepack == 2) {
+            const int32_t* Bp = static_cast<const int32_t*>(B_raw);
+            const int32_t* bsrc = Bp + static_cast<size_t>(bn * nk + kt) * (kBBufBytes / 4);
+            b_reg.template select<16, 1>(0) =
+                esimd::block_load<int32_t, 16>(bsrc + tid * 16, esimd::overaligned<64>);
+            b_reg.template select<8, 1>(16) =
+                esimd::block_load<int32_t, 8>(bsrc + 2048 + tid * 8, esimd::overaligned<32>);
+        } else {
+            const uint8_t* bsrc = static_cast<const uint8_t*>(B_raw) +
+                                  static_cast<size_t>(k0 + 4 * b_q4) * N + bn * kBN;
+            esimd_simd<uint8_t, 24> r0, r1, r2, r3;
+            r0.template select<16, 1>(0) = esimd::block_load<uint8_t, 16>(bsrc + tid_n * 16);
+            r0.template select<8, 1>(16) = esimd::block_load<uint8_t, 8>(bsrc + 128 + tid_n * 8);
+            r1.template select<16, 1>(0) = esimd::block_load<uint8_t, 16>(bsrc + N + tid_n * 16);
+            r1.template select<8, 1>(16) = esimd::block_load<uint8_t, 8>(bsrc + N + 128 + tid_n * 8);
+            r2.template select<16, 1>(0) = esimd::block_load<uint8_t, 16>(bsrc + 2 * N + tid_n * 16);
+            r2.template select<8, 1>(16) = esimd::block_load<uint8_t, 8>(bsrc + 2 * N + 128 + tid_n * 8);
+            r3.template select<16, 1>(0) = esimd::block_load<uint8_t, 16>(bsrc + 3 * N + tid_n * 16);
+            r3.template select<8, 1>(16) = esimd::block_load<uint8_t, 8>(bsrc + 3 * N + 128 + tid_n * 8);
+            b_reg = esimd::convert<int32_t>(r0) | (esimd::convert<int32_t>(r1) << 8) |
+                    (esimd::convert<int32_t>(r2) << 16) | (esimd::convert<int32_t>(r3) << 24);
+        }
+    };
+
+    auto stage_store = [&](int buf) SYCL_ESIMD_FUNCTION {
+        const int a_base = buf * kStageBytes;
+        const int b_base = a_base + kABufBytes;
+        esimd_simd<int8_t, 64> a_k0, a_k1;
+        a_k0.template select<32, 1>(0) = a_reg.template select<32, 1>(0);
+        a_k0.template select<32, 1>(32) = a_reg.template select<32, 1>(64);
+        a_k1.template select<32, 1>(0) = a_reg.template select<32, 1>(32);
+        a_k1.template select<32, 1>(32) = a_reg.template select<32, 1>(96);
+        esimd::slm_block_store<int8_t, 64>(a_base + slm_tid * 64, a_k0);
+        esimd::slm_block_store<int8_t, 64>(a_base + kAStepBytes + slm_tid * 64, a_k1);
+        if constexpr (Prepack == 2) {
+            esimd::slm_block_store<int32_t, 16>(b_base + tid * 64,
+                                                b_reg.template select<16, 1>(0).read());
+            esimd::slm_block_store<int32_t, 8>(b_base + 8192 + tid * 32,
+                                               b_reg.template select<8, 1>(16).read());
+        } else {
+            esimd::slm_block_store<int32_t, 8>(b_base + b_slm_base0,
+                                               b_reg.template select<8, 1>(0).read());
+            esimd::slm_block_store<int32_t, 8>(b_base + b_slm_base0 + kBOpBytes,
+                                               b_reg.template select<8, 1>(8).read());
+            esimd::slm_block_store<int32_t, 8>(b_base + b_slm_base2,
+                                               b_reg.template select<8, 1>(16).read());
+        }
+    };
+
+    esimd_simd<int32_t, kDpasM * kDpasN> acc[kTmHalves][kNacc];
+#pragma unroll
+    for (int h = 0; h < kTmHalves; ++h)
+#pragma unroll
+        for (int i = 0; i < kNacc; ++i) acc[h][i] = 0;
+
+    stage_load(0);
+    stage_store(0);
+    esimd::barrier();
+
+    for (int kt = 0; kt < nk - 1; ++kt) {
+        const int cur = kt & 1;
+        const int a_base = cur * kStageBytes;
+        const int b_base = a_base + kABufBytes;
+        stage_load(kt + 1);
+#pragma unroll
+        for (int kstep = 0; kstep < kAKsteps; ++kstep) {
+            esimd_simd<int8_t, kDpasM * kDpasK> a_op_both =
+                esimd::slm_block_load<int8_t, kDpasM * kDpasK>(
+                    a_base + kstep * kAStepBytes + a_load_off);
+#pragma unroll
+            for (int i = 0; i < kNacc; ++i) {
+                esimd_simd<int8_t, kDpasK * kDpasN> b_op =
+                    esimd::slm_block_load<int8_t, kDpasK * kDpasN>(
+                        b_base + (kstep * kBNtiles + tid_n * kNacc + i) * kBOpBytes);
+                acc[0][i] = esimd::xmx::dpasw<8, kDpasN, int32_t>(
+                    acc[0][i], b_op, a_op_both.template select<128, 1>(0).read());
+                acc[1][i] = esimd::xmx::dpasw<8, kDpasN, int32_t>(
+                    acc[1][i], b_op, a_op_both.template select<128, 1>(128).read());
+            }
+        }
+        stage_store(cur ^ 1);
+        esimd::barrier();
+    }
+    {
+        const int cur = (nk - 1) & 1;
+        const int a_base = cur * kStageBytes;
+        const int b_base = a_base + kABufBytes;
+#pragma unroll
+        for (int kstep = 0; kstep < kAKsteps; ++kstep) {
+            esimd_simd<int8_t, kDpasM * kDpasK> a_op_both =
+                esimd::slm_block_load<int8_t, kDpasM * kDpasK>(
+                    a_base + kstep * kAStepBytes + a_load_off);
+#pragma unroll
+            for (int i = 0; i < kNacc; ++i) {
+                esimd_simd<int8_t, kDpasK * kDpasN> b_op =
+                    esimd::slm_block_load<int8_t, kDpasK * kDpasN>(
+                        b_base + (kstep * kBNtiles + tid_n * kNacc + i) * kBOpBytes);
+                acc[0][i] = esimd::xmx::dpasw<8, kDpasN, int32_t>(
+                    acc[0][i], b_op, a_op_both.template select<128, 1>(0).read());
+                acc[1][i] = esimd::xmx::dpasw<8, kDpasN, int32_t>(
+                    acc[1][i], b_op, a_op_both.template select<128, 1>(128).read());
+            }
+        }
+    }
+
+    const int col0 = bn * kBN + tid_n * kTN;
+#pragma unroll
+    for (int h = 0; h < kTmHalves; ++h) {
+#pragma unroll
+        for (int m = 0; m < kDpasM; ++m) {
+            esimd_simd<int32_t, 16> row16;
+            row16.template select<8, 1>(0) = acc[h][0].template select<8, 1>(m * 8);
+            row16.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
+            esimd_simd<int32_t, 8> row8 = acc[h][2].template select<8, 1>(m * 8);
+            const size_t c_off =
+                static_cast<size_t>(bm * kBM + tid_m * kTM + h * kDpasM + m) * N + col0;
+            apply_int8_epilogue_and_store<Epi>(row16, row8, C, bias, residual, c_off, col0);
+        }
+    }
+}
+
+template <int Prepack>
+struct Int8GemmFastNone {
+    const int8_t* A;
+    const void* B;
+    int32_t* C;
+    int N;
+    int K;
+    int grid_n;
+    int swizzle;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        int8_gemm_fast_body<Prepack, EpilogueKind::None>(
+            it, A, B, C, nullptr, nullptr, N, K, grid_n, swizzle);
+    }
+};
+
+template <int Prepack>
+struct Int8GemmFastBias {
+    const int8_t* A;
+    const void* B;
+    int32_t* C;
+    const int32_t* bias;
+    int N;
+    int K;
+    int grid_n;
+    int swizzle;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        int8_gemm_fast_body<Prepack, EpilogueKind::Bias>(
+            it, A, B, C, bias, nullptr, N, K, grid_n, swizzle);
+    }
+};
+
+template <int Prepack>
+struct Int8GemmFastRes {
+    const int8_t* A;
+    const void* B;
+    int32_t* C;
+    const int32_t* residual;
+    int N;
+    int K;
+    int grid_n;
+    int swizzle;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        int8_gemm_fast_body<Prepack, EpilogueKind::ResidualAdd>(
+            it, A, B, C, nullptr, residual, N, K, grid_n, swizzle);
+    }
+};
+
+template <int Prepack>
+struct Int8GemmFastBiasRes {
+    const int8_t* A;
+    const void* B;
+    int32_t* C;
+    const int32_t* bias;
+    const int32_t* residual;
+    int N;
+    int K;
+    int grid_n;
+    int swizzle;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        int8_gemm_fast_body<Prepack, EpilogueKind::BiasResidualAdd>(
+            it, A, B, C, bias, residual, N, K, grid_n, swizzle);
+    }
+};
+
+struct Int8GemmTailKernel {
+    const int8_t* A;
+    const int8_t* B;
+    int32_t* C;
+    const int32_t* bias;
+    const int32_t* residual;
+    int M;
+    int N;
+    int K;
+    int epi_kind;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        const int total = M * N;
+        if (idx >= total) return;
+        const int r = idx / N;
+        const int c = idx % N;
+        int32_t acc = 0;
+        const int8_t* a_row = A + static_cast<size_t>(r) * K;
+        for (int k = 0; k < K; ++k) {
+            acc += static_cast<int32_t>(a_row[k]) *
+                   static_cast<int32_t>(B[static_cast<size_t>(k) * N + c]);
+        }
+        if (epi_kind == static_cast<int>(EpilogueKind::Bias) ||
+            epi_kind == static_cast<int>(EpilogueKind::BiasResidualAdd)) {
+            acc += bias[c];
+        }
+        if (epi_kind == static_cast<int>(EpilogueKind::ResidualAdd) ||
+            epi_kind == static_cast<int>(EpilogueKind::BiasResidualAdd)) {
+            acc += residual[idx];
+        }
+        C[idx] = acc;
+    }
+};
+
+struct Int8PrepackBtile192Kernel {
+    const int8_t* B;
+    int32_t* Bp;
+    int N;
+    int K;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int gid = static_cast<int>(it.get_global_linear_id());
+        const int n_col_grps = N / kPackCol;
+        const int total_grps = (K / 4) * n_col_grps;
+        if (gid >= total_grps) return;
+        const int kq = gid / n_col_grps;
+        const int col_grp = gid % n_col_grps;
+        const int ncol = col_grp * kPackCol;
+        const uint8_t* src =
+            reinterpret_cast<const uint8_t*>(B) + static_cast<size_t>(4 * kq) * N + ncol;
+        esimd_simd<uint8_t, kPackCol> r0 = esimd::block_load<uint8_t, kPackCol>(src);
+        esimd_simd<uint8_t, kPackCol> r1 = esimd::block_load<uint8_t, kPackCol>(src + N);
+        esimd_simd<uint8_t, kPackCol> r2 = esimd::block_load<uint8_t, kPackCol>(src + 2 * N);
+        esimd_simd<uint8_t, kPackCol> r3 = esimd::block_load<uint8_t, kPackCol>(src + 3 * N);
+        esimd_simd<int32_t, kPackCol> packed =
+            esimd::convert<int32_t>(r0) | (esimd::convert<int32_t>(r1) << 8) |
+            (esimd::convert<int32_t>(r2) << 16) | (esimd::convert<int32_t>(r3) << 24);
+
+        const int nk = K / kBK;
+        const int bn = ncol / kBN;
+        const int ntile_base = (ncol % kBN) / kDpasN;
+        const int kt = kq / (kBK / 4);
+        const int q4 = kq % (kBK / 4);
+        const int kstep = q4 / (kDpasK / 4);
+        const int q_in = q4 % (kDpasK / 4);
+        int32_t* dst_base = Bp + static_cast<size_t>(bn * nk + kt) * (kBBufBytes / 4) +
+                            (kstep * kBNtiles) * 64 + q_in * kDpasN;
+#pragma unroll
+        for (int c = 0; c < kPackCol / kDpasN; ++c) {
+            esimd::block_store<int32_t, kDpasN>(
+                dst_base + (ntile_base + c) * 64,
+                packed.template select<kDpasN, 1>(c * kDpasN).read());
+        }
+    }
+};
+
+void validate_int8_gemm(const TensorView& A, const TensorView& B, const TensorView& C,
+                        EpilogueKind epi, const TensorView* bias,
+                        const TensorView* residual) {
+    if (!A.valid() || !B.valid() || !C.valid() || A.ndim != 2 || B.ndim != 2 || C.ndim != 2) {
+        throw AurexException("gemm_int8 requires valid 2D tensors A[M,K], B[K,N], C[M,N]");
+    }
+    if (A.dtype != DType::I8 || C.dtype != DType::I32) {
+        throw AurexException("gemm_int8 requires I8 A and I32 C");
+    }
+    if (B.layout == BLayout::RowMajor && B.dtype != DType::I8) {
+        throw AurexException("gemm_int8 RowMajor B must be I8");
+    }
+    if (A.shape[1] != B.shape[0] || C.shape[0] != A.shape[0] || C.shape[1] != B.shape[1]) {
+        throw AurexException("gemm_int8 dimension mismatch");
+    }
+    if (epi == EpilogueKind::SiLU || epi == EpilogueKind::BiasSiLU) {
+        throw AurexException("gemm_int8 does not support float SiLU epilogue on I32 output");
+    }
+    const bool needs_bias = (epi == EpilogueKind::Bias || epi == EpilogueKind::BiasResidualAdd);
+    const bool needs_res = (epi == EpilogueKind::ResidualAdd ||
+                            epi == EpilogueKind::BiasResidualAdd);
+    if (needs_bias && (!bias || !bias->valid() || bias->dtype != DType::I32 ||
+                       bias->numel() < B.shape[1])) {
+        throw AurexException("gemm_int8 epilogue requires valid I32 bias[N]");
+    }
+    if (needs_res && (!residual || !residual->valid() || residual->dtype != DType::I32 ||
+                      residual->numel() < C.numel())) {
+        throw AurexException("gemm_int8 epilogue requires valid I32 residual[M,N]");
+    }
+}
+
+template <int Prepack>
+void dispatch_fast_eager(Context& ctx, const TensorView& A, const TensorView& B,
+                         const TensorView& C, EpilogueKind epi,
+                         const TensorView* bias, const TensorView* residual) {
+    const int M = static_cast<int>(A.shape[0]);
+    const int K = static_cast<int>(A.shape[1]);
+    const int N = static_cast<int>(B.shape[1]);
+    const int grid_m = M / kBM;
+    const int grid_n = N / kBN;
+    const int wgs = grid_m * grid_n;
+    const int swz = choose_swizzle(grid_m, grid_n);
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWG),
+                                 sycl::range<1>(kWG));
+    switch (epi) {
+        case EpilogueKind::None:
+            ctx.sycl_queue().parallel_for(
+                ndr, Int8GemmFastNone<Prepack>{A.ptr<int8_t>(), B.data, C.ptr<int32_t>(),
+                                               N, K, grid_n, swz});
+            return;
+        case EpilogueKind::Bias:
+            ctx.sycl_queue().parallel_for(
+                ndr, Int8GemmFastBias<Prepack>{A.ptr<int8_t>(), B.data, C.ptr<int32_t>(),
+                                               bias->ptr<int32_t>(), N, K, grid_n, swz});
+            return;
+        case EpilogueKind::ResidualAdd:
+            ctx.sycl_queue().parallel_for(
+                ndr, Int8GemmFastRes<Prepack>{A.ptr<int8_t>(), B.data, C.ptr<int32_t>(),
+                                              residual->ptr<int32_t>(), N, K, grid_n, swz});
+            return;
+        case EpilogueKind::BiasResidualAdd:
+            ctx.sycl_queue().parallel_for(
+                ndr, Int8GemmFastBiasRes<Prepack>{A.ptr<int8_t>(), B.data, C.ptr<int32_t>(),
+                                                  bias->ptr<int32_t>(), residual->ptr<int32_t>(),
+                                                  N, K, grid_n, swz});
+            return;
+        default:
+            throw AurexException("Unsupported int8 epilogue");
+    }
+}
+
+template <int Prepack>
+void dispatch_fast_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                      const TensorView& A, const TensorView& B, const TensorView& C,
+                      EpilogueKind epi, const TensorView* bias,
+                      const TensorView* residual) {
+    const int M = static_cast<int>(A.shape[0]);
+    const int K = static_cast<int>(A.shape[1]);
+    const int N = static_cast<int>(B.shape[1]);
+    const int grid_m = M / kBM;
+    const int grid_n = N / kBN;
+    const uint32_t wgs = static_cast<uint32_t>(grid_m * grid_n);
+    const int swz = choose_swizzle(grid_m, grid_n);
+    const int8_t* a_ptr = A.ptr<int8_t>();
+    const void* b_ptr = B.data;
+    int32_t* c_ptr = C.ptr<int32_t>();
+    const std::string key = "int8_gemm_fast_p" + std::to_string(Prepack) + "_e" +
+                            std::to_string(static_cast<int>(epi));
+    ze_kernel_handle_t zk = nullptr;
+
+    switch (epi) {
+        case EpilogueKind::None: {
+            zk = ctx.kernel_registry()
+                     .get_or_load<Int8GemmFastNone<Prepack>>(ctx, key, 7)
+                     .ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8 arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8 arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8 arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "i8 arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "i8 arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "i8 arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "i8 arg6");
+            break;
+        }
+        case EpilogueKind::Bias: {
+            const int32_t* bias_ptr = bias->ptr<int32_t>();
+            zk = ctx.kernel_registry()
+                     .get_or_load<Int8GemmFastBias<Prepack>>(ctx, key, 8)
+                     .ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8 arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8 arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8 arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "i8 arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "i8 arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "i8 arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "i8 arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "i8 arg7");
+            break;
+        }
+        case EpilogueKind::ResidualAdd: {
+            const int32_t* res_ptr = residual->ptr<int32_t>();
+            zk = ctx.kernel_registry()
+                     .get_or_load<Int8GemmFastRes<Prepack>>(ctx, key, 8)
+                     .ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8 arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8 arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8 arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(res_ptr), &res_ptr), "i8 arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "i8 arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "i8 arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "i8 arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "i8 arg7");
+            break;
+        }
+        case EpilogueKind::BiasResidualAdd: {
+            const int32_t* bias_ptr = bias->ptr<int32_t>();
+            const int32_t* res_ptr = residual->ptr<int32_t>();
+            zk = ctx.kernel_registry()
+                     .get_or_load<Int8GemmFastBiasRes<Prepack>>(ctx, key, 9)
+                     .ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8 arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8 arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8 arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "i8 arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_ptr), &res_ptr), "i8 arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "i8 arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "i8 arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "i8 arg7");
+            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "i8 arg8");
+            break;
+        }
+        default:
+            throw AurexException("Unsupported int8 epilogue");
+    }
+
+    ze_check(zeKernelSetGroupSize(zk, kWG, 1, 1), "zeKernelSetGroupSize(int8_gemm)");
+    ze_group_count_t dispatch{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &dispatch, nullptr, 0, nullptr),
+             "zeCommandListAppendLaunchKernel(int8_gemm)");
+}
+
+} // namespace
+
+size_t btile192_int8_bytes(int64_t K, int64_t N) {
+    if (K <= 0 || N <= 0 || (K % kBK != 0) || (N % kBN != 0)) {
+        throw AurexException("btile192_int8 requires K % 64 == 0 and N % 192 == 0");
+    }
+    return static_cast<size_t>(K) * static_cast<size_t>(N) * sizeof(int8_t);
+}
+
+void pack_b_btile192_int8(Context& ctx, const TensorView& B_rowmajor,
+                          const TensorView& B_packed_out) {
+    const int K = static_cast<int>(B_rowmajor.shape[0]);
+    const int N = static_cast<int>(B_rowmajor.shape[1]);
+    const size_t need = btile192_int8_bytes(K, N);
+    if (!B_rowmajor.valid() || !B_packed_out.valid() ||
+        B_rowmajor.dtype != DType::I8 || B_packed_out.nbytes() < need) {
+        throw AurexException("pack_b_btile192_int8 invalid buffer or dtype");
+    }
+    const int total_grps = (K / 4) * (N / kPackCol);
+    constexpr int wg = 64;
+    const int wgs = (total_grps + wg - 1) / wg;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+        Int8PrepackBtile192Kernel{B_rowmajor.ptr<int8_t>(), B_packed_out.ptr<int32_t>(), N, K});
+}
+
+void gemm_int8(Context& ctx, const TensorView& A, const TensorView& B,
+               const TensorView& C, EpilogueKind epi,
+               const TensorView* bias, const TensorView* residual) {
+    validate_int8_gemm(A, B, C, epi, bias, residual);
+    const int64_t M = A.shape[0];
+    const int64_t K = A.shape[1];
+    const int64_t N = B.shape[1];
+    const bool aligned_fast = (M % kBM == 0) && (N % kBN == 0) && (K % kBK == 0);
+
+    if (B.layout == BLayout::Btile192) {
+        if (!aligned_fast) {
+            throw AurexException("gemm_int8 Btile192 requires M%256==0, N%192==0, K%64==0");
+        }
+        dispatch_fast_eager<2>(ctx, A, B, C, epi, bias, residual);
+        return;
+    }
+
+    if (aligned_fast) {
+        dispatch_fast_eager<0>(ctx, A, B, C, epi, bias, residual);
+        return;
+    }
+
+    const int total = static_cast<int>(M * N);
+    constexpr int wg = 256;
+    const int wgs = (total + wg - 1) / wg;
+    const int32_t* b_ptr = bias ? bias->ptr<int32_t>() : nullptr;
+    const int32_t* r_ptr = residual ? residual->ptr<int32_t>() : nullptr;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
+        Int8GemmTailKernel{A.ptr<int8_t>(), B.ptr<int8_t>(), C.ptr<int32_t>(), b_ptr, r_ptr,
+                           static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
+                           static_cast<int>(epi)});
+}
+
+namespace detail {
+
+std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& A, const TensorView& B,
+                                const TensorView& C, EpilogueKind epi,
+                                const TensorView* bias,
+                                const TensorView* residual) {
+    validate_int8_gemm(A, B, C, epi, bias, residual);
+    const int64_t M = A.shape[0];
+    const int64_t K = A.shape[1];
+    const int64_t N = B.shape[1];
+    const bool aligned_fast = (M % kBM == 0) && (N % kBN == 0) && (K % kBK == 0);
+
+    if (B.layout == BLayout::Btile192) {
+        if (!aligned_fast) {
+            throw AurexException("gemm_int8 Btile192 requires M%256==0, N%192==0, K%64==0");
+        }
+        dispatch_fast_l0<2>(ctx, cmd_list, A, B, C, epi, bias, residual);
+        return std::string("gemm_int8_esimd_btile192_bk64_dpasw[") + epilogue_name(epi) + "]";
+    }
+
+    if (aligned_fast) {
+        dispatch_fast_l0<0>(ctx, cmd_list, A, B, C, epi, bias, residual);
+        return std::string("gemm_int8_esimd_nopack_bk64_dpasw[") + epilogue_name(epi) + "]";
+    }
+
+    const int m_i = static_cast<int>(M);
+    const int n_i = static_cast<int>(N);
+    const int k_i = static_cast<int>(K);
+    const int epi_i = static_cast<int>(epi);
+    const int8_t* a_ptr = A.ptr<int8_t>();
+    const int8_t* b_ptr = B.ptr<int8_t>();
+    int32_t* c_ptr = C.ptr<int32_t>();
+    const int32_t* bias_ptr = bias ? bias->ptr<int32_t>() : nullptr;
+    const int32_t* res_ptr = residual ? residual->ptr<int32_t>() : nullptr;
+
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<Int8GemmTailKernel>(ctx, "int8_gemm_tail", 9).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8_tail arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8_tail arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8_tail arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "i8_tail arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_ptr), &res_ptr), "i8_tail arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(m_i), &m_i), "i8_tail arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(n_i), &n_i), "i8_tail arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(k_i), &k_i), "i8_tail arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(epi_i), &epi_i), "i8_tail arg8");
+
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((M * N + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "zeKernelSetGroupSize(int8_tail)");
+    ze_group_count_t dispatch{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &dispatch, nullptr, 0, nullptr),
+             "zeCommandListAppendLaunchKernel(int8_tail)");
+    return std::string("gemm_int8_tail[") + epilogue_name(epi) + "]";
+}
+
+} // namespace detail
+} // namespace aurex
