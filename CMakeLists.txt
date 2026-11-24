@@ -87,6 +87,14 @@ target_include_directories(aurex
 )
 target_include_directories(aurex SYSTEM PUBLIC "${AUREX_L0_INCLUDE_DIR}")
 
+# Official IGC ESIMD VC finalizer flags for Xe-HPG (DG2):
+#   -SBIDBundle        : allow RAW/WAW dpasw macros to share SBIDs, preventing UGM SBID thrashing
+#   -SWSBDepReduction  : global token dependency pruning (eliminates sync.allrd stalls)
+#   -nopresched        : preserve hand-scheduled ESIMD latency-hiding order before RA
+#   -twoSrcBundleBCR   : bank-conflict reduction across dual-source bundles
+set(AUREX_SYCL_BACKEND_OPTS
+    "-Xfinalizer -SBIDBundle -Xfinalizer -SWSBDepReduction -Xfinalizer -nopresched -Xfinalizer -twoSrcBundleBCR")
+
 if(MSVC)
     target_compile_options(aurex PUBLIC
         -fsycl
@@ -97,11 +105,17 @@ if(MSVC)
     target_compile_options(aurex PRIVATE
         -fsycl-device-code-split=per_kernel
     )
-    target_link_options(aurex PUBLIC -fsycl)
+    target_link_options(aurex PUBLIC
+        -fsycl
+        "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\""
+    )
 else()
     target_compile_options(aurex PUBLIC -fsycl -O2 -std=c++20)
     target_compile_options(aurex PRIVATE -fsycl-device-code-split=per_kernel)
-    target_link_options(aurex PUBLIC -fsycl)
+    target_link_options(aurex PUBLIC
+        -fsycl
+        "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\""
+    )
 endif()
 
 target_link_libraries(aurex PUBLIC "${AUREX_L0_LOADER_LIB}")
