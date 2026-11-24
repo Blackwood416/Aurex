@@ -441,7 +441,7 @@ inline int choose_swizzle_128x256(int grid_m, int grid_n) noexcept {
 //      Cuts SLM write transaction overhead by 31% vs A6's 8x32B B stores!
 //   3) 4 A row pointers (vs 8 in 256x128) + 128x256 cuts A global rereads in half for M=512, N=4096!
 //   4) Mathematical 0-dummy 2x8 dpasw schedule (only 2 single-inst nodes with distinct src1 -> dummy=1)!
-template <EpilogueKind Epi, bool StreamB = false, bool StreamC = false>
+template <EpilogueKind Epi, bool StreamB = false, bool L1StreamB = false>
 SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_cab4_body(
     sycl::nd_item<1> it,
     const bf16* A, const bf16* B, bf16* C,
@@ -523,6 +523,10 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_cab4_body(
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    constexpr esimd::properties props_b64_l1st_l2ca{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
     constexpr esimd::properties props_b64_stream{
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::streaming>,
@@ -553,6 +557,11 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_cab4_body(
             b0_1 = esimd::block_load<uint16_t, 32>(p1, props_b64_stream);
             b0_2 = esimd::block_load<uint16_t, 32>(p2, props_b64_stream);
             b0_3 = esimd::block_load<uint16_t, 32>(p3, props_b64_stream);
+        } else if constexpr (L1StreamB) {
+            b0_0 = esimd::block_load<uint16_t, 32>(p0, props_b64_l1st_l2ca);
+            b0_1 = esimd::block_load<uint16_t, 32>(p1, props_b64_l1st_l2ca);
+            b0_2 = esimd::block_load<uint16_t, 32>(p2, props_b64_l1st_l2ca);
+            b0_3 = esimd::block_load<uint16_t, 32>(p3, props_b64_l1st_l2ca);
         } else {
             b0_0 = esimd::block_load<uint16_t, 32>(p0, props64);
             b0_1 = esimd::block_load<uint16_t, 32>(p1, props64);
@@ -571,6 +580,11 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_cab4_body(
             b1_1 = esimd::block_load<uint16_t, 32>(p1, props_b64_stream);
             b1_2 = esimd::block_load<uint16_t, 32>(p2, props_b64_stream);
             b1_3 = esimd::block_load<uint16_t, 32>(p3, props_b64_stream);
+        } else if constexpr (L1StreamB) {
+            b1_0 = esimd::block_load<uint16_t, 32>(p0, props_b64_l1st_l2ca);
+            b1_1 = esimd::block_load<uint16_t, 32>(p1, props_b64_l1st_l2ca);
+            b1_2 = esimd::block_load<uint16_t, 32>(p2, props_b64_l1st_l2ca);
+            b1_3 = esimd::block_load<uint16_t, 32>(p3, props_b64_l1st_l2ca);
         } else {
             b1_0 = esimd::block_load<uint16_t, 32>(p0, props64);
             b1_1 = esimd::block_load<uint16_t, 32>(p1, props64);
@@ -770,22 +784,24 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_cab4_body(
     for (int h = 0; h < 4; ++h) {
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            esimd_simd<float, 16> r0, r1;
-            r0.template select<8, 1>(0) = acc[h][0].template select<8, 1>(m * 8);
-            r0.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
-            r1.template select<8, 1>(0) = acc[h][2].template select<8, 1>(m * 8);
-            r1.template select<8, 1>(8) = acc[h][3].template select<8, 1>(m * 8);
             const size_t c_off = static_cast<size_t>(m_base + h * 8 + m) * N + n_base;
-            if constexpr (StreamC && Epi == EpilogueKind::None) {
+            if constexpr (L1StreamB && Epi == EpilogueKind::None) {
                 esimd_simd<bf16, 32> out32;
-                out32.template select<16, 1>(0) = esimd::convert<bf16>(r0);
-                out32.template select<16, 1>(16) = esimd::convert<bf16>(r1);
-                constexpr esimd::properties props_st64_stream{
+                out32.template select<8, 1>(0)  = esimd::convert<bf16>(acc[h][0].template select<8, 1>(m * 8).read());
+                out32.template select<8, 1>(8)  = esimd::convert<bf16>(acc[h][1].template select<8, 1>(m * 8).read());
+                out32.template select<8, 1>(16) = esimd::convert<bf16>(acc[h][2].template select<8, 1>(m * 8).read());
+                out32.template select<8, 1>(24) = esimd::convert<bf16>(acc[h][3].template select<8, 1>(m * 8).read());
+                constexpr esimd::properties props_st64_wb{
                     esimd::alignment<64>,
-                    esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-                    esimd::cache_hint_L2<esimd::cache_hint::uncached>};
-                esimd::block_store<bf16, 32>(C + c_off, out32, props_st64_stream);
+                    esimd::cache_hint_L1<esimd::cache_hint::write_back>,
+                    esimd::cache_hint_L2<esimd::cache_hint::write_back>};
+                esimd::block_store<bf16, 32>(C + c_off, out32, props_st64_wb);
             } else {
+                esimd_simd<float, 16> r0, r1;
+                r0.template select<8, 1>(0) = acc[h][0].template select<8, 1>(m * 8);
+                r0.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
+                r1.template select<8, 1>(0) = acc[h][2].template select<8, 1>(m * 8);
+                r1.template select<8, 1>(8) = acc[h][3].template select<8, 1>(m * 8);
                 grf256_epilogue_store32<Epi>(r0, r1, bias0, bias1, C, residual, c_off);
             }
         }
@@ -1757,7 +1773,7 @@ struct Bf16Gemm64x64BiasRes {
     }
 };
 
-template <EpilogueKind Epi, bool StreamB = false, bool StreamC = false>
+template <EpilogueKind Epi, bool StreamB = false, bool L1StreamB = false>
 struct Bf16Gemm128x256Cab4NoExtra {
     const bf16* A; const bf16* B; bf16* C;
     int N; int K; int grid_n; int swizzle;
@@ -1765,7 +1781,7 @@ struct Bf16Gemm128x256Cab4NoExtra {
         return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
     }
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        bf16_gemm_128x256_cab4_body<Epi, StreamB, StreamC>(it, A, B, C, nullptr, nullptr, N, K, grid_n, swizzle);
+        bf16_gemm_128x256_cab4_body<Epi, StreamB, L1StreamB>(it, A, B, C, nullptr, nullptr, N, K, grid_n, swizzle);
     }
 };
 
@@ -1944,7 +1960,7 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
         if constexpr (Epi == EpilogueKind::None) {
             if (static_cast<int64_t>(M) * N >= 2048LL * 4096LL && K <= 2048) {
                 zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4NoExtra<Epi, false, true>>(
-                    ctx, "bf16_gemm_grf256_cab4_128x256_sc_e0", 7).ze_kernel;
+                    ctx, "bf16_gemm_grf256_cab4_128x256_l1sb_e0", 7).ze_kernel;
             } else {
                 zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4NoExtra<Epi, false, false>>(
                     ctx, key, 7).ze_kernel;
