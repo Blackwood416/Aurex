@@ -3,6 +3,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstdint>
 #include <string>
@@ -43,9 +44,10 @@ constexpr int kPackCol = 32;
 
 inline int choose_swizzle(int grid_m, int grid_n) noexcept {
     const int wgs = grid_m * grid_n;
-    if (wgs >= 32 && (grid_m % 2 == 0) && grid_n >= 11) {
-        return 2;
-    }
+    if (wgs < 32 || grid_n < 11) return 1;
+    if ((grid_m % 8 == 0) && grid_n >= 16) return 8;
+    if ((grid_m % 4 == 0) && grid_n >= 12) return 4;
+    if (grid_m % 2 == 0) return 2;
     return 1;
 }
 
@@ -296,6 +298,194 @@ struct Int8GemmFastBiasRes {
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         int8_gemm_fast_body<Prepack, EpilogueKind::BiasResidualAdd>(
             it, A, B, C, bias, residual, N, K, grid_n, swizzle);
+    }
+};
+
+// --- Wide / Non-192-Aligned GRF=256 Multi-Resident ESIMD int8 GEMM ---
+// Geometry: BM=256, BN=128, BK=64, WG=32 (8x4), TM=32, TN=32, SLM=49,152 B (48 KB -> 2 WGs/DSS!)
+// Covers 512x4096x4096, 1024x4096x4096, 2048x2304x512, etc.
+constexpr int kI8G2BM = 256;
+constexpr int kI8G2BN = 128;
+constexpr int kI8G2BK = 64;
+constexpr int kI8G2WG = 32; // 8 x 4
+constexpr int kI8G2BNtiles = kI8G2BN / kDpasN; // 16
+constexpr int kI8G2AStepBytes = kI8G2BM * kDpasK;          // 8192
+constexpr int kI8G2ABufBytes = kAKsteps * kI8G2AStepBytes; // 16384
+constexpr int kI8G2BBufBytes = kAKsteps * kI8G2BNtiles * kBOpBytes; // 8192
+constexpr int kI8G2StageBytes = kI8G2ABufBytes + kI8G2BBufBytes;    // 24576
+constexpr int kI8G2SlmBytes = 2 * kI8G2StageBytes;                  // 49152
+
+inline int choose_swizzle_i8_grf256(int grid_m, int grid_n) noexcept {
+    if (grid_m * grid_n < 32 || grid_n < 8) return 1;
+    if ((grid_m % 8 == 0) && grid_n >= 16) return 8;
+    if ((grid_m % 4 == 0) && grid_n >= 8) return 4;
+    if (grid_m % 2 == 0) return 2;
+    return 1;
+}
+
+template <EpilogueKind Epi>
+SYCL_ESIMD_FUNCTION inline void int8_gemm_grf256_body(
+    sycl::nd_item<1> it,
+    const int8_t* A, const int8_t* B, int32_t* C,
+    const int32_t* bias, const int32_t* residual,
+    int N, int K, int grid_n, int swizzle) {
+    esimd::slm_init<kI8G2SlmBytes>();
+
+    const int gid = static_cast<int>(it.get_group(0));
+    const int tid = static_cast<int>(it.get_local_linear_id());
+    const int swz_band = swizzle * grid_n;
+    const int bm = (swizzle == 1) ? (gid / grid_n) : ((gid / swz_band) * swizzle + (gid % swz_band) % swizzle);
+    const int bn = (swizzle == 1) ? (gid % grid_n) : ((gid % swz_band) / swizzle);
+    const int tid_m = tid >> 2;    // 0..7
+    const int tid_n = tid & 3;     // 0..3
+    const int lane_half = tid & 1; // 0..1
+    const int nk = K / kI8G2BK;
+
+    // Raw staging registers (ZERO ALU in stage_load -> full async overlap with 32 dpasw!):
+    // BK=64 single-barrier-per-64K -> only half the barriers!
+    esimd_simd<int8_t, 64> a_reg[8];
+    esimd_simd<uint8_t, 64> b_q0, b_q1, b_q2, b_q3;
+
+    const int b_q = tid >> 1;      // 0..15 k-quad
+    const int b_half = tid & 1;    // 0 -> cols 0..63, 1 -> cols 64..127
+    const int b_kstep = b_q >> 3;
+    const int b_q_in = b_q & 7;
+    const int a_slm_lo_off = ((tid >> 2) * 2 + 0) * 512 + (tid & 3) * 128;
+    const int a_slm_hi_off = ((tid >> 2) * 2 + 1) * 512 + (tid & 3) * 128;
+    const int b_tile_base = (b_kstep * kI8G2BNtiles + b_half * 8) * kBOpBytes + b_q_in * 32;
+    const int a_read_off = (tid_m * 2 + lane_half) * 512;
+
+    const int8_t* a_gbase = A + static_cast<size_t>(bm * kI8G2BM + tid * 8) * K;
+    const uint8_t* b_gbase = reinterpret_cast<const uint8_t*>(B) + bn * kI8G2BN + b_half * 64;
+
+    auto stage_load = [&](int kt) SYCL_ESIMD_FUNCTION {
+        const int k0 = kt * kI8G2BK;
+        const int8_t* ap = a_gbase + k0;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            a_reg[r] = esimd::block_load<int8_t, 64>(ap + static_cast<size_t>(r) * K, esimd::overaligned<64>);
+        }
+        const uint8_t* bp = b_gbase + static_cast<size_t>(k0 + 4 * b_q) * N;
+        b_q0 = esimd::block_load<uint8_t, 64>(bp, esimd::overaligned<64>);
+        b_q1 = esimd::block_load<uint8_t, 64>(bp + N, esimd::overaligned<64>);
+        b_q2 = esimd::block_load<uint8_t, 64>(bp + 2 * N, esimd::overaligned<64>);
+        b_q3 = esimd::block_load<uint8_t, 64>(bp + 3 * N, esimd::overaligned<64>);
+    };
+
+    auto stage_store = [&](int buf) SYCL_ESIMD_FUNCTION {
+        const int a_base = buf * kI8G2StageBytes;
+        const int b_base = a_base + kI8G2ABufBytes;
+#pragma unroll
+        for (int kstep = 0; kstep < 2; ++kstep) {
+            esimd_simd<int8_t, 128> lo4, hi4;
+            const int k_off = kstep * 32;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                lo4.template select<32, 1>(r * 32) = a_reg[r].template select<32, 1>(k_off);
+                hi4.template select<32, 1>(r * 32) = a_reg[r + 4].template select<32, 1>(k_off);
+            }
+            esimd::slm_block_store<int8_t, 128>(a_base + kstep * kI8G2AStepBytes + a_slm_lo_off, lo4);
+            esimd::slm_block_store<int8_t, 128>(a_base + kstep * kI8G2AStepBytes + a_slm_hi_off, hi4);
+        }
+        esimd_simd<uint8_t, 256> b_pack;
+        b_pack.template select<64, 4>(0) = b_q0;
+        b_pack.template select<64, 4>(1) = b_q1;
+        b_pack.template select<64, 4>(2) = b_q2;
+        b_pack.template select<64, 4>(3) = b_q3;
+        esimd_simd<int32_t, 64> b32 = b_pack.template bit_cast_view<int32_t>();
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            esimd::slm_block_store<int32_t, 8>(
+                b_base + b_tile_base + t * kBOpBytes,
+                b32.template select<8, 1>(t * 8).read());
+        }
+    };
+
+    esimd_simd<int32_t, 64> acc[4][4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[h][i] = 0;
+
+    auto compute_stage = [&](int cur) SYCL_ESIMD_FUNCTION {
+        const int a_base = cur * kI8G2StageBytes;
+        const int b_base = a_base + kI8G2ABufBytes;
+#pragma unroll
+        for (int kstep = 0; kstep < kAKsteps; ++kstep) {
+            esimd_simd<int8_t, 256> a01 =
+                esimd::slm_block_load<int8_t, 256>(a_base + kstep * kI8G2AStepBytes + a_read_off);
+            esimd_simd<int8_t, 256> a23 =
+                esimd::slm_block_load<int8_t, 256>(a_base + kstep * kI8G2AStepBytes + a_read_off + 256);
+            esimd_simd<int8_t, 128> a0 = a01.template select<128, 1>(0);
+            esimd_simd<int8_t, 128> a1 = a01.template select<128, 1>(128);
+            esimd_simd<int8_t, 128> a2 = a23.template select<128, 1>(0);
+            esimd_simd<int8_t, 128> a3 = a23.template select<128, 1>(128);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                esimd_simd<int8_t, 256> b_op = esimd::slm_block_load<int8_t, 256>(
+                    b_base + (kstep * kI8G2BNtiles + tid_n * 4 + i) * kBOpBytes);
+                acc[0][i] = esimd::xmx::dpasw<8, 8, int32_t>(acc[0][i], b_op, a0);
+                acc[1][i] = esimd::xmx::dpasw<8, 8, int32_t>(acc[1][i], b_op, a1);
+                acc[2][i] = esimd::xmx::dpasw<8, 8, int32_t>(acc[2][i], b_op, a2);
+                acc[3][i] = esimd::xmx::dpasw<8, 8, int32_t>(acc[3][i], b_op, a3);
+            }
+        }
+    };
+
+    stage_load(0);
+    stage_store(0);
+    esimd::barrier();
+
+    for (int kt = 0; kt < nk - 1; ++kt) {
+        const int cur = kt & 1;
+        stage_load(kt + 1);
+        compute_stage(cur);
+        stage_store(cur ^ 1);
+        esimd::barrier();
+    }
+    compute_stage((nk - 1) & 1);
+
+    const int col0 = bn * kI8G2BN + tid_n * 32;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            esimd_simd<int32_t, 16> r0, r1;
+            r0.template select<8, 1>(0) = acc[h][0].template select<8, 1>(m * 8);
+            r0.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
+            r1.template select<8, 1>(0) = acc[h][2].template select<8, 1>(m * 8);
+            r1.template select<8, 1>(8) = acc[h][3].template select<8, 1>(m * 8);
+            const size_t c_off = static_cast<size_t>(bm * kI8G2BM + tid_m * 32 + h * 8 + m) * N + col0;
+            if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasResidualAdd) {
+                r0 += esimd::block_load<int32_t, 16>(bias + col0);
+                r1 += esimd::block_load<int32_t, 16>(bias + col0 + 16);
+            }
+            if constexpr (Epi == EpilogueKind::ResidualAdd || Epi == EpilogueKind::BiasResidualAdd) {
+                r0 += esimd::block_load<int32_t, 16>(residual + c_off);
+                r1 += esimd::block_load<int32_t, 16>(residual + c_off + 16);
+            }
+            esimd::block_store<int32_t, 16>(C + c_off, r0);
+            esimd::block_store<int32_t, 16>(C + c_off + 16, r1);
+        }
+    }
+}
+
+struct Int8GemmGrf256None {
+    const int8_t* A;
+    const int8_t* B;
+    int32_t* C;
+    int N;
+    int K;
+    int grid_n;
+    int swizzle;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        int8_gemm_grf256_body<EpilogueKind::None>(it, A, B, C, nullptr, nullptr, N, K, grid_n, swizzle);
     }
 };
 
@@ -707,12 +897,26 @@ void gemm_int8(Context& ctx, const TensorView& A, const TensorView& B,
     const int64_t K = A.shape[1];
     const int64_t N = B.shape[1];
     const bool aligned_fast = (M % kBM == 0) && (N % kBN == 0) && (K % kBK == 0);
+    const bool grf256_elig = (B.layout == BLayout::RowMajor) && (epi == EpilogueKind::None) &&
+                             (M >= 256) && (N >= 128) && (M % 256 == 0) && (N % 128 == 0) && (K % 64 == 0);
 
     if (B.layout == BLayout::Btile192) {
         if (!aligned_fast) {
             throw AurexException("gemm_int8 Btile192 requires M%256==0, N%192==0, K%64==0");
         }
         dispatch_fast_eager<2>(ctx, A, B, C, epi, bias, residual);
+        return;
+    }
+
+    if (grf256_elig && !aligned_fast) {
+        const int grid_m = static_cast<int>(M / kI8G2BM);
+        const int grid_n = static_cast<int>(N / kI8G2BN);
+        const int swz = choose_swizzle_i8_grf256(grid_m, grid_n);
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kI8G2WG),
+                              sycl::range<1>(kI8G2WG)),
+            Int8GemmGrf256None{A.ptr<int8_t>(), B.ptr<int8_t>(), C.ptr<int32_t>(),
+                               static_cast<int>(N), static_cast<int>(K), grid_n, swz});
         return;
     }
 
@@ -745,6 +949,8 @@ std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     const int64_t K = A.shape[1];
     const int64_t N = B.shape[1];
     const bool aligned_fast = (M % kBM == 0) && (N % kBN == 0) && (K % kBK == 0);
+    const bool grf256_elig = (B.layout == BLayout::RowMajor) && (epi == EpilogueKind::None) &&
+                             (M >= 256) && (N >= 128) && (M % 256 == 0) && (N % 128 == 0) && (K % 64 == 0);
 
     if (B.layout == BLayout::Btile192) {
         if (!aligned_fast) {
@@ -752,6 +958,31 @@ std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         }
         dispatch_fast_l0<2>(ctx, cmd_list, A, B, C, epi, bias, residual);
         return std::string("gemm_int8_esimd_btile192_bk64_dpasw[") + epilogue_name(epi) + "]";
+    }
+
+    if (grf256_elig && !aligned_fast) {
+        const int n_i = static_cast<int>(N);
+        const int k_i = static_cast<int>(K);
+        const int grid_m = static_cast<int>(M / kI8G2BM);
+        const int grid_n = static_cast<int>(N / kI8G2BN);
+        const int swz = choose_swizzle_i8_grf256(grid_m, grid_n);
+        const int8_t* a_ptr = A.ptr<int8_t>();
+        const int8_t* b_ptr = B.ptr<int8_t>();
+        int32_t* c_ptr = C.ptr<int32_t>();
+        ze_kernel_handle_t zk =
+            ctx.kernel_registry().get_or_load<Int8GemmGrf256None>(ctx, "int8_gemm_grf256_none", 7).ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8g2 arg0");
+        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8g2 arg1");
+        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8g2 arg2");
+        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(n_i), &n_i), "i8g2 arg3");
+        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(k_i), &k_i), "i8g2 arg4");
+        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "i8g2 arg5");
+        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "i8g2 arg6");
+        ze_check(zeKernelSetGroupSize(zk, kI8G2WG, 1, 1), "setGroupSize(i8_grf256)");
+        ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+                 "append(i8_grf256)");
+        return "gemm_int8_esimd_grf256_bk64_dpasw[none]";
     }
 
     if (aligned_fast) {

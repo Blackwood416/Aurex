@@ -55,6 +55,10 @@ Tier3FusionCompiler& Context::tier3_compiler() {
     return *tier3_compiler_;
 }
 
+void Context::dump_kernel_diagnostics() const {
+    if (registry_) registry_->dump_diagnostics();
+}
+
 void Context::init_level_zero() {
     ze_ctx_ = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(
         queue_.get_context());

@@ -63,6 +63,57 @@ target_link_libraries(your_target PRIVATE Aurex::aurex)
   - Tier-3 Generic Domain-I 5-Op Chain (`Add→Bias→Scale→SiLU→Mul`, `1024×4096 f32`, 10×-batched):
     - Unfused (`5` kernels): `458.30 / 458.33 us` $\rightarrow$ Tier-3 Auto-Fused (`1` kernel): **`167.93 / 168.00 us`** (**`399.5–399.6 GB/s`**, **`99.1%`** of 403.1 GB/s DRAM roof, **`2.73×`** speedup!)
 
+## Head-to-Head vs oneDNN 3.13.2 (39 cases, `bench_vs_onednn.exe`)
+
+Intel oneDNN 3.13.2 (Level Zero backend, default primitives) vs Aurex on the same Arc A770, identical inputs, every case cross-checked element-wise.
+
+- **Scoreboard: `30 WIN | 2 TIE | 7 LOSE` over 39 cases, cross-check `errors = 0` on all 39 cases, `spill = 0 B` / `priv = 0 B` for every kernel.
+- Every remaining gap is **large-tile RowMajor BF16 GEMM** (6 cases) plus one **BF16 prepacked W-pack** case; all Domain-I (GEMV / Softmax), SwiGLU MLP and INT8 categories are 100% WIN.
+
+| Category | Shape | oneDNN (us) | Aurex (us) | oneDNN peak | Aurex peak | Ratio | Result | err | Dispatched kernel |
+|---|---|---:|---:|---:|---:|---|---|---:|---|
+| BF16 GEMM | `32x2560x2560 (narrow)` | 70.87 | 71.41 | 5.92 TFLOPS | 5.87 TFLOPS | 0.99x | **TIE** | 0 | `gemm_bf16_esimd_tiled_tail[none]` |
+| BF16 GEMM | `64x4096x4096 (narrow)` | 115.24 | 103.73 | 18.63 TFLOPS | 20.70 TFLOPS | 1.11x | **WIN** | 0 | `gemm_bf16_grf256_n64_bk64[none]` |
+| BF16 GEMM | `128x2560x2560 (narrow)` | 73.89 | 67.76 | 22.71 TFLOPS | 24.76 TFLOPS | 1.09x | **WIN** | 0 | `gemm_bf16_grf256_sb16k_128x128[none]` |
+| BF16 GEMM | `512x2560x2560 (Qwen4)` | 107.78 | 113.22 | 62.26 TFLOPS | 59.27 TFLOPS | 0.95x | **LOSE** | 0 | `gemm_bf16_grf256_sb24k_256x128[none]` |
+| BF16 GEMM | `512x4096x4096 (Llama)` | 216.80 | 248.98 | 79.24 TFLOPS | 69.00 TFLOPS | 0.87x | **LOSE** | 0 | `gemm_bf16_grf256_sb24k_256x128[none]` |
+| BF16 GEMM | `1024x4096x4096 (LLM)` | 393.72 | 460.82 | 87.27 TFLOPS | 74.56 TFLOPS | 0.85x | **LOSE** | 0 | `gemm_bf16_grf256_sb24k_256x128[none]` |
+| BF16 GEMM | `1024x1536x512 (S1)` | 54.61 | 33.48 | 29.49 TFLOPS | 48.11 TFLOPS | 1.63x | **WIN** | 0 | `gemm_bf16_esimd_nopack_dpasw[none]` |
+| BF16 GEMM | `1024x3072x1024 (FFN)` | 109.56 | 89.54 | 58.80 TFLOPS | 71.95 TFLOPS | 1.22x | **WIN** | 0 | `gemm_bf16_grf256_sb24k_256x128[none]` |
+| BF16 GEMM | `2048x2304x512 (S2)` | 95.16 | 81.85 | 50.78 TFLOPS | 59.03 TFLOPS | 1.16x | **WIN** | 0 | `gemm_bf16_grf256_sb24k_256x128[none]` |
+| BF16 GEMM | `2048x4096x2048 (wide)` | 368.32 | 418.06 | 93.29 TFLOPS | 82.19 TFLOPS | 0.88x | **LOSE** | 0 | `gemm_bf16_grf256_sb24k_256x128[none]` |
+| BF16 GEMM | `4096x4096x4096 (XL)` | 1622.43 | 1762.33 | 84.71 TFLOPS | 77.99 TFLOPS | 0.92x | **LOSE** | 0 | `gemm_bf16_grf256_sb24k_256x128[none]` |
+| BF16 GEMM | `128x32768x2560 (LMHd)` | 462.96 | 456.88 | 46.39 TFLOPS | 47.00 TFLOPS | 1.01x | **TIE** | 0 | `gemm_bf16_grf256_db48k_128x256s_wg64[none]` |
+| BF16 GEMM | `137x1024x1024 (oddM)` | 47.41 | 38.93 | 6.06 TFLOPS | 7.38 TFLOPS | 1.22x | **WIN** | 0 | `gemm_bf16_esimd_tiled_tail[none]` |
+| BF16 GEMM | `300x2560x1024 (oddM2)` | 57.13 | 47.08 | 27.53 TFLOPS | 33.41 TFLOPS | 1.21x | **WIN** | 0 | `gemm_bf16_grf256_sb16k_128x128g[none]` |
+| BF16 GEMM | `1024x1536x512+BiSiLU` | 58.96 | 35.72 | 27.32 TFLOPS | 45.10 TFLOPS | 1.65x | **WIN** | 0 | `gemm_bf16_esimd_nopack_dpasw[bias+silu]` |
+| BF16 GEMM | `512x4096x4096+BiSiLU` | 219.17 | 249.12 | 78.39 TFLOPS | 68.96 TFLOPS | 0.88x | **LOSE** | 0 | `gemm_bf16_grf256_sb24k_256x128[bias+silu]` |
+| BF16 GEMM | `2048x2304x512+BiRes` | 129.83 | 84.71 | 37.22 TFLOPS | 57.04 TFLOPS | 1.53x | **WIN** | 0 | `gemm_bf16_grf256_sb24k_256x128[bias+residual_add]` |
+| BF16 Prepacked GEMM | `1024x1536x512 (S1 pack)` | 54.38 | 31.52 | 29.62 TFLOPS | 51.10 TFLOPS | 1.73x | **WIN** | 0 | `gemm_bf16_esimd_btile192_dpasw[none]` |
+| BF16 Prepacked GEMM | `1024x3072x1024 (FFN pk)` | 110.54 | 91.30 | 58.28 TFLOPS | 70.56 TFLOPS | 1.21x | **WIN** | 0 | `gemm_bf16_btile192_grf256[none]` |
+| BF16 Prepacked GEMM | `2048x2304x512 (S2 pack)` | 94.97 | 84.09 | 50.88 TFLOPS | 57.46 TFLOPS | 1.13x | **WIN** | 0 | `gemm_bf16_btile192_grf256[none]` |
+| BF16 Prepacked GEMM | `2048x3072x2048 (W pack)` | 295.36 | 363.66 | 87.25 TFLOPS | 70.86 TFLOPS | 0.81x | **LOSE** | 0 | `gemm_bf16_btile192_grf256[none]` |
+| SwiGLU MLP | `512x3072x1024 (Qwen3)` | 168.33 | 104.21 | 38.27 TFLOPS | 61.82 TFLOPS | 1.62x | **WIN** | 0 | `swiglu_gemm_bf16_esimd_dpasw` |
+| SwiGLU MLP | `1024x1536x1024 (S1-MLP)` | 165.69 | 103.70 | 38.88 TFLOPS | 62.13 TFLOPS | 1.60x | **WIN** | 0 | `swiglu_gemm_bf16_esimd_dpasw` |
+| SwiGLU MLP | `512x4096x2560 (Qwen4)` | 294.20 | 272.10 | 72.99 TFLOPS | 78.92 TFLOPS | 1.08x | **WIN** | 0 | `swiglu_gemm_bf16_256x128_wg64` |
+| SwiGLU MLP | `128x9216x2560 (Q35-4B)` | 350.88 | 324.60 | 34.43 TFLOPS | 37.21 TFLOPS | 1.08x | **WIN** | 0 | `swiglu_gemm_bf16_esimd_dpasw` |
+| INT8 GEMM | `1024x1536x512 (S1 ab)` | 52.58 | 25.57 | 30.63 TOPS | 62.98 TOPS | 2.06x | **WIN** | 0 | `gemm_int8_esimd_nopack_bk64_dpasw[none]` |
+| INT8 GEMM | `1024x1536x512 (S1 pk)` | 53.21 | 22.43 | 30.27 TOPS | 71.82 TOPS | 2.37x | **WIN** | 0 | `gemm_int8_esimd_btile192_bk64_dpasw[none]` |
+| INT8 GEMM | `2048x2304x512 (S2 ab)` | 96.72 | 84.71 | 49.96 TOPS | 57.04 TOPS | 1.14x | **WIN** | 0 | `gemm_int8_esimd_nopack_bk64_dpasw[none]` |
+| INT8 GEMM | `2048x2304x512 (S2 pk)` | 97.04 | 73.91 | 49.79 TOPS | 65.37 TOPS | 1.31x | **WIN** | 0 | `gemm_int8_esimd_btile192_bk64_dpasw[none]` |
+| INT8 GEMM | `512x4096x4096 (non192)` | 143.98 | 133.42 | 119.32 TOPS | 128.77 TOPS | 1.08x | **WIN** | 0 | `gemm_int8_esimd_grf256_bk64_dpasw[none]` |
+| INT8 GEMM | `128x2560x2560 (narrow)` | 67.09 | 60.86 | 25.01 TOPS | 27.57 TOPS | 1.10x | **WIN** | 0 | `gemm_int8_esimd_tiled_tail[none]` |
+| BF16 Decode GEMV | `1x4096x4096 (dec r1)` | 107.93 | 100.41 | 311.04 GB/s | 334.35 GB/s | 1.07x | **WIN** | 0 | `gemv_bf16_r1` |
+| BF16 Decode GEMV | `4x4096x4096 (dec r4)` | 108.20 | 103.60 | 310.72 GB/s | 324.50 GB/s | 1.04x | **WIN** | 0 | `gemv_bf16_r4` |
+| BF16 Decode GEMV | `1x9216x2560 (Q35 FFN)` | 147.74 | 124.29 | 319.54 GB/s | 379.85 GB/s | 1.19x | **WIN** | 0 | `gemv_bf16_r1` |
+| BF16 Decode GEMV | `1x32768x2560 (LMHd r1)` | 450.26 | 414.67 | 372.77 GB/s | 404.76 GB/s | 1.09x | **WIN** | 0 | `gemv_bf16_r1` |
+| Softmax F32 | `1024x1024 (attn)` | 55.20 | 16.75 | 151.97 GB/s | 500.96 GB/s | 3.30x | **WIN** | 0 | `softmax_f32` |
+| Softmax F32 | `1024x4096 (wide)` | 208.21 | 88.92 | 161.16 GB/s | 377.36 GB/s | 2.34x | **WIN** | 0 | `softmax_f32` |
+| Softmax F32 | `32x32768 (vocab)` | 212.53 | 56.88 | 39.47 GB/s | 147.48 GB/s | 3.74x | **WIN** | 0 | `softmax_f32` |
+| Softmax F32 | `16x151936 (Qwen3V)` | 789.52 | 471.69 | 24.63 GB/s | 41.23 GB/s | 1.67x | **WIN** | 0 | `softmax_f32` |
+
+Reproduce with `cmd /c 'call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" --force >nul 2>&1 && E:\RiderProjects\Aurex\build\bench_vs_onednn.exe'`; `--filter <shape>` runs a single case and `--mult <n>` scales the sample count.
+
 ## Next-Session Roadmap (v0.3 / Direction D)
 
 - Design and execute `Aurex::aurex` CMake integration into **Aila**, replacing `oneDNN` matmul/post-op paths and benchmarking end-to-end token latency & prefill throughput on Qwen3 / Qwen3.5 / Qwen4Exp.

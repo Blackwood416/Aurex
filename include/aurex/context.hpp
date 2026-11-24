@@ -91,6 +91,7 @@ public:
 
     detail::KernelRegistry& kernel_registry() noexcept { return *registry_; }
     Tier3FusionCompiler& tier3_compiler();
+    void dump_kernel_diagnostics() const;
 
 private:
     void init_level_zero();

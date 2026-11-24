@@ -3,6 +3,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstdint>
@@ -11,53 +12,64 @@
 namespace aurex {
 
 namespace esimd = sycl::ext::intel::esimd;
+namespace exp_esimd = sycl::ext::intel::experimental::esimd;
 template <typename T, int N>
 using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
 
 namespace {
 
-// Wide-grid S2+ (2048x2304+) Multi-Resident GRF=256 ESIMD bf16 GEMM:
-// Matches oneDNN S2 geometry (docs/96):
-//   BM=256, BN=128, BK=32, WG=32 (8x4), TM=32, TN=32
-//   16 dpasw<8,8> accumulators/thread = 128 GRFs (fits comfortably inside 256 GRFs with 0 spills!)
-//   SLM double-buffered = 2 * (256*32*2 + 32*128*2) = 49,152 B (48 KB)
-//   -> 2 WGs co-resident per DSS (96 KB <= 128 KB SLM, 64/64 HW threads saturated under 256-GRF!)
-constexpr int kG2BM = 256;
-constexpr int kG2BN = 128;
-constexpr int kG2BK = 32;
-constexpr int kG2TM = 32;
-constexpr int kG2TN = 32;
-constexpr int kG2ThreadsM = kG2BM / kG2TM; // 8
-constexpr int kG2ThreadsN = kG2BN / kG2TN; // 4
-constexpr int kG2WG = kG2ThreadsM * kG2ThreadsN; // 32
-constexpr int kG2DpasM = 8;
-constexpr int kG2DpasN = 8;
-constexpr int kG2DpasK = 16;
-constexpr int kG2TmHalves = kG2TM / kG2DpasM; // 4
-constexpr int kG2Nacc = kG2TN / kG2DpasN;     // 4
-constexpr int kG2AKsteps = kG2BK / kG2DpasK;  // 2
-constexpr int kG2BNtiles = kG2BN / kG2DpasN;  // 16
-constexpr int kG2AStepBytes = kG2BM * kG2DpasK * 2;           // 8192
-constexpr int kG2ABufBytes = kG2AKsteps * kG2AStepBytes;      // 16384
-constexpr int kG2BOpBytes = kG2DpasK * kG2DpasN * 2;          // 256
-constexpr int kG2BBufBytes = kG2AKsteps * kG2BNtiles * kG2BOpBytes; // 8192
-constexpr int kG2StageBytes = kG2ABufBytes + kG2BBufBytes;    // 24576
-constexpr int kG2SlmBytes = 2 * kG2StageBytes;                // 49152
+// =========================================================================
+// Split-Barrier Multi-Resident GRF=256 ESIMD BF16 GEMM Engines
+// =========================================================================
+// Engine A-24K-SB : 256x128, BK=32, 24 KB SLM (2 WGs/DSS = 2048 HW threads!) + split_barrier
+// Engine B-16K-SB : 128x128, BK=32, 16 KB SLM (2 WGs/DSS + 96KB L1) + split_barrier (+ GuardM)
+// Engine N-32K    :  64x64,  BK=64, 32 KB double-buffered SLM (2 WGs/DSS, 4x128B loads, 0 branches)
 
-inline int choose_swizzle_grf256(int grid_m, int grid_n) noexcept {
-    if (grid_m * grid_n >= 32 && (grid_m % 2 == 0) && grid_n >= 8) return 2;
+constexpr int kBK32 = 32;
+constexpr int kDpasK16 = 16;
+constexpr int kKSteps = kBK32 / kDpasK16; // 2
+constexpr int kBOpBytes = 256;           // 16 * 8 * 2 B
+
+SYCL_ESIMD_FUNCTION inline void slm_fence_group() {
+    esimd::fence<esimd::memory_kind::local, esimd::fence_flush_op::none,
+                 esimd::fence_scope::group>();
+}
+
+SYCL_ESIMD_FUNCTION inline void sbar_signal() {
+    exp_esimd::split_barrier<exp_esimd::split_barrier_action::signal>();
+}
+
+SYCL_ESIMD_FUNCTION inline void sbar_wait() {
+    exp_esimd::split_barrier<exp_esimd::split_barrier_action::wait>();
+}
+
+inline int choose_swizzle_256x128(int grid_m, int grid_n, int K) noexcept {
+    if (grid_m * grid_n < 32 || grid_n < 8) return 1;
+    // For K >= 4096 and tall grids (e.g. 4096x4096x4096), swizzle=8 makes A's wave footprint
+    // 2048*4096*2 = 16 MB (exact L3 size -> A+B=24 MB thrashes L3). Cap at 4 (8 MB A)!
+    if ((grid_m % 8 == 0) && grid_n >= 8 && !(K >= 4096 && grid_m >= 16)) return 8;
+    if ((grid_m % 4 == 0) && grid_n >= 8) return 4;
+    if (grid_m % 2 == 0) return 2;
+    return 1;
+}
+
+inline int choose_swizzle_128x128(int grid_m, int grid_n) noexcept {
+    if (grid_m * grid_n < 32 || grid_n < 8) return 1;
+    if ((grid_m % 8 == 0) && grid_n >= 8) return 8;
+    if ((grid_m % 4 == 0) && grid_n >= 8) return 4;
+    if (grid_m % 2 == 0) return 2;
     return 1;
 }
 
 template <EpilogueKind Epi>
-SYCL_ESIMD_FUNCTION inline void grf256_epilogue_store(
+SYCL_ESIMD_FUNCTION inline void grf256_epilogue_store32(
     esimd_simd<float, 16>& r0, esimd_simd<float, 16>& r1,
-    bf16* C, const bf16* bias, const bf16* residual,
-    size_t c_off, int col0) {
+    const esimd_simd<float, 16>& b0, const esimd_simd<float, 16>& b1,
+    bf16* C, const bf16* residual, size_t c_off) {
     if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU ||
                   Epi == EpilogueKind::BiasResidualAdd) {
-        r0 += esimd::convert<float>(esimd::block_load<bf16, 16>(bias + col0));
-        r1 += esimd::convert<float>(esimd::block_load<bf16, 16>(bias + col0 + 16));
+        r0 += b0;
+        r1 += b1;
     }
     if constexpr (Epi == EpilogueKind::SiLU || Epi == EpilogueKind::BiasSiLU) {
         r0 = r0 / (1.0f + esimd::exp(-r0));
@@ -65,20 +77,726 @@ SYCL_ESIMD_FUNCTION inline void grf256_epilogue_store(
     }
     if constexpr (Epi == EpilogueKind::ResidualAdd ||
                   Epi == EpilogueKind::BiasResidualAdd) {
-        r0 += esimd::convert<float>(esimd::block_load<bf16, 16>(residual + c_off));
-        r1 += esimd::convert<float>(esimd::block_load<bf16, 16>(residual + c_off + 16));
+        esimd_simd<bf16, 32> res32 = esimd::block_load<bf16, 32>(
+            residual + c_off, esimd::overaligned<64>);
+        r0 += esimd::convert<float>(res32.template select<16, 1>(0).read());
+        r1 += esimd::convert<float>(res32.template select<16, 1>(16).read());
     }
-    esimd::block_store<bf16, 16>(C + c_off, esimd::convert<bf16>(r0));
-    esimd::block_store<bf16, 16>(C + c_off + 16, esimd::convert<bf16>(r1));
+    esimd_simd<bf16, 32> out32;
+    out32.template select<16, 1>(0) = esimd::convert<bf16>(r0);
+    out32.template select<16, 1>(16) = esimd::convert<bf16>(r1);
+    constexpr esimd::properties props_st64{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+    esimd::block_store<bf16, 32>(C + c_off, out32, props_st64);
 }
 
 template <EpilogueKind Epi>
-SYCL_ESIMD_FUNCTION inline void bf16_gemm_grf256_body(
+SYCL_ESIMD_FUNCTION inline void grf256_epilogue_store16(
+    esimd_simd<float, 16>& r0, const esimd_simd<float, 16>& b0,
+    bf16* C, const bf16* residual, size_t c_off) {
+    if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU ||
+                  Epi == EpilogueKind::BiasResidualAdd) {
+        r0 += b0;
+    }
+    if constexpr (Epi == EpilogueKind::SiLU || Epi == EpilogueKind::BiasSiLU) {
+        r0 = r0 / (1.0f + esimd::exp(-r0));
+    }
+    if constexpr (Epi == EpilogueKind::ResidualAdd ||
+                  Epi == EpilogueKind::BiasResidualAdd) {
+        r0 += esimd::convert<float>(esimd::block_load<bf16, 16>(residual + c_off, esimd::overaligned<32>));
+    }
+    constexpr esimd::properties props_st32{
+        esimd::alignment<32>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+    esimd::block_store<bf16, 16>(C + c_off, esimd::convert<bf16>(r0), props_st32);
+}
+
+// =========================================================================
+// Engine D2-128x256-DB24K-WG32: 128x256, BK=16/32, WG=32 (4x8), TM=32, TN=32, 24 KB Double-Buffered, Stream-B
+// =========================================================================
+// Dedicated LM-head engine (e.g. 128x32768x2560):
+//   - 24 KB SLM -> 2 WGs/Xe-core = 64/64 HW threads hiding DRAM latency across independent WGs!
+//   - Only 4 global loads/half-stage (2x64B cached A + 2x128B streaming B), issued 28-44 dpasw ahead!
+//   - 64B streaming C stores (L1=streaming, L2=uncached) + 128 WGs = 2.0 exact dual-resident waves!
+template <EpilogueKind Epi>
+SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_db48k_wg64_body(
     sycl::nd_item<1> it,
     const bf16* A, const bf16* B, bf16* C,
     const bf16* bias, const bf16* residual,
     int N, int K, int grid_n, int swizzle) {
-    esimd::slm_init<kG2SlmBytes>();
+    constexpr int kBM_ = 128;
+    constexpr int kBN_ = 256;
+    constexpr int kBNtiles = kBN_ / 8;                   // 32
+    constexpr int kABufBytes = kBM_ * kDpasK16 * 2;      // 4096 (1 BK=16 half-stage)
+    constexpr int kBBufBytes = kBNtiles * kBOpBytes;     // 8192 (1 BK=16 half-stage)
+    constexpr int kStageBytes = kABufBytes + kBBufBytes; // 12288
+    constexpr int kSlmBytes = 2 * kStageBytes;           // 24576 (24 KB -> 2 WGs/Xe-core!)
+
+    esimd::slm_init<kSlmBytes>();
+
+    const int gid = static_cast<int>(it.get_group(0));
+    const int tid = static_cast<int>(it.get_local_linear_id()); // 0..31
+    const int swz_band = swizzle * grid_n;
+    const int bm = (swizzle == 1)
+                       ? (gid / grid_n)
+                       : ((gid / swz_band) * swizzle + (gid % swz_band) % swizzle);
+    const int bn = (swizzle == 1)
+                       ? (gid % grid_n)
+                       : ((gid % swz_band) / swizzle);
+
+    const int tid_m = tid >> 3;    // 0..3 (32 rows each)
+    const int tid_n = tid & 7;     // 0..7 (32 cols each)
+    const int lane_half = tid & 1; // 0..1
+    const int nk = K / kBK32;
+
+    const int a_slm_store_off = (tid_m * 2 + lane_half) * 512 + ((tid & 7) >> 1) * 128;
+    const int a_read_off = (tid_m * 2 + lane_half) * 512;
+    const int b_read_off_base = kABufBytes + (tid_n * 4) * kBOpBytes;
+
+    // 32 threads = 8 k-pairs x 4 64-col segments (2 x 128B streaming B loads per half-stage!)
+    const int b_i = tid >> 2;  // 0..7 k-pair
+    const int b_seg = tid & 3; // 0..3 -> 64 cols each (8 tiles)
+    const int b_slm_tile_base = kABufBytes + (b_seg * 8) * kBOpBytes + b_i * 32;
+
+    const size_t k_stride = static_cast<size_t>(K);
+    const size_t n_stride = static_cast<size_t>(N);
+    const size_t b_half_step = static_cast<size_t>(kDpasK16) * n_stride;
+    const size_t b_k_step = static_cast<size_t>(kBK32) * n_stride;
+    const uint16_t* ap =
+        reinterpret_cast<const uint16_t*>(A) + static_cast<size_t>(bm * kBM_ + tid * 4) * k_stride;
+    const uint16_t* bp =
+        reinterpret_cast<const uint16_t*>(B) + static_cast<size_t>(2 * b_i) * n_stride + bn * kBN_ + b_seg * 64;
+
+    constexpr esimd::properties props_a{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    constexpr esimd::properties props_b128_stream{
+        esimd::alignment<128>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+
+    // Full 2-copy GRF staging (28-44 dpasw DRAM latency hiding window, ZERO spill!)
+    esimd_simd<uint16_t, 32> a0_0, a0_1, a0_2, a0_3;
+    esimd_simd<uint16_t, 32> a1_0, a1_1, a1_2, a1_3;
+    esimd_simd<uint16_t, 64> b0_0lo, b0_0hi, b0_1lo, b0_1hi;
+    esimd_simd<uint16_t, 64> b1_0lo, b1_0hi, b1_1lo, b1_1hi;
+
+    auto load_a0_lo = [&]() SYCL_ESIMD_FUNCTION {
+        a0_0 = esimd::block_load<uint16_t, 32>(ap, props_a);
+        a0_1 = esimd::block_load<uint16_t, 32>(ap + k_stride, props_a);
+    };
+    auto load_a0_hi = [&]() SYCL_ESIMD_FUNCTION {
+        a0_2 = esimd::block_load<uint16_t, 32>(ap + 2 * k_stride, props_a);
+        a0_3 = esimd::block_load<uint16_t, 32>(ap + 3 * k_stride, props_a);
+        ap += kBK32;
+    };
+    auto load_a1_lo = [&]() SYCL_ESIMD_FUNCTION {
+        a1_0 = esimd::block_load<uint16_t, 32>(ap, props_a);
+        a1_1 = esimd::block_load<uint16_t, 32>(ap + k_stride, props_a);
+    };
+    auto load_a1_hi = [&]() SYCL_ESIMD_FUNCTION {
+        a1_2 = esimd::block_load<uint16_t, 32>(ap + 2 * k_stride, props_a);
+        a1_3 = esimd::block_load<uint16_t, 32>(ap + 3 * k_stride, props_a);
+        ap += kBK32;
+    };
+    auto load_b0_0 = [&]() SYCL_ESIMD_FUNCTION {
+        b0_0lo = esimd::block_load<uint16_t, 64>(bp, props_b128_stream);
+        b0_0hi = esimd::block_load<uint16_t, 64>(bp + n_stride, props_b128_stream);
+    };
+    auto load_b0_1 = [&]() SYCL_ESIMD_FUNCTION {
+        b0_1lo = esimd::block_load<uint16_t, 64>(bp + b_half_step, props_b128_stream);
+        b0_1hi = esimd::block_load<uint16_t, 64>(bp + b_half_step + n_stride, props_b128_stream);
+        bp += b_k_step;
+    };
+    auto load_b1_0 = [&]() SYCL_ESIMD_FUNCTION {
+        b1_0lo = esimd::block_load<uint16_t, 64>(bp, props_b128_stream);
+        b1_0hi = esimd::block_load<uint16_t, 64>(bp + n_stride, props_b128_stream);
+    };
+    auto load_b1_1 = [&]() SYCL_ESIMD_FUNCTION {
+        b1_1lo = esimd::block_load<uint16_t, 64>(bp + b_half_step, props_b128_stream);
+        b1_1hi = esimd::block_load<uint16_t, 64>(bp + b_half_step + n_stride, props_b128_stream);
+        bp += b_k_step;
+    };
+
+    auto store_half_raw = [&](int buf,
+                              esimd_simd<uint16_t, 32>& r0, esimd_simd<uint16_t, 32>& r1,
+                              esimd_simd<uint16_t, 32>& r2, esimd_simd<uint16_t, 32>& r3,
+                              int ah,
+                              esimd_simd<uint16_t, 64>& blo,
+                              esimd_simd<uint16_t, 64>& bhi) SYCL_ESIMD_FUNCTION {
+        const int base = buf * kStageBytes;
+        esimd_simd<uint16_t, 64> ak;
+        ak.template select<16, 1>(0) = r0.template select<16, 1>(ah);
+        ak.template select<16, 1>(16) = r1.template select<16, 1>(ah);
+        ak.template select<16, 1>(32) = r2.template select<16, 1>(ah);
+        ak.template select<16, 1>(48) = r3.template select<16, 1>(ah);
+        esimd::slm_block_store<uint16_t, 64>(base + a_slm_store_off, ak);
+
+        esimd_simd<uint16_t, 64> bp0, bp1;
+        bp0.template select<32, 2>(0) = blo.template select<32, 1>(0);
+        bp0.template select<32, 2>(1) = bhi.template select<32, 1>(0);
+        bp1.template select<32, 2>(0) = blo.template select<32, 1>(32);
+        bp1.template select<32, 2>(1) = bhi.template select<32, 1>(32);
+        esimd_simd<uint32_t, 32> b32_0 = bp0.template bit_cast_view<uint32_t>();
+        esimd_simd<uint32_t, 32> b32_1 = bp1.template bit_cast_view<uint32_t>();
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            esimd::slm_block_store<uint32_t, 8>(
+                base + b_slm_tile_base + t * kBOpBytes,
+                b32_0.template select<8, 1>(t * 8).read());
+            esimd::slm_block_store<uint32_t, 8>(
+                base + b_slm_tile_base + (4 + t) * kBOpBytes,
+                b32_1.template select<8, 1>(t * 8).read());
+        }
+    };
+
+    esimd_simd<float, 64> acc[4][4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[h][i] = 0.0f;
+
+    auto db_step = [&](int r_buf, int w_buf,
+                       esimd_simd<uint16_t, 32>& r0, esimd_simd<uint16_t, 32>& r1,
+                       esimd_simd<uint16_t, 32>& r2, esimd_simd<uint16_t, 32>& r3,
+                       int ah,
+                       esimd_simd<uint16_t, 64>& blo,
+                       esimd_simd<uint16_t, 64>& bhi,
+                       auto&& do_global_load) SYCL_ESIMD_FUNCTION {
+        const int a_off = r_buf * kStageBytes + a_read_off;
+        const int b_off = r_buf * kStageBytes + b_read_off_base;
+        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(a_off);
+        esimd_simd<bf16, 128> a23 = esimd::slm_block_load<bf16, 128>(a_off + 256);
+        esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b_off + 0 * kBOpBytes);
+        esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b_off + 1 * kBOpBytes);
+        esimd_simd<bf16, 128> b2 = esimd::slm_block_load<bf16, 128>(b_off + 2 * kBOpBytes);
+        esimd_simd<bf16, 128> b3 = esimd::slm_block_load<bf16, 128>(b_off + 3 * kBOpBytes);
+
+        store_half_raw(w_buf, r0, r1, r2, r3, ah, blo, bhi);
+
+        esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
+        esimd_simd<bf16, 64> a2 = a23.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a3 = a23.template select<64, 1>(64);
+
+        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], b0, a0);
+        acc[2][1] = esimd::xmx::dpasw<8, 8, float>(acc[2][1], b1, a2);
+        acc[0][2] = esimd::xmx::dpasw<8, 8, float>(acc[0][2], b2, a0);
+        acc[2][3] = esimd::xmx::dpasw<8, 8, float>(acc[2][3], b3, a2);
+
+        slm_fence_group();
+        sbar_signal();
+
+        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
+        acc[2][0] = esimd::xmx::dpasw<8, 8, float>(acc[2][0], b0, a2);
+        acc[3][0] = esimd::xmx::dpasw<8, 8, float>(acc[3][0], b0, a3);
+
+        acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], b1, a0);
+        acc[1][1] = esimd::xmx::dpasw<8, 8, float>(acc[1][1], b1, a1);
+        acc[3][1] = esimd::xmx::dpasw<8, 8, float>(acc[3][1], b1, a3);
+
+        acc[1][2] = esimd::xmx::dpasw<8, 8, float>(acc[1][2], b2, a1);
+        acc[2][2] = esimd::xmx::dpasw<8, 8, float>(acc[2][2], b2, a2);
+        acc[3][2] = esimd::xmx::dpasw<8, 8, float>(acc[3][2], b2, a3);
+
+        acc[0][3] = esimd::xmx::dpasw<8, 8, float>(acc[0][3], b3, a0);
+        acc[1][3] = esimd::xmx::dpasw<8, 8, float>(acc[1][3], b3, a1);
+        acc[3][3] = esimd::xmx::dpasw<8, 8, float>(acc[3][3], b3, a3);
+
+        do_global_load();
+        sbar_wait();
+    };
+
+    auto final_half = [&](int r_buf) SYCL_ESIMD_FUNCTION {
+        const int a_off = r_buf * kStageBytes + a_read_off;
+        const int b_off = r_buf * kStageBytes + b_read_off_base;
+        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(a_off);
+        esimd_simd<bf16, 128> a23 = esimd::slm_block_load<bf16, 128>(a_off + 256);
+        esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b_off + 0 * kBOpBytes);
+        esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b_off + 1 * kBOpBytes);
+        esimd_simd<bf16, 128> b2 = esimd::slm_block_load<bf16, 128>(b_off + 2 * kBOpBytes);
+        esimd_simd<bf16, 128> b3 = esimd::slm_block_load<bf16, 128>(b_off + 3 * kBOpBytes);
+        esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
+        esimd_simd<bf16, 64> a2 = a23.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a3 = a23.template select<64, 1>(64);
+
+        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], b0, a0);
+        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
+        acc[2][0] = esimd::xmx::dpasw<8, 8, float>(acc[2][0], b0, a2);
+        acc[3][0] = esimd::xmx::dpasw<8, 8, float>(acc[3][0], b0, a3);
+
+        acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], b1, a0);
+        acc[1][1] = esimd::xmx::dpasw<8, 8, float>(acc[1][1], b1, a1);
+        acc[2][1] = esimd::xmx::dpasw<8, 8, float>(acc[2][1], b1, a2);
+        acc[3][1] = esimd::xmx::dpasw<8, 8, float>(acc[3][1], b1, a3);
+
+        acc[0][2] = esimd::xmx::dpasw<8, 8, float>(acc[0][2], b2, a0);
+        acc[1][2] = esimd::xmx::dpasw<8, 8, float>(acc[1][2], b2, a1);
+        acc[2][2] = esimd::xmx::dpasw<8, 8, float>(acc[2][2], b2, a2);
+        acc[3][2] = esimd::xmx::dpasw<8, 8, float>(acc[3][2], b2, a3);
+
+        acc[0][3] = esimd::xmx::dpasw<8, 8, float>(acc[0][3], b3, a0);
+        acc[1][3] = esimd::xmx::dpasw<8, 8, float>(acc[1][3], b3, a1);
+        acc[2][3] = esimd::xmx::dpasw<8, 8, float>(acc[2][3], b3, a2);
+        acc[3][3] = esimd::xmx::dpasw<8, 8, float>(acc[3][3], b3, a3);
+    };
+    auto noop = []() SYCL_ESIMD_FUNCTION {};
+
+    if (nk == 1) {
+        load_a0_lo(); load_b0_0(); load_a0_hi(); load_b0_1();
+        store_half_raw(0, a0_0, a0_1, a0_2, a0_3, 0, b0_0lo, b0_0hi);
+        store_half_raw(1, a0_0, a0_1, a0_2, a0_3, 16, b0_1lo, b0_1hi);
+        slm_fence_group(); sbar_signal(); sbar_wait();
+        final_half(0);
+        final_half(1);
+    } else {
+        load_a0_lo(); load_b0_0(); load_a0_hi(); load_b0_1();
+        store_half_raw(0, a0_0, a0_1, a0_2, a0_3, 0, b0_0lo, b0_0hi);
+        slm_fence_group();
+        sbar_signal();
+        load_a1_lo(); load_b1_0(); load_a1_hi(); load_b1_1();
+        sbar_wait();
+
+        int kt = 0;
+        for (; kt + 1 < nk - 2; kt += 2) {
+            db_step(0, 1, a0_0, a0_1, a0_2, a0_3, 16, b0_1lo, b0_1hi,
+                    [&]() SYCL_ESIMD_FUNCTION { load_a0_lo(); load_b0_0(); });
+            db_step(1, 0, a1_0, a1_1, a1_2, a1_3, 0, b1_0lo, b1_0hi,
+                    [&]() SYCL_ESIMD_FUNCTION { load_a0_hi(); load_b0_1(); });
+            db_step(0, 1, a1_0, a1_1, a1_2, a1_3, 16, b1_1lo, b1_1hi,
+                    [&]() SYCL_ESIMD_FUNCTION { load_a1_lo(); load_b1_0(); });
+            db_step(1, 0, a0_0, a0_1, a0_2, a0_3, 0, b0_0lo, b0_0hi,
+                    [&]() SYCL_ESIMD_FUNCTION { load_a1_hi(); load_b1_1(); });
+        }
+
+        if (kt == nk - 2) {
+            db_step(0, 1, a0_0, a0_1, a0_2, a0_3, 16, b0_1lo, b0_1hi, noop);
+            db_step(1, 0, a1_0, a1_1, a1_2, a1_3, 0, b1_0lo, b1_0hi, noop);
+            db_step(0, 1, a1_0, a1_1, a1_2, a1_3, 16, b1_1lo, b1_1hi, noop);
+            final_half(1);
+        } else {
+            db_step(0, 1, a0_0, a0_1, a0_2, a0_3, 16, b0_1lo, b0_1hi,
+                    [&]() SYCL_ESIMD_FUNCTION { load_a0_lo(); load_b0_0(); });
+            db_step(1, 0, a1_0, a1_1, a1_2, a1_3, 0, b1_0lo, b1_0hi,
+                    [&]() SYCL_ESIMD_FUNCTION { load_a0_hi(); load_b0_1(); });
+            db_step(0, 1, a1_0, a1_1, a1_2, a1_3, 16, b1_1lo, b1_1hi, noop);
+            db_step(1, 0, a0_0, a0_1, a0_2, a0_3, 0, b0_0lo, b0_0hi, noop);
+            db_step(0, 1, a0_0, a0_1, a0_2, a0_3, 16, b0_1lo, b0_1hi, noop);
+            final_half(1);
+        }
+    }
+
+    const int m_base = bm * kBM_ + tid_m * 32;
+    const int n_base = bn * kBN_ + tid_n * 32;
+    esimd_simd<float, 16> bias0(0.0f), bias1(0.0f);
+    if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU ||
+                  Epi == EpilogueKind::BiasResidualAdd) {
+        esimd_simd<bf16, 32> b32 = esimd::block_load<bf16, 32>(bias + n_base, esimd::overaligned<64>);
+        bias0 = esimd::convert<float>(b32.template select<16, 1>(0).read());
+        bias1 = esimd::convert<float>(b32.template select<16, 1>(16).read());
+    }
+
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            esimd_simd<float, 16> r0, r1;
+            r0.template select<8, 1>(0) = acc[h][0].template select<8, 1>(m * 8);
+            r0.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
+            r1.template select<8, 1>(0) = acc[h][2].template select<8, 1>(m * 8);
+            r1.template select<8, 1>(8) = acc[h][3].template select<8, 1>(m * 8);
+            const size_t c_off = static_cast<size_t>(m_base + h * 8 + m) * N + n_base;
+            grf256_epilogue_store32<Epi>(r0, r1, bias0, bias1, C, residual, c_off);
+        }
+    }
+}
+
+// =========================================================================
+// Engine A6-256x128-DB48K-K64-DPASW-BALANCED: 256x128, 2-Stage BK=32 (48 KB), WG=32 (8x4), dpasw<8,8>
+// =========================================================================
+// Combines R19's winning dpasw+WG32+48KB core (81.11 TFLOPS) with 4 ISA-verified upgrades:
+//   1) Balanced 6+6 global loads/BK=32 via 16-GRF a_lo_alt (eliminates R19's 10+2 SBID burst; 32-64 dpasw hiding!).
+//   2) Split store_stage: store_a(4)+store_b_lo(4) before dpasw[0..7], store_b_hi(4) before dpasw[8..15]
+//      -> peak live SBIDs <= 14/16, ALL 12 SLM stores finish BEFORE slm_fence_group() (0-cycle fence!).
+//   3) 8 hoisted A row pointers (ap0..ap7) + 2 B pointers (bp0,bp1) -> zero loop `r * k_stride` 64-bit math.
+//   4) Adaptive swizzle=4 for 4096^3 XL (eliminates 16 MB L3 thrashing, proven -71 us in R20!).
+template <EpilogueKind Epi>
+SYCL_ESIMD_FUNCTION inline void bf16_gemm_256x128_sb24k_body(
+    sycl::nd_item<1> it,
+    const bf16* A, const bf16* B, bf16* C,
+    const bf16* bias, const bf16* residual,
+    int N, int K, int grid_n, int swizzle) {
+    constexpr int kBM_ = 256;
+    constexpr int kBN_ = 128;
+    constexpr int kBNtiles = kBN_ / 8;                   // 16
+    constexpr int kAStepBytes = kBM_ * kDpasK16 * 2;     // 8192
+    constexpr int kABufBytes = kKSteps * kAStepBytes;    // 16384 (BK=32 A)
+    constexpr int kBStepBytes = kBNtiles * kBOpBytes;    // 4096
+    constexpr int kBBufBytes = kKSteps * kBStepBytes;    // 8192 (BK=32 B)
+    constexpr int kStageBytes = kABufBytes + kBBufBytes; // 24576 (24 KB/stage)
+    constexpr int kSlmBytes = 2 * kStageBytes;           // 49152 (48 KB -> 2 WGs/Xe-core in 128KB!)
+
+    esimd::slm_init<kSlmBytes>();
+
+    const int gid = static_cast<int>(it.get_group(0));
+    const int tid = static_cast<int>(it.get_local_linear_id()); // 0..31
+    const int swz_band = swizzle * grid_n;
+    const int band = gid / swz_band;
+    const int in_band = gid % swz_band;
+    const int bm = (swizzle == 1) ? (gid / grid_n) : (band * swizzle + (in_band % swizzle));
+    int bn = (swizzle == 1) ? (gid % grid_n) : (in_band / swizzle);
+    if (swizzle > 1 && (band & 1) != 0) {
+        bn = grid_n - 1 - bn; // Boustrophedon snake walk for L3 B reuse across bands!
+    }
+
+    const int tid_m = tid >> 2;    // 0..7
+    const int tid_n = tid & 3;     // 0..3
+    const int lane_half = tid & 1; // 0..1
+    const int nk = K / kBK32;      // Guaranteed even (K % 64 == 0)
+
+    const int a_slm_lo_off = (tid_m * 2 + 0) * 512 + (tid & 3) * 128;
+    const int a_slm_hi_off = (tid_m * 2 + 1) * 512 + (tid & 3) * 128;
+    const int a_read_off = (tid_m * 2 + lane_half) * 512;
+
+    // Full BK=32 B stage: 16 k-pairs x 2 64-col halves = 32 threads -> ONLY 2 x 128B loads!
+    const int b_i = tid >> 1;      // 0..15 k-pair
+    const int b_half = tid & 1;    // 0 -> cols 0..63, 1 -> cols 64..127
+    const int b_kstep = b_i >> 3;  // 0..1
+    const int b_i_in = b_i & 7;    // 0..7
+    const int b_slm_tile_base = kABufBytes + (b_kstep * kBNtiles + b_half * 8) * kBOpBytes + b_i_in * 32;
+    const int b_read_off_base = kABufBytes + (tid_n * 4) * kBOpBytes;
+
+    const size_t k_stride = static_cast<size_t>(K);
+    const size_t n_stride = static_cast<size_t>(N);
+    const size_t b_k_step = static_cast<size_t>(kBK32) * n_stride;
+    const uint16_t* ap_base =
+        reinterpret_cast<const uint16_t*>(A) + static_cast<size_t>(bm * kBM_ + tid * 8) * k_stride;
+    const uint16_t* ap0 = ap_base;
+    const uint16_t* ap1 = ap_base + k_stride;
+    const uint16_t* ap2 = ap_base + 2 * k_stride;
+    const uint16_t* ap3 = ap_base + 3 * k_stride;
+    const uint16_t* ap4 = ap_base + 4 * k_stride;
+    const uint16_t* ap5 = ap_base + 5 * k_stride;
+    const uint16_t* ap6 = ap_base + 6 * k_stride;
+    const uint16_t* ap7 = ap_base + 7 * k_stride;
+
+    const uint16_t* bp0 =
+        reinterpret_cast<const uint16_t*>(B) + static_cast<size_t>(2 * b_i) * n_stride + bn * kBN_ + b_half * 64;
+    const uint16_t* bp1 = bp0 + n_stride;
+
+    constexpr esimd::properties props128{
+        esimd::alignment<128>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+    // Balanced 6+6 staging: 2 copies of a_lo (al0, al1: 32 GRFs) + 1 copy of a_hi (ah: 16 GRFs) + b (8 GRFs) = 56 GRFs!
+    esimd_simd<uint16_t, 64> al0_0, al0_1, al0_2, al0_3;
+    esimd_simd<uint16_t, 64> al1_0, al1_1, al1_2, al1_3;
+    esimd_simd<uint16_t, 64> ah_0, ah_1, ah_2, ah_3;
+    esimd_simd<uint16_t, 64> b_lo64, b_hi64;
+
+    auto load_al0 = [&]() SYCL_ESIMD_FUNCTION {
+        al0_0 = esimd::block_load<uint16_t, 64>(ap0, props128); ap0 += 64;
+        al0_1 = esimd::block_load<uint16_t, 64>(ap1, props128); ap1 += 64;
+        al0_2 = esimd::block_load<uint16_t, 64>(ap2, props128); ap2 += 64;
+        al0_3 = esimd::block_load<uint16_t, 64>(ap3, props128); ap3 += 64;
+    };
+    auto load_al1 = [&]() SYCL_ESIMD_FUNCTION {
+        al1_0 = esimd::block_load<uint16_t, 64>(ap0, props128); ap0 += 64;
+        al1_1 = esimd::block_load<uint16_t, 64>(ap1, props128); ap1 += 64;
+        al1_2 = esimd::block_load<uint16_t, 64>(ap2, props128); ap2 += 64;
+        al1_3 = esimd::block_load<uint16_t, 64>(ap3, props128); ap3 += 64;
+    };
+    auto load_ahi = [&]() SYCL_ESIMD_FUNCTION {
+        ah_0 = esimd::block_load<uint16_t, 64>(ap4, props128); ap4 += 64;
+        ah_1 = esimd::block_load<uint16_t, 64>(ap5, props128); ap5 += 64;
+        ah_2 = esimd::block_load<uint16_t, 64>(ap6, props128); ap6 += 64;
+        ah_3 = esimd::block_load<uint16_t, 64>(ap7, props128); ap7 += 64;
+    };
+    auto load_b = [&]() SYCL_ESIMD_FUNCTION {
+        b_lo64 = esimd::block_load<uint16_t, 64>(bp0, props128); bp0 += b_k_step;
+        b_hi64 = esimd::block_load<uint16_t, 64>(bp1, props128); bp1 += b_k_step;
+    };
+
+    // Split store_stage into Part 1 (4 A + 4 B_lo = 8 sends) & Part 2 (4 B_hi = 4 sends)
+    // so live SBIDs stay <= 14/16 and ALL 12 SLM stores complete BEFORE slm_fence_group()!
+    auto store_part1 = [&](int buf, int ah_base,
+                           esimd_simd<uint16_t, 64>& r0, esimd_simd<uint16_t, 64>& r1,
+                           esimd_simd<uint16_t, 64>& r2, esimd_simd<uint16_t, 64>& r3) SYCL_ESIMD_FUNCTION {
+        const int base = buf * kStageBytes;
+        esimd_simd<uint16_t, 64> ak0, ak1;
+        ak0.template select<16, 1>(0)  = r0.template select<16, 1>(ah_base);
+        ak0.template select<16, 1>(16) = r1.template select<16, 1>(ah_base);
+        ak0.template select<16, 1>(32) = r2.template select<16, 1>(ah_base);
+        ak0.template select<16, 1>(48) = r3.template select<16, 1>(ah_base);
+        ak1.template select<16, 1>(0)  = ah_0.template select<16, 1>(ah_base);
+        ak1.template select<16, 1>(16) = ah_1.template select<16, 1>(ah_base);
+        ak1.template select<16, 1>(32) = ah_2.template select<16, 1>(ah_base);
+        ak1.template select<16, 1>(48) = ah_3.template select<16, 1>(ah_base);
+        esimd::slm_block_store<uint16_t, 64>(base + a_slm_lo_off, ak0);
+        esimd::slm_block_store<uint16_t, 64>(base + a_slm_hi_off, ak1);
+
+        ak0.template select<16, 1>(0)  = r0.template select<16, 1>(ah_base + 16);
+        ak0.template select<16, 1>(16) = r1.template select<16, 1>(ah_base + 16);
+        ak0.template select<16, 1>(32) = r2.template select<16, 1>(ah_base + 16);
+        ak0.template select<16, 1>(48) = r3.template select<16, 1>(ah_base + 16);
+        ak1.template select<16, 1>(0)  = ah_0.template select<16, 1>(ah_base + 16);
+        ak1.template select<16, 1>(16) = ah_1.template select<16, 1>(ah_base + 16);
+        ak1.template select<16, 1>(32) = ah_2.template select<16, 1>(ah_base + 16);
+        ak1.template select<16, 1>(48) = ah_3.template select<16, 1>(ah_base + 16);
+        esimd::slm_block_store<uint16_t, 64>(base + kAStepBytes + a_slm_lo_off, ak0);
+        esimd::slm_block_store<uint16_t, 64>(base + kAStepBytes + a_slm_hi_off, ak1);
+
+        esimd_simd<uint16_t, 64> p0;
+        p0.template select<32, 2>(0) = b_lo64.template select<32, 1>(0);
+        p0.template select<32, 2>(1) = b_hi64.template select<32, 1>(0);
+        esimd_simd<uint32_t, 32> b32_0 = p0.template bit_cast_view<uint32_t>();
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            esimd::slm_block_store<uint32_t, 8>(
+                base + b_slm_tile_base + t * kBOpBytes,
+                b32_0.template select<8, 1>(t * 8).read());
+        }
+    };
+
+    auto store_part2 = [&](int buf) SYCL_ESIMD_FUNCTION {
+        const int base = buf * kStageBytes;
+        esimd_simd<uint16_t, 64> p1;
+        p1.template select<32, 2>(0) = b_lo64.template select<32, 1>(32);
+        p1.template select<32, 2>(1) = b_hi64.template select<32, 1>(32);
+        esimd_simd<uint32_t, 32> b32_1 = p1.template bit_cast_view<uint32_t>();
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            esimd::slm_block_store<uint32_t, 8>(
+                base + b_slm_tile_base + (4 + t) * kBOpBytes,
+                b32_1.template select<8, 1>(t * 8).read());
+        }
+    };
+
+    esimd_simd<float, 64> acc[4][4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[h][i] = 0.0f;
+
+    auto run_dpasw_01 = [&](esimd_simd<bf16, 128>& a01, esimd_simd<bf16, 128>& a23,
+                            const esimd_simd<bf16, 128>& b0, const esimd_simd<bf16, 128>& b1) SYCL_ESIMD_FUNCTION {
+        esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
+        esimd_simd<bf16, 64> a2 = a23.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a3 = a23.template select<64, 1>(64);
+        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], b0, a0);
+        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
+        acc[2][0] = esimd::xmx::dpasw<8, 8, float>(acc[2][0], b0, a2);
+        acc[3][0] = esimd::xmx::dpasw<8, 8, float>(acc[3][0], b0, a3);
+        acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], b1, a0);
+        acc[1][1] = esimd::xmx::dpasw<8, 8, float>(acc[1][1], b1, a1);
+        acc[2][1] = esimd::xmx::dpasw<8, 8, float>(acc[2][1], b1, a2);
+        acc[3][1] = esimd::xmx::dpasw<8, 8, float>(acc[3][1], b1, a3);
+    };
+
+    auto run_dpasw_23 = [&](esimd_simd<bf16, 128>& a01, esimd_simd<bf16, 128>& a23,
+                            const esimd_simd<bf16, 128>& b2, const esimd_simd<bf16, 128>& b3) SYCL_ESIMD_FUNCTION {
+        esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
+        esimd_simd<bf16, 64> a2 = a23.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a3 = a23.template select<64, 1>(64);
+        acc[0][2] = esimd::xmx::dpasw<8, 8, float>(acc[0][2], b2, a0);
+        acc[1][2] = esimd::xmx::dpasw<8, 8, float>(acc[1][2], b2, a1);
+        acc[2][2] = esimd::xmx::dpasw<8, 8, float>(acc[2][2], b2, a2);
+        acc[3][2] = esimd::xmx::dpasw<8, 8, float>(acc[3][2], b2, a3);
+        acc[0][3] = esimd::xmx::dpasw<8, 8, float>(acc[0][3], b3, a0);
+        acc[1][3] = esimd::xmx::dpasw<8, 8, float>(acc[1][3], b3, a1);
+        acc[2][3] = esimd::xmx::dpasw<8, 8, float>(acc[2][3], b3, a2);
+        acc[3][3] = esimd::xmx::dpasw<8, 8, float>(acc[3][3], b3, a3);
+    };
+
+    // Full BK=32 balanced step: ALWAYS 6 global loads (4 A + 2 B), peak SBIDs <= 14/16!
+    auto step_stage = [&](int r_buf, int w_buf, int ah_base,
+                          esimd_simd<uint16_t, 64>& r0, esimd_simd<uint16_t, 64>& r1,
+                          esimd_simd<uint16_t, 64>& r2, esimd_simd<uint16_t, 64>& r3,
+                          auto&& do_load_b, auto&& do_load_a4) SYCL_ESIMD_FUNCTION {
+        const int a_off0 = r_buf * kStageBytes + a_read_off;
+        const int b_off0 = r_buf * kStageBytes + b_read_off_base;
+        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(a_off0);
+        esimd_simd<bf16, 128> a23 = esimd::slm_block_load<bf16, 128>(a_off0 + 256);
+        esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b_off0 + 0 * kBOpBytes);
+        esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b_off0 + 1 * kBOpBytes);
+        esimd_simd<bf16, 128> b2 = esimd::slm_block_load<bf16, 128>(b_off0 + 2 * kBOpBytes);
+        esimd_simd<bf16, 128> b3 = esimd::slm_block_load<bf16, 128>(b_off0 + 3 * kBOpBytes);
+
+        // Part 1: 4 A + 4 B_lo SLM stores (6+8 = 14 SBIDs <= 16!)
+        store_part1(w_buf, ah_base, r0, r1, r2, r3);
+        run_dpasw_01(a01, a23, b0, b1);
+
+        // Part 2: 4 B_hi SLM stores + 2 B global loads (drains during dpasw_23 -> 0-cycle fence!)
+        store_part2(w_buf);
+        do_load_b();
+        run_dpasw_23(a01, a23, b2, b3);
+
+        slm_fence_group();
+        // Issue 4 A global loads (total 6 ugm + 6 slm = 12 SBIDs <= 16! ZERO SBID collision!)
+        do_load_a4();
+
+        const int a_off1 = a_off0 + kAStepBytes;
+        const int b_off1 = b_off0 + kBStepBytes;
+        a01 = esimd::slm_block_load<bf16, 128>(a_off1);
+        a23 = esimd::slm_block_load<bf16, 128>(a_off1 + 256);
+        b0 = esimd::slm_block_load<bf16, 128>(b_off1 + 0 * kBOpBytes);
+        b1 = esimd::slm_block_load<bf16, 128>(b_off1 + 1 * kBOpBytes);
+        b2 = esimd::slm_block_load<bf16, 128>(b_off1 + 2 * kBOpBytes);
+        b3 = esimd::slm_block_load<bf16, 128>(b_off1 + 3 * kBOpBytes);
+
+        esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
+        esimd_simd<bf16, 64> a2 = a23.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a3 = a23.template select<64, 1>(64);
+
+        // Head 4 dpasw retire all 6 ks=1 SLM reads from r_buf!
+        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], b0, a0);
+        acc[2][1] = esimd::xmx::dpasw<8, 8, float>(acc[2][1], b1, a2);
+        acc[0][2] = esimd::xmx::dpasw<8, 8, float>(acc[0][2], b2, a0);
+        acc[2][3] = esimd::xmx::dpasw<8, 8, float>(acc[2][3], b3, a2);
+
+        sbar_signal();
+
+        // Tail 12 uninterrupted dpasw hide split_barrier completely!
+        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
+        acc[2][0] = esimd::xmx::dpasw<8, 8, float>(acc[2][0], b0, a2);
+        acc[3][0] = esimd::xmx::dpasw<8, 8, float>(acc[3][0], b0, a3);
+
+        acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], b1, a0);
+        acc[1][1] = esimd::xmx::dpasw<8, 8, float>(acc[1][1], b1, a1);
+        acc[3][1] = esimd::xmx::dpasw<8, 8, float>(acc[3][1], b1, a3);
+
+        acc[1][2] = esimd::xmx::dpasw<8, 8, float>(acc[1][2], b2, a1);
+        acc[2][2] = esimd::xmx::dpasw<8, 8, float>(acc[2][2], b2, a2);
+        acc[3][2] = esimd::xmx::dpasw<8, 8, float>(acc[3][2], b2, a3);
+
+        acc[0][3] = esimd::xmx::dpasw<8, 8, float>(acc[0][3], b3, a0);
+        acc[1][3] = esimd::xmx::dpasw<8, 8, float>(acc[1][3], b3, a1);
+        acc[3][3] = esimd::xmx::dpasw<8, 8, float>(acc[3][3], b3, a3);
+
+        sbar_wait();
+    };
+
+    auto final_stage = [&](int r_buf) SYCL_ESIMD_FUNCTION {
+        const int a_off0 = r_buf * kStageBytes + a_read_off;
+        const int b_off0 = r_buf * kStageBytes + b_read_off_base;
+        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(a_off0);
+        esimd_simd<bf16, 128> a23 = esimd::slm_block_load<bf16, 128>(a_off0 + 256);
+        esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b_off0 + 0 * kBOpBytes);
+        esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b_off0 + 1 * kBOpBytes);
+        esimd_simd<bf16, 128> b2 = esimd::slm_block_load<bf16, 128>(b_off0 + 2 * kBOpBytes);
+        esimd_simd<bf16, 128> b3 = esimd::slm_block_load<bf16, 128>(b_off0 + 3 * kBOpBytes);
+        run_dpasw_01(a01, a23, b0, b1);
+        run_dpasw_23(a01, a23, b2, b3);
+
+        const int a_off1 = a_off0 + kAStepBytes;
+        const int b_off1 = b_off0 + kBStepBytes;
+        a01 = esimd::slm_block_load<bf16, 128>(a_off1);
+        a23 = esimd::slm_block_load<bf16, 128>(a_off1 + 256);
+        b0 = esimd::slm_block_load<bf16, 128>(b_off1 + 0 * kBOpBytes);
+        b1 = esimd::slm_block_load<bf16, 128>(b_off1 + 1 * kBOpBytes);
+        b2 = esimd::slm_block_load<bf16, 128>(b_off1 + 2 * kBOpBytes);
+        b3 = esimd::slm_block_load<bf16, 128>(b_off1 + 3 * kBOpBytes);
+        run_dpasw_01(a01, a23, b0, b1);
+        run_dpasw_23(a01, a23, b2, b3);
+    };
+    auto noop = []() SYCL_ESIMD_FUNCTION {};
+
+    // Prologue: load A(0,1) [al0 + ahi] + B(0), store SLM[0], load B(1) + next al1(2,3) if nk > 2!
+    load_al0();
+    load_ahi();
+    load_b();
+    store_part1(0, 0, al0_0, al0_1, al0_2, al0_3);
+    store_part2(0);
+    slm_fence_group();
+    sbar_signal();
+    load_b();
+    if (nk > 2) load_al1(); // Pre-load next BK=64's lower 4 rows!
+    sbar_wait();
+
+    // Unrolled 4-stage (BK=128) loop alternating al0 / al1 so EVERY stage issues exact 6 loads (4 A + 2 B)!
+    int kt = 0;
+    for (; kt + 3 < nk - 2; kt += 4) {
+        // Stage 0 (even): consume al0@32 + ahi@32, load B(kt+2) + ahi(kt+2,kt+3) [al1 already preloaded!]
+        step_stage(0, 1, 32, al0_0, al0_1, al0_2, al0_3, load_b, load_ahi);
+        // Stage 1 (odd):  consume al1@0  + ahi@0,  load B(kt+3) + al0(kt+4,kt+5) [al0 preloaded 64 dpasw ahead!]
+        step_stage(1, 0, 0,  al1_0, al1_1, al1_2, al1_3, load_b, load_al0);
+        // Stage 2 (even): consume al1@32 + ahi@32, load B(kt+4) + ahi(kt+4,kt+5) [al0 already preloaded!]
+        step_stage(0, 1, 32, al1_0, al1_1, al1_2, al1_3, load_b, load_ahi);
+        // Stage 3 (odd):  consume al0@0  + ahi@0,  load B(kt+5) + al1(kt+6,kt+7) [al1 preloaded 64 dpasw ahead!]
+        step_stage(1, 0, 0,  al0_0, al0_1, al0_2, al0_3, load_b, load_al1);
+    }
+
+    if (kt + 1 < nk - 2) {
+        // Remainder 2 stages (nk % 4 == 0 -> kt == nk - 4):
+        // Note: on exit from 4-stage loop, al0 holds current block (kt, kt+1), al1 holds next block (kt+2, kt+3)!
+        step_stage(0, 1, 32, al0_0, al0_1, al0_2, al0_3, load_b, load_ahi);
+        step_stage(1, 0, 0,  al1_0, al1_1, al1_2, al1_3, load_b, noop);
+        // Epilogue uses al1@32 + ahi@32!
+        step_stage(0, 1, 32, al1_0, al1_1, al1_2, al1_3, noop, noop);
+        final_stage(1);
+    } else if (kt < nk - 2) {
+        // Impossible since nk is even and kt is multiple of 4, kept for completeness.
+        step_stage(0, 1, 32, al0_0, al0_1, al0_2, al0_3, noop, noop);
+        final_stage(1);
+    } else {
+        // nk % 4 == 2 -> kt == nk - 2: al0 holds last block (nk-2, nk-1)!
+        step_stage(0, 1, 32, al0_0, al0_1, al0_2, al0_3, noop, noop);
+        final_stage(1);
+    }
+
+    const int m_base = bm * kBM_ + tid_m * 32;
+    const int n_base = bn * kBN_ + tid_n * 32;
+    esimd_simd<float, 16> bias0(0.0f), bias1(0.0f);
+    if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU ||
+                  Epi == EpilogueKind::BiasResidualAdd) {
+        esimd_simd<bf16, 32> b32 = esimd::block_load<bf16, 32>(bias + n_base, esimd::overaligned<64>);
+        bias0 = esimd::convert<float>(b32.template select<16, 1>(0).read());
+        bias1 = esimd::convert<float>(b32.template select<16, 1>(16).read());
+    }
+
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            esimd_simd<float, 16> r0, r1;
+            r0.template select<8, 1>(0) = acc[h][0].template select<8, 1>(m * 8);
+            r0.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
+            r1.template select<8, 1>(0) = acc[h][2].template select<8, 1>(m * 8);
+            r1.template select<8, 1>(8) = acc[h][3].template select<8, 1>(m * 8);
+            const size_t c_off = static_cast<size_t>(m_base + h * 8 + m) * N + n_base;
+            grf256_epilogue_store32<Epi>(r0, r1, bias0, bias1, C, residual, c_off);
+        }
+    }
+}
+
+// =========================================================================
+// Engine B-16K-SB: 128x128, BK=32, WG=32 (8x4), TM=16, TN=32, GRF=256, SLM=16 KB
+// =========================================================================
+// Handles M=128 (GuardM=false) AND odd-M shapes like 300x2560x1024 (GuardM=true)!
+template <bool GuardM, EpilogueKind Epi>
+SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x128_sb16k_body(
+    sycl::nd_item<1> it,
+    const bf16* A, const bf16* B, bf16* C,
+    const bf16* bias, const bf16* residual,
+    int M, int N, int K, int grid_n, int swizzle) {
+    constexpr int kBM_ = 128;
+    constexpr int kBN_ = 128;
+    constexpr int kBNtiles = kBN_ / 8;                         // 16
+    constexpr int kAStepBytes = kBM_ * kDpasK16 * 2;           // 4096
+    constexpr int kABufBytes = kKSteps * kAStepBytes;          // 8192
+    constexpr int kBBufBytes = kKSteps * kBNtiles * kBOpBytes; // 8192
+    constexpr int kSlmBytes = kABufBytes + kBBufBytes;         // 16384 (16 KB -> 2 WGs/DSS + 96KB L1!)
+
+    esimd::slm_init<kSlmBytes>();
 
     const int gid = static_cast<int>(it.get_group(0));
     const int tid = static_cast<int>(it.get_local_linear_id());
@@ -89,315 +807,964 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_grf256_body(
     const int bn = (swizzle == 1)
                        ? (gid % grid_n)
                        : ((gid % swz_band) / swizzle);
-    const int tid_m = tid / kG2ThreadsN; // 0..7
-    const int tid_n = tid % kG2ThreadsN; // 0..3
-    const int nk = K / kG2BK;
 
-    // Staging buffers in GRF (256-GRF provides ample headroom with zero spills):
-    //   - 32 threads load 256 rows of A -> 8 rows/thread * 32 bf16 = 256 uint16 = 512 B (16 GRFs)
-    //   - 32 threads load 16 k-pairs x 128 cols of B -> each thread handles 1 k-pair x 64 cols
-    //     (b_i = tid >> 1 in 0..15, b_half = tid & 1 in 0..1 -> 64 uint32 = 256 B, 8 GRFs)
-    esimd_simd<uint16_t, 32> a_reg[8];
-    esimd_simd<uint32_t, 64> b_reg;
+    const int tid_m = tid >> 2;    // 0..7
+    const int tid_n = tid & 3;     // 0..3
+    const int lane_half = tid & 1; // 0..1
+    const int nk = K / kBK32;
+
+    const int a_slm_store_off = ((tid >> 2) * 2 + (tid & 1)) * 256 + ((tid >> 1) & 1) * 128;
+    const int a_slm_read_off = (tid_m * 2 + lane_half) * 256;
 
     const int b_i = tid >> 1;      // 0..15 k-pair
-    const int b_half = tid & 1;    // 0 -> cols 0..63 (ntiles 0..7), 1 -> cols 64..127 (ntiles 8..15)
+    const int b_half = tid & 1;    // 0 -> cols 0..63, 1 -> cols 64..127
     const int b_kstep = b_i >> 3;  // 0..1
     const int b_i_in = b_i & 7;    // 0..7
+    const int b_slm_tile_base = kABufBytes + (b_kstep * kBNtiles + b_half * 8) * kBOpBytes + b_i_in * 32;
 
-    auto stage_load = [&](int kt) SYCL_ESIMD_FUNCTION {
-        const int k0 = kt * kG2BK;
-        const uint16_t* a_ptr = reinterpret_cast<const uint16_t*>(A) +
-                                static_cast<size_t>(bm * kG2BM + tid * 8) * K + k0;
+    const size_t k_stride = static_cast<size_t>(K);
+    const size_t n_stride = static_cast<size_t>(N);
+    const size_t b_k_step = static_cast<size_t>(kBK32) * n_stride;
+    const int a_row0 = bm * kBM_ + tid * 4;
+    const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + static_cast<size_t>(a_row0) * k_stride;
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(B) + static_cast<size_t>(2 * b_i) * n_stride + bn * kBN_ + b_half * 64;
+
+    constexpr esimd::properties props64{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    constexpr esimd::properties props128{
+        esimd::alignment<128>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+    esimd_simd<uint16_t, 32> a_reg[4];
+    esimd_simd<uint16_t, 64> b_lo64, b_hi64;
+
+    auto stage_load = [&]() SYCL_ESIMD_FUNCTION {
+        if constexpr (GuardM) {
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            a_reg[r] = esimd::block_load<uint16_t, 32>(
-                a_ptr + static_cast<size_t>(r) * K, esimd::overaligned<64>);
+            for (int r = 0; r < 4; ++r) {
+                if (a_row0 + r < M) {
+                    a_reg[r] = esimd::block_load<uint16_t, 32>(ap + r * k_stride, props64);
+                } else {
+                    a_reg[r] = 0;
+                }
+            }
+        } else {
+            a_reg[0] = esimd::block_load<uint16_t, 32>(ap, props64);
+            a_reg[1] = esimd::block_load<uint16_t, 32>(ap + k_stride, props64);
+            a_reg[2] = esimd::block_load<uint16_t, 32>(ap + 2 * k_stride, props64);
+            a_reg[3] = esimd::block_load<uint16_t, 32>(ap + 3 * k_stride, props64);
         }
-        const uint16_t* bsrc0 = reinterpret_cast<const uint16_t*>(B) +
-                                static_cast<size_t>(k0 + 2 * b_i) * N + bn * kG2BN + b_half * 64;
-        const uint16_t* bsrc1 = bsrc0 + N;
-        esimd_simd<uint16_t, 64> lo, hi;
-        lo.template select<32, 1>(0) = esimd::block_load<uint16_t, 32>(bsrc0, esimd::overaligned<64>);
-        lo.template select<32, 1>(32) = esimd::block_load<uint16_t, 32>(bsrc0 + 32, esimd::overaligned<64>);
-        hi.template select<32, 1>(0) = esimd::block_load<uint16_t, 32>(bsrc1, esimd::overaligned<64>);
-        hi.template select<32, 1>(32) = esimd::block_load<uint16_t, 32>(bsrc1 + 32, esimd::overaligned<64>);
-        b_reg = esimd::convert<uint32_t>(lo) | (esimd::convert<uint32_t>(hi) << 16);
+        b_lo64 = esimd::block_load<uint16_t, 64>(bp, props128);
+        b_hi64 = esimd::block_load<uint16_t, 64>(bp + n_stride, props128);
+        ap += kBK32;
+        bp += b_k_step;
+    };
+
+    auto stage_store = [&]() SYCL_ESIMD_FUNCTION {
+        esimd_simd<uint16_t, 64> ak0, ak1;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            ak0.template select<16, 1>(r * 16) = a_reg[r].template select<16, 1>(0);
+            ak1.template select<16, 1>(r * 16) = a_reg[r].template select<16, 1>(16);
+        }
+        esimd::slm_block_store<uint16_t, 64>(a_slm_store_off, ak0);
+        esimd::slm_block_store<uint16_t, 64>(kAStepBytes + a_slm_store_off, ak1);
+
+        esimd_simd<uint16_t, 64> bp0, bp1;
+        bp0.template select<32, 2>(0) = b_lo64.template select<32, 1>(0);
+        bp0.template select<32, 2>(1) = b_hi64.template select<32, 1>(0);
+        bp1.template select<32, 2>(0) = b_lo64.template select<32, 1>(32);
+        bp1.template select<32, 2>(1) = b_hi64.template select<32, 1>(32);
+        esimd_simd<uint32_t, 32> b32_0 = bp0.template bit_cast_view<uint32_t>();
+        esimd_simd<uint32_t, 32> b32_1 = bp1.template bit_cast_view<uint32_t>();
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            esimd::slm_block_store<uint32_t, 8>(
+                b_slm_tile_base + t * kBOpBytes,
+                b32_0.template select<8, 1>(t * 8).read());
+            esimd::slm_block_store<uint32_t, 8>(
+                b_slm_tile_base + (4 + t) * kBOpBytes,
+                b32_1.template select<8, 1>(t * 8).read());
+        }
+    };
+
+    esimd_simd<float, 64> acc[2][4];
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[h][i] = 0.0f;
+
+    auto compute_kstep0 = [&]() SYCL_ESIMD_FUNCTION {
+        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(a_slm_read_off);
+        const int b0_off = kABufBytes + (tid_n * 4) * kBOpBytes;
+        esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b0_off + 0 * kBOpBytes);
+        esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b0_off + 1 * kBOpBytes);
+        esimd_simd<bf16, 128> b2 = esimd::slm_block_load<bf16, 128>(b0_off + 2 * kBOpBytes);
+        esimd_simd<bf16, 128> b3 = esimd::slm_block_load<bf16, 128>(b0_off + 3 * kBOpBytes);
+        esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
+
+        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], b0, a0);
+        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
+        acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], b1, a0);
+        acc[1][1] = esimd::xmx::dpasw<8, 8, float>(acc[1][1], b1, a1);
+        acc[0][2] = esimd::xmx::dpasw<8, 8, float>(acc[0][2], b2, a0);
+        acc[1][2] = esimd::xmx::dpasw<8, 8, float>(acc[1][2], b2, a1);
+        acc[0][3] = esimd::xmx::dpasw<8, 8, float>(acc[0][3], b3, a0);
+        acc[1][3] = esimd::xmx::dpasw<8, 8, float>(acc[1][3], b3, a1);
+    };
+
+    auto compute_kstep1 = [&](bool do_signal) SYCL_ESIMD_FUNCTION {
+        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(kAStepBytes + a_slm_read_off);
+        const int b0_off = kABufBytes + (kBNtiles + tid_n * 4) * kBOpBytes;
+        esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b0_off + 0 * kBOpBytes);
+        esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b0_off + 1 * kBOpBytes);
+        esimd_simd<bf16, 128> b2 = esimd::slm_block_load<bf16, 128>(b0_off + 2 * kBOpBytes);
+        esimd_simd<bf16, 128> b3 = esimd::slm_block_load<bf16, 128>(b0_off + 3 * kBOpBytes);
+        esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
+        esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
+
+        // Consume a01, b0, b1, b2, b3 once -> all 5 SLM reads retired!
+        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], b0, a0);
+        acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], b1, a0);
+        acc[0][2] = esimd::xmx::dpasw<8, 8, float>(acc[0][2], b2, a0);
+        acc[0][3] = esimd::xmx::dpasw<8, 8, float>(acc[0][3], b3, a0);
+        if (do_signal) {
+            sbar_signal();
+        }
+        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
+        acc[1][1] = esimd::xmx::dpasw<8, 8, float>(acc[1][1], b1, a1);
+        acc[1][2] = esimd::xmx::dpasw<8, 8, float>(acc[1][2], b2, a1);
+        acc[1][3] = esimd::xmx::dpasw<8, 8, float>(acc[1][3], b3, a1);
+    };
+
+    stage_load();
+    stage_store();
+    slm_fence_group();
+    sbar_signal();
+    if (nk > 1) stage_load();
+    sbar_wait();
+
+    if (nk == 1) {
+        compute_kstep0();
+        compute_kstep1(false);
+    } else {
+        for (int kt = 0; kt < nk - 2; ++kt) {
+            compute_kstep0();
+            compute_kstep1(true);
+            sbar_wait();
+            stage_store();
+            slm_fence_group();
+            sbar_signal();
+            stage_load();
+            sbar_wait();
+        }
+        compute_kstep0();
+        compute_kstep1(true);
+        sbar_wait();
+        stage_store();
+        slm_fence_group();
+        sbar_signal();
+        sbar_wait();
+        compute_kstep0();
+        compute_kstep1(false);
+    }
+
+    const int m_base = bm * kBM_ + tid_m * 16;
+    const int n_base = bn * kBN_ + tid_n * 32;
+    esimd_simd<float, 16> bias0(0.0f), bias1(0.0f);
+    if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU ||
+                  Epi == EpilogueKind::BiasResidualAdd) {
+        esimd_simd<bf16, 32> b32 = esimd::block_load<bf16, 32>(bias + n_base, esimd::overaligned<64>);
+        bias0 = esimd::convert<float>(b32.template select<16, 1>(0).read());
+        bias1 = esimd::convert<float>(b32.template select<16, 1>(16).read());
+    }
+
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            const int row = m_base + h * 8 + m;
+            if constexpr (GuardM) {
+                if (row >= M) continue;
+            }
+            esimd_simd<float, 16> r0, r1;
+            r0.template select<8, 1>(0) = acc[h][0].template select<8, 1>(m * 8);
+            r0.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
+            r1.template select<8, 1>(0) = acc[h][2].template select<8, 1>(m * 8);
+            r1.template select<8, 1>(8) = acc[h][3].template select<8, 1>(m * 8);
+            const size_t c_off = static_cast<size_t>(row) * N + n_base;
+            grf256_epilogue_store32<Epi>(r0, r1, bias0, bias1, C, residual, c_off);
+        }
+    }
+}
+
+// =========================================================================
+// Engine N-32K: Narrow-M High-Bandwidth 64x64, BK=64, 32 KB Double-Buffered
+// =========================================================================
+// WG=32 (8x4), TM=8, TN=16, GRF=256, SLM=32 KB (2 WGs/DSS = 64 WGs full wave on 64x4096!)
+// Only 4 x 128B global loads per BK=64 (ZERO branches, HALF barriers = 64 for K=4096!)
+template <EpilogueKind Epi>
+SYCL_ESIMD_FUNCTION inline void bf16_gemm_64x64_bk64_body(
+    sycl::nd_item<1> it,
+    const bf16* A, const bf16* B, bf16* C,
+    const bf16* bias, const bf16* residual,
+    int N, int K, int grid_n) {
+    constexpr int kBM_ = 64;
+    constexpr int kBN_ = 64;
+    constexpr int kBK_ = 64;
+    constexpr int kSteps = 4;
+    constexpr int kBNtiles = 8;
+    constexpr int kAStepBytes = kBM_ * kDpasK16 * 2;           // 2048
+    constexpr int kABufBytes = kSteps * kAStepBytes;           // 8192
+    constexpr int kBBufBytes = kSteps * kBNtiles * kBOpBytes;  // 8192
+    constexpr int kStageBytes = kABufBytes + kBBufBytes;       // 16384
+    constexpr int kSlmBytes = 2 * kStageBytes;                 // 32768 (32 KB -> 2 WGs/DSS!)
+
+    esimd::slm_init<kSlmBytes>();
+
+    const int gid = static_cast<int>(it.get_group(0));
+    const int tid = static_cast<int>(it.get_local_linear_id());
+    const int bm = gid / grid_n;
+    const int bn = gid % grid_n;
+    const int tid_m = tid >> 2;    // 0..7
+    const int tid_n = tid & 3;     // 0..3
+    const int lane_half = tid & 1; // 0..1
+    const int nk = K / kBK_;
+
+    const int a_read_off = tid_m * 256 + lane_half * 128;
+    const int b_kstep = tid >> 3;  // 0..3
+    const int b_i_in = tid & 7;    // 0..7
+    const int b_slm_tile_base = (b_kstep * kBNtiles) * kBOpBytes + b_i_in * 32;
+
+    const size_t k_stride = static_cast<size_t>(K);
+    const size_t n_stride = static_cast<size_t>(N);
+    const size_t b_k_step = static_cast<size_t>(kBK_) * n_stride;
+    const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + static_cast<size_t>(bm * kBM_ + tid * 2) * k_stride;
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(B) + static_cast<size_t>(2 * tid) * n_stride + bn * kBN_;
+
+    constexpr esimd::properties props128{
+        esimd::alignment<128>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+    // Only 4 x 128B global loads total per BK=64!
+    esimd_simd<uint16_t, 64> a_r0, a_r1, b_lo64, b_hi64;
+
+    auto stage_load = [&]() SYCL_ESIMD_FUNCTION {
+        a_r0 = esimd::block_load<uint16_t, 64>(ap, props128);
+        a_r1 = esimd::block_load<uint16_t, 64>(ap + k_stride, props128);
+        b_lo64 = esimd::block_load<uint16_t, 64>(bp, props128);
+        b_hi64 = esimd::block_load<uint16_t, 64>(bp + n_stride, props128);
+        ap += kBK_;
+        bp += b_k_step;
     };
 
     auto stage_store = [&](int buf) SYCL_ESIMD_FUNCTION {
-        const int a_base = buf * kG2StageBytes;
-        const int b_base = a_base + kG2ABufBytes;
-        // Write 8 rows of A linearly as [kstep][row][16 bf16] -> 4 x 64B stores per kstep!
+        const int a_base = buf * kStageBytes;
+        const int b_base = a_base + kABufBytes;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            esimd_simd<uint16_t, 32> ak0, ak1;
-            ak0.template select<16, 1>(0) = a_reg[2 * g].template select<16, 1>(0);
-            ak0.template select<16, 1>(16) = a_reg[2 * g + 1].template select<16, 1>(0);
-            ak1.template select<16, 1>(0) = a_reg[2 * g].template select<16, 1>(16);
-            ak1.template select<16, 1>(16) = a_reg[2 * g + 1].template select<16, 1>(16);
-            const int row_off = (tid * 8 + 2 * g) * 32;
-            esimd::slm_block_store<uint16_t, 32>(a_base + row_off, ak0);
-            esimd::slm_block_store<uint16_t, 32>(a_base + kG2AStepBytes + row_off, ak1);
+        for (int ks = 0; ks < kSteps; ++ks) {
+            esimd_simd<uint16_t, 32> ak;
+            ak.template select<16, 1>(0) = a_r0.template select<16, 1>(ks * 16);
+            ak.template select<16, 1>(16) = a_r1.template select<16, 1>(ks * 16);
+            esimd::slm_block_store<uint16_t, 32>(a_base + ks * kAStepBytes + tid * 64, ak);
         }
-        const int b_tile_base = (b_kstep * kG2BNtiles + b_half * 8) * kG2BOpBytes + b_i_in * 32;
+        esimd_simd<uint16_t, 64> bp0, bp1;
+        bp0.template select<32, 2>(0) = b_lo64.template select<32, 1>(0);
+        bp0.template select<32, 2>(1) = b_hi64.template select<32, 1>(0);
+        bp1.template select<32, 2>(0) = b_lo64.template select<32, 1>(32);
+        bp1.template select<32, 2>(1) = b_hi64.template select<32, 1>(32);
+        esimd_simd<uint32_t, 32> b32_0 = bp0.template bit_cast_view<uint32_t>();
+        esimd_simd<uint32_t, 32> b32_1 = bp1.template bit_cast_view<uint32_t>();
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < 4; ++t) {
             esimd::slm_block_store<uint32_t, 8>(
-                b_base + b_tile_base + t * kG2BOpBytes,
-                b_reg.template select<8, 1>(t * 8).read());
+                b_base + b_slm_tile_base + t * kBOpBytes,
+                b32_0.template select<8, 1>(t * 8).read());
+            esimd::slm_block_store<uint32_t, 8>(
+                b_base + b_slm_tile_base + (4 + t) * kBOpBytes,
+                b32_1.template select<8, 1>(t * 8).read());
         }
     };
 
-    esimd_simd<float, 64> acc[kG2TmHalves][kG2Nacc];
-#pragma unroll
-    for (int h = 0; h < kG2TmHalves; ++h)
-#pragma unroll
-        for (int i = 0; i < kG2Nacc; ++i) acc[h][i] = 0.0f;
+    esimd_simd<float, 64> acc0(0.0f), acc1(0.0f);
 
-    // Even/odd threads (tid, tid^1) share the same tid_m in 8x4 WG=32!
-    // Linear A row layout means half `h` starts at (tid_m * 32 + h * 8) * 32 B,
-    // even lane loads rows 0..3 (+0 B), odd lane loads rows 4..7 (+128 B).
-    const int a_lane_off = tid_m * (32 * 32) + (tid & 1) * 128;
-
-    auto compute_stage = [&](int cur) SYCL_ESIMD_FUNCTION {
-        const int a_base = cur * kG2StageBytes;
-        const int b_base = a_base + kG2ABufBytes;
+    auto compute_stage = [&](int buf) SYCL_ESIMD_FUNCTION {
+        const int a_base = buf * kStageBytes;
+        const int b_base = a_base + kABufBytes;
 #pragma unroll
-        for (int kstep = 0; kstep < kG2AKsteps; ++kstep) {
-            esimd_simd<bf16, 64> a_ops[kG2TmHalves];
-#pragma unroll
-            for (int h = 0; h < kG2TmHalves; ++h) {
-                a_ops[h] = esimd::slm_block_load<bf16, 64>(
-                    a_base + kstep * kG2AStepBytes + a_lane_off + h * 256);
-            }
-#pragma unroll
-            for (int i = 0; i < kG2Nacc; ++i) {
-                esimd_simd<bf16, 128> b_op = esimd::slm_block_load<bf16, 128>(
-                    b_base + (kstep * kG2BNtiles + tid_n * kG2Nacc + i) * kG2BOpBytes);
-#pragma unroll
-                for (int h = 0; h < kG2TmHalves; ++h) {
-                    acc[h][i] = esimd::xmx::dpasw<8, 8, float>(acc[h][i], b_op, a_ops[h]);
-                }
-            }
+        for (int ks = 0; ks < kSteps; ++ks) {
+            esimd_simd<bf16, 64> ah =
+                esimd::slm_block_load<bf16, 64>(a_base + ks * kAStepBytes + a_read_off);
+            const int boff = b_base + (ks * kBNtiles + tid_n * 2) * kBOpBytes;
+            esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(boff);
+            esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(boff + kBOpBytes);
+            acc0 = esimd::xmx::dpasw<8, 8, float>(acc0, b0, ah);
+            acc1 = esimd::xmx::dpasw<8, 8, float>(acc1, b1, ah);
         }
     };
 
-    stage_load(0);
+    stage_load();
     stage_store(0);
     esimd::barrier();
-
     for (int kt = 0; kt < nk - 1; ++kt) {
         const int cur = kt & 1;
-        stage_load(kt + 1);
+        stage_load();
         compute_stage(cur);
         stage_store(cur ^ 1);
         esimd::barrier();
     }
     compute_stage((nk - 1) & 1);
 
-    const int col0 = bn * kG2BN + tid_n * kG2TN;
+    const int row0 = bm * kBM_ + tid_m * 8;
+    const int col0 = bn * kBN_ + tid_n * 16;
+    esimd_simd<float, 16> bias_v(0.0f);
+    if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU ||
+                  Epi == EpilogueKind::BiasResidualAdd) {
+        bias_v = esimd::convert<float>(esimd::block_load<bf16, 16>(bias + col0, esimd::overaligned<32>));
+    }
 #pragma unroll
-    for (int h = 0; h < kG2TmHalves; ++h) {
-#pragma unroll
-        for (int m = 0; m < kG2DpasM; ++m) {
-            esimd_simd<float, 16> r0, r1;
-            r0.template select<8, 1>(0) = acc[h][0].template select<8, 1>(m * 8);
-            r0.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
-            r1.template select<8, 1>(0) = acc[h][2].template select<8, 1>(m * 8);
-            r1.template select<8, 1>(8) = acc[h][3].template select<8, 1>(m * 8);
-            const size_t c_off =
-                static_cast<size_t>(bm * kG2BM + tid_m * kG2TM + h * kG2DpasM + m) * N + col0;
-            grf256_epilogue_store<Epi>(r0, r1, C, bias, residual, c_off, col0);
+    for (int m = 0; m < 8; ++m) {
+        esimd_simd<float, 16> r0;
+        r0.template select<8, 1>(0) = acc0.template select<8, 1>(m * 8);
+        r0.template select<8, 1>(8) = acc1.template select<8, 1>(m * 8);
+        const size_t c_off = static_cast<size_t>(row0 + m) * N + col0;
+        grf256_epilogue_store16<Epi>(r0, bias_v, C, residual, c_off);
+    }
+}
+
+// --- Functors ---
+template <EpilogueKind Epi>
+struct Bf16Gemm128x256Wg64NoExtra {
+    const bf16* A; const bf16* B; bf16* C;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x256_db48k_wg64_body<Epi>(it, A, B, C, nullptr, nullptr, N, K, grid_n, swizzle);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm128x256Wg64Bias {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x256_db48k_wg64_body<Epi>(it, A, B, C, bias, nullptr, N, K, grid_n, swizzle);
+    }
+};
+
+struct Bf16Gemm128x256Wg64Res {
+    const bf16* A; const bf16* B; bf16* C; const bf16* residual;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x256_db48k_wg64_body<EpilogueKind::ResidualAdd>(it, A, B, C, nullptr, residual, N, K, grid_n, swizzle);
+    }
+};
+
+struct Bf16Gemm128x256Wg64BiasRes {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias; const bf16* residual;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x256_db48k_wg64_body<EpilogueKind::BiasResidualAdd>(it, A, B, C, bias, residual, N, K, grid_n, swizzle);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm256x128NoExtra {
+    const bf16* A; const bf16* B; bf16* C;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_256x128_sb24k_body<Epi>(it, A, B, C, nullptr, nullptr, N, K, grid_n, swizzle);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm256x128Bias {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_256x128_sb24k_body<Epi>(it, A, B, C, bias, nullptr, N, K, grid_n, swizzle);
+    }
+};
+
+struct Bf16Gemm256x128Res {
+    const bf16* A; const bf16* B; bf16* C; const bf16* residual;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_256x128_sb24k_body<EpilogueKind::ResidualAdd>(it, A, B, C, nullptr, residual, N, K, grid_n, swizzle);
+    }
+};
+
+struct Bf16Gemm256x128BiasRes {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias; const bf16* residual;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_256x128_sb24k_body<EpilogueKind::BiasResidualAdd>(it, A, B, C, bias, residual, N, K, grid_n, swizzle);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm128x128NoExtra {
+    const bf16* A; const bf16* B; bf16* C;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x128_sb16k_body<false, Epi>(it, A, B, C, nullptr, nullptr, 0, N, K, grid_n, swizzle);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm128x128Bias {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x128_sb16k_body<false, Epi>(it, A, B, C, bias, nullptr, 0, N, K, grid_n, swizzle);
+    }
+};
+
+struct Bf16Gemm128x128Res {
+    const bf16* A; const bf16* B; bf16* C; const bf16* residual;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x128_sb16k_body<false, EpilogueKind::ResidualAdd>(it, A, B, C, nullptr, residual, 0, N, K, grid_n, swizzle);
+    }
+};
+
+struct Bf16Gemm128x128BiasRes {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias; const bf16* residual;
+    int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x128_sb16k_body<false, EpilogueKind::BiasResidualAdd>(it, A, B, C, bias, residual, 0, N, K, grid_n, swizzle);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm128x128GuardNoExtra {
+    const bf16* A; const bf16* B; bf16* C;
+    int M; int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x128_sb16k_body<true, Epi>(it, A, B, C, nullptr, nullptr, M, N, K, grid_n, swizzle);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm128x128GuardBias {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias;
+    int M; int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x128_sb16k_body<true, Epi>(it, A, B, C, bias, nullptr, M, N, K, grid_n, swizzle);
+    }
+};
+
+struct Bf16Gemm128x128GuardRes {
+    const bf16* A; const bf16* B; bf16* C; const bf16* residual;
+    int M; int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x128_sb16k_body<true, EpilogueKind::ResidualAdd>(it, A, B, C, nullptr, residual, M, N, K, grid_n, swizzle);
+    }
+};
+
+struct Bf16Gemm128x128GuardBiasRes {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias; const bf16* residual;
+    int M; int N; int K; int grid_n; int swizzle;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_128x128_sb16k_body<true, EpilogueKind::BiasResidualAdd>(it, A, B, C, bias, residual, M, N, K, grid_n, swizzle);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm64x64NoExtra {
+    const bf16* A; const bf16* B; bf16* C;
+    int N; int K; int grid_n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_64x64_bk64_body<Epi>(it, A, B, C, nullptr, nullptr, N, K, grid_n);
+    }
+};
+
+template <EpilogueKind Epi>
+struct Bf16Gemm64x64Bias {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias;
+    int N; int K; int grid_n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_64x64_bk64_body<Epi>(it, A, B, C, bias, nullptr, N, K, grid_n);
+    }
+};
+
+struct Bf16Gemm64x64Res {
+    const bf16* A; const bf16* B; bf16* C; const bf16* residual;
+    int N; int K; int grid_n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_64x64_bk64_body<EpilogueKind::ResidualAdd>(it, A, B, C, nullptr, residual, N, K, grid_n);
+    }
+};
+
+struct Bf16Gemm64x64BiasRes {
+    const bf16* A; const bf16* B; bf16* C; const bf16* bias; const bf16* residual;
+    int N; int K; int grid_n;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        bf16_gemm_64x64_bk64_body<EpilogueKind::BiasResidualAdd>(it, A, B, C, bias, residual, N, K, grid_n);
+    }
+};
+
+// Dispatch mode:
+//   0 = 256x128 SB 24KB WG=32 (M%256==0, N%128==0, K%32==0)
+//   1 = 128x128 SB 16KB WG=32 unguarded (M%128==0, N%128==0, K%32==0)
+//   2 = 128x128 SB 16KB WG=32 M-guarded (M>64, N%128==0, K%32==0)
+//   3 =  64x64  BK64 32KB WG=32 (M%64==0, N%64==0, K%64==0, M<=64)
+//   6 = 128x256 DB 24KB WG=32 LED-158x256 (LM-head M==128, N>=8192)
+inline int select_grf256_mode(int64_t M, int64_t N, int64_t K) noexcept {
+    if (M <= 64 && (M % 64 == 0) && (N % 64 == 0) && (K % 64 == 0)) return 3;
+    if ((M == 128) && (N >= 8192) && (N % 256 == 0) && (K % 32 == 0)) return 6;
+    // Engine A4-256x128-DB48K-K64 (WG=32, 48KB SLM -> 2 WGs/Xe-core in 128KB, 128B loads, 1 barrier/BK=32!):
+    //   Covers 512x2560, 512x4096, 1024x3072, 1024x4096, 2048x2304, 2048x4096, 4096x4096!
+    if ((M % 256 == 0) && (N % 128 == 0) && (K % 64 == 0)) return 0;
+    if ((M % 128 == 0) && (N % 128 == 0) && (K % 32 == 0)) return 1;
+    return 2; // GuardM 128x128 (e.g. 300x2560x1024)
+}
+
+template <int Mode, EpilogueKind Epi>
+void launch_mode_eager(Context& ctx, const TensorView& A, const TensorView& B,
+                       const TensorView& C, const TensorView* bias,
+                       const TensorView* residual) {
+    constexpr int kWG_ = 32;
+    const int M = static_cast<int>(A.shape[0]);
+    const int K = static_cast<int>(A.shape[1]);
+    const int N = static_cast<int>(B.shape[1]);
+    if constexpr (Mode == 6) {
+        const int grid_m = M / 128;
+        const int grid_n = N / 256;
+        const int swz = choose_swizzle_128x128(grid_m, grid_n);
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kWG_), sycl::range<1>(kWG_));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x256Wg64NoExtra<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), N, K, grid_n, swz});
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x256Wg64Bias<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), N, K, grid_n, swz});
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x256Wg64Res{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), residual->ptr<bf16>(), N, K, grid_n, swz});
+        } else {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x256Wg64BiasRes{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), residual->ptr<bf16>(), N, K, grid_n, swz});
+        }
+    } else if constexpr (Mode == 3) {
+        const int grid_m = M / 64;
+        const int grid_n = N / 64;
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kWG_), sycl::range<1>(kWG_));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm64x64NoExtra<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), N, K, grid_n});
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm64x64Bias<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), N, K, grid_n});
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm64x64Res{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), residual->ptr<bf16>(), N, K, grid_n});
+        } else {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm64x64BiasRes{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), residual->ptr<bf16>(), N, K, grid_n});
+        }
+    } else if constexpr (Mode == 0) {
+        const int grid_m = M / 256;
+        const int grid_n = N / 128;
+        const int swz = choose_swizzle_256x128(grid_m, grid_n, K);
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kWG_), sycl::range<1>(kWG_));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm256x128NoExtra<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), N, K, grid_n, swz});
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm256x128Bias<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), N, K, grid_n, swz});
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm256x128Res{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), residual->ptr<bf16>(), N, K, grid_n, swz});
+        } else {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm256x128BiasRes{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), residual->ptr<bf16>(), N, K, grid_n, swz});
+        }
+    } else if constexpr (Mode == 1) {
+        const int grid_m = M / 128;
+        const int grid_n = N / 128;
+        const int swz = choose_swizzle_128x128(grid_m, grid_n);
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kWG_), sycl::range<1>(kWG_));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x128NoExtra<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), N, K, grid_n, swz});
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x128Bias<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), N, K, grid_n, swz});
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x128Res{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), residual->ptr<bf16>(), N, K, grid_n, swz});
+        } else {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x128BiasRes{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), residual->ptr<bf16>(), N, K, grid_n, swz});
+        }
+    } else {
+        const int grid_m = (M + 127) / 128;
+        const int grid_n = N / 128;
+        const int swz = choose_swizzle_128x128(grid_m, grid_n);
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kWG_), sycl::range<1>(kWG_));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x128GuardNoExtra<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), M, N, K, grid_n, swz});
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x128GuardBias<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), M, N, K, grid_n, swz});
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x128GuardRes{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), residual->ptr<bf16>(), M, N, K, grid_n, swz});
+        } else {
+            ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x128GuardBiasRes{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), bias->ptr<bf16>(), residual->ptr<bf16>(), M, N, K, grid_n, swz});
         }
     }
 }
 
-template <EpilogueKind Epi>
-struct Bf16GemmGrf256NoExtra {
-    const bf16* A;
-    const bf16* B;
-    bf16* C;
-    int N;
-    int K;
-    int grid_n;
-    int swizzle;
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<256>};
-    }
-
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        bf16_gemm_grf256_body<Epi>(it, A, B, C, nullptr, nullptr, N, K, grid_n, swizzle);
-    }
-};
-
-template <EpilogueKind Epi>
-struct Bf16GemmGrf256Bias {
-    const bf16* A;
-    const bf16* B;
-    bf16* C;
-    const bf16* bias;
-    int N;
-    int K;
-    int grid_n;
-    int swizzle;
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<256>};
-    }
-
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        bf16_gemm_grf256_body<Epi>(it, A, B, C, bias, nullptr, N, K, grid_n, swizzle);
-    }
-};
-
-struct Bf16GemmGrf256Res {
-    const bf16* A;
-    const bf16* B;
-    bf16* C;
-    const bf16* residual;
-    int N;
-    int K;
-    int grid_n;
-    int swizzle;
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<256>};
-    }
-
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        bf16_gemm_grf256_body<EpilogueKind::ResidualAdd>(
-            it, A, B, C, nullptr, residual, N, K, grid_n, swizzle);
-    }
-};
-
-struct Bf16GemmGrf256BiasRes {
-    const bf16* A;
-    const bf16* B;
-    bf16* C;
-    const bf16* bias;
-    const bf16* residual;
-    int N;
-    int K;
-    int grid_n;
-    int swizzle;
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<256>};
-    }
-
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        bf16_gemm_grf256_body<EpilogueKind::BiasResidualAdd>(
-            it, A, B, C, bias, residual, N, K, grid_n, swizzle);
-    }
-};
-
-template <EpilogueKind Epi>
-void launch_grf256_eager(Context& ctx, const TensorView& A, const TensorView& B,
-                         const TensorView& C, const TensorView* bias,
-                         const TensorView* residual) {
+template <int Mode, EpilogueKind Epi>
+void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
+                         const TensorView& A, const TensorView& B, const TensorView& C,
+                         const TensorView* bias, const TensorView* residual) {
+    constexpr int kWG_ = 32;
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(B.shape[1]);
-    const int grid_m = M / kG2BM;
-    const int grid_n = N / kG2BN;
-    const int wgs = grid_m * grid_n;
-    const int swz = choose_swizzle_grf256(grid_m, grid_n);
-    auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kG2WG),
-                                 sycl::range<1>(kG2WG));
-    if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
-        ctx.sycl_queue().parallel_for(
-            ndr, Bf16GemmGrf256NoExtra<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(),
-                                            N, K, grid_n, swz});
-    } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
-        ctx.sycl_queue().parallel_for(
-            ndr, Bf16GemmGrf256Bias<Epi>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(),
-                                         bias->ptr<bf16>(), N, K, grid_n, swz});
-    } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
-        ctx.sycl_queue().parallel_for(
-            ndr, Bf16GemmGrf256Res{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(),
-                                   residual->ptr<bf16>(), N, K, grid_n, swz});
-    } else {
-        ctx.sycl_queue().parallel_for(
-            ndr, Bf16GemmGrf256BiasRes{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(),
-                                       bias->ptr<bf16>(), residual->ptr<bf16>(),
-                                       N, K, grid_n, swz});
-    }
-}
-
-template <EpilogueKind Epi>
-void append_grf256_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
-                           const TensorView& A, const TensorView& B, const TensorView& C,
-                           const TensorView* bias, const TensorView* residual) {
-    const int M = static_cast<int>(A.shape[0]);
-    const int K = static_cast<int>(A.shape[1]);
-    const int N = static_cast<int>(B.shape[1]);
-    const int grid_m = M / kG2BM;
-    const int grid_n = N / kG2BN;
-    const uint32_t wgs = static_cast<uint32_t>(grid_m * grid_n);
-    const int swz = choose_swizzle_grf256(grid_m, grid_n);
     const bf16* a_ptr = A.ptr<bf16>();
     const bf16* b_ptr = B.ptr<bf16>();
     bf16* c_ptr = C.ptr<bf16>();
-
     ze_kernel_handle_t zk = nullptr;
-    const std::string key = "bf16_gemm_grf256_e" + std::to_string(static_cast<int>(Epi));
-    if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
-        using KT = Bf16GemmGrf256NoExtra<Epi>;
-        zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 7).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g256 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g256 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g256 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "g256 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "g256 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "g256 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "g256 arg6");
-    } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
-        using KT = Bf16GemmGrf256Bias<Epi>;
-        const bf16* bp = bias->ptr<bf16>();
-        zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 8).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g256 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g256 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g256 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "g256 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "g256 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "g256 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "g256 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "g256 arg7");
-    } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
-        const bf16* rp = residual->ptr<bf16>();
-        zk = ctx.kernel_registry().get_or_load<Bf16GemmGrf256Res>(ctx, key, 8).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g256 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g256 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g256 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "g256 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "g256 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "g256 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "g256 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "g256 arg7");
+    uint32_t wgs = 0;
+
+    if constexpr (Mode == 6) {
+        const int grid_m = M / 128;
+        const int grid_n = N / 256;
+        wgs = static_cast<uint32_t>(grid_m * grid_n);
+        const int swz = choose_swizzle_128x128(grid_m, grid_n);
+        const std::string key = "bf16_gemm_grf256_db48k_128x256s_wg64_e" + std::to_string(static_cast<int>(Epi));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Wg64NoExtra<Epi>>(ctx, key, 7).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "d256 a0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "d256 a1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "d256 a2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "d256 a3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "d256 a4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "d256 a5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "d256 a6");
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            const bf16* bp = bias->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Wg64Bias<Epi>>(ctx, key, 8).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "d256 a0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "d256 a1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "d256 a2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "d256 a3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "d256 a4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "d256 a5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "d256 a6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "d256 a7");
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Wg64Res>(ctx, key, 8).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "d256 a0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "d256 a1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "d256 a2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "d256 a3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "d256 a4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "d256 a5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "d256 a6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "d256 a7");
+        } else {
+            const bf16* bp = bias->ptr<bf16>();
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Wg64BiasRes>(ctx, key, 9).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "d256 a0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "d256 a1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "d256 a2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "d256 a3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "d256 a4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "d256 a5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "d256 a6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "d256 a7");
+            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "d256 a8");
+        }
+    } else if constexpr (Mode == 3) {
+        const int grid_m = M / 64;
+        const int grid_n = N / 64;
+        wgs = static_cast<uint32_t>(grid_m * grid_n);
+        const std::string key = "bf16_gemm_grf256_n64_e" + std::to_string(static_cast<int>(Epi));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm64x64NoExtra<Epi>>(ctx, key, 6).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "n64 a0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "n64 a1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "n64 a2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "n64 a3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "n64 a4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "n64 a5");
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            const bf16* bp = bias->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm64x64Bias<Epi>>(ctx, key, 7).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "n64 a0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "n64 a1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "n64 a2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "n64 a3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "n64 a4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "n64 a5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "n64 a6");
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm64x64Res>(ctx, key, 7).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "n64 a0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "n64 a1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "n64 a2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "n64 a3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "n64 a4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "n64 a5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "n64 a6");
+        } else {
+            const bf16* bp = bias->ptr<bf16>();
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm64x64BiasRes>(ctx, key, 8).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "n64 a0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "n64 a1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "n64 a2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "n64 a3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "n64 a4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "n64 a5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "n64 a6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "n64 a7");
+        }
+    } else if constexpr (Mode == 0) {
+        const int grid_m = M / 256;
+        const int grid_n = N / 128;
+        wgs = static_cast<uint32_t>(grid_m * grid_n);
+        const int swz = choose_swizzle_256x128(grid_m, grid_n, K);
+        const std::string key = "bf16_gemm_grf256_cab4_256x128_e" + std::to_string(static_cast<int>(Epi));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm256x128NoExtra<Epi>>(ctx, key, 7).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "g arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "g arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "g arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "g arg6");
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            const bf16* bp = bias->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm256x128Bias<Epi>>(ctx, key, 8).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "g arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "g arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "g arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "g arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "g arg7");
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm256x128Res>(ctx, key, 8).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "g arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "g arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "g arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "g arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "g arg7");
+        } else {
+            const bf16* bp = bias->ptr<bf16>();
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm256x128BiasRes>(ctx, key, 9).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "g arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "g arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "g arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "g arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "g arg7");
+            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "g arg8");
+        }
+    } else if constexpr (Mode == 1) {
+        const int grid_m = M / 128;
+        const int grid_n = N / 128;
+        wgs = static_cast<uint32_t>(grid_m * grid_n);
+        const int swz = choose_swizzle_128x128(grid_m, grid_n);
+        const std::string key = "bf16_gemm_grf256_sb16k_128x128_e" + std::to_string(static_cast<int>(Epi));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128NoExtra<Epi>>(ctx, key, 7).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "b arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "b arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "b arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "b arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "b arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "b arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "b arg6");
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            const bf16* bp = bias->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128Bias<Epi>>(ctx, key, 8).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "b arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "b arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "b arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "b arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "b arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "b arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "b arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "b arg7");
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128Res>(ctx, key, 8).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "b arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "b arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "b arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "b arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "b arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "b arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "b arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "b arg7");
+        } else {
+            const bf16* bp = bias->ptr<bf16>();
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128BiasRes>(ctx, key, 9).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "b arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "b arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "b arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "b arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "b arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "b arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "b arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "b arg7");
+            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "b arg8");
+        }
     } else {
-        const bf16* bp = bias->ptr<bf16>();
-        const bf16* rp = residual->ptr<bf16>();
-        zk = ctx.kernel_registry().get_or_load<Bf16GemmGrf256BiasRes>(ctx, key, 9).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g256 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g256 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g256 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "g256 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "g256 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "g256 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "g256 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "g256 arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "g256 arg8");
+        const int grid_m = (M + 127) / 128;
+        const int grid_n = N / 128;
+        wgs = static_cast<uint32_t>(grid_m * grid_n);
+        const int swz = choose_swizzle_128x128(grid_m, grid_n);
+        const std::string key = "bf16_gemm_grf256_sb16k_128x128g_e" + std::to_string(static_cast<int>(Epi));
+        if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128GuardNoExtra<Epi>>(ctx, key, 8).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bg arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bg arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bg arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(M), &M), "bg arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "bg arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "bg arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "bg arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "bg arg7");
+        } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
+            const bf16* bp = bias->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128GuardBias<Epi>>(ctx, key, 9).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bg arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bg arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bg arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "bg arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "bg arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "bg arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "bg arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "bg arg7");
+            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "bg arg8");
+        } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128GuardRes>(ctx, key, 9).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bg arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bg arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bg arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "bg arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "bg arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "bg arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "bg arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "bg arg7");
+            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "bg arg8");
+        } else {
+            const bf16* bp = bias->ptr<bf16>();
+            const bf16* rp = residual->ptr<bf16>();
+            zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128GuardBiasRes>(ctx, key, 10).ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bg arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bg arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bg arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "bg arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "bg arg4");
+            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "bg arg5");
+            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "bg arg6");
+            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "bg arg7");
+            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(grid_n), &grid_n), "bg arg8");
+            ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(swz), &swz), "bg arg9");
+        }
     }
-    ze_check(zeKernelSetGroupSize(zk, kG2WG, 1, 1), "setGroupSize(grf256)");
+    ze_check(zeKernelSetGroupSize(zk, kWG_, 1, 1), "setGroupSize(grf_engine)");
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(grf256)");
+             "append(grf_engine)");
+}
+
+template <int Mode>
+void dispatch_mode_eager(Context& ctx, const TensorView& A, const TensorView& B,
+                         const TensorView& C, EpilogueKind epi,
+                         const TensorView* bias, const TensorView* residual) {
+    switch (epi) {
+        case EpilogueKind::None: launch_mode_eager<Mode, EpilogueKind::None>(ctx, A, B, C, bias, residual); return;
+        case EpilogueKind::Bias: launch_mode_eager<Mode, EpilogueKind::Bias>(ctx, A, B, C, bias, residual); return;
+        case EpilogueKind::SiLU: launch_mode_eager<Mode, EpilogueKind::SiLU>(ctx, A, B, C, bias, residual); return;
+        case EpilogueKind::BiasSiLU: launch_mode_eager<Mode, EpilogueKind::BiasSiLU>(ctx, A, B, C, bias, residual); return;
+        case EpilogueKind::ResidualAdd: launch_mode_eager<Mode, EpilogueKind::ResidualAdd>(ctx, A, B, C, bias, residual); return;
+        case EpilogueKind::BiasResidualAdd: launch_mode_eager<Mode, EpilogueKind::BiasResidualAdd>(ctx, A, B, C, bias, residual); return;
+    }
+}
+
+template <int Mode>
+void dispatch_mode_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                      const TensorView& A, const TensorView& B, const TensorView& C,
+                      EpilogueKind epi, const TensorView* bias, const TensorView* residual) {
+    switch (epi) {
+        case EpilogueKind::None: append_mode_l0_impl<Mode, EpilogueKind::None>(ctx, cmd_list, A, B, C, bias, residual); return;
+        case EpilogueKind::Bias: append_mode_l0_impl<Mode, EpilogueKind::Bias>(ctx, cmd_list, A, B, C, bias, residual); return;
+        case EpilogueKind::SiLU: append_mode_l0_impl<Mode, EpilogueKind::SiLU>(ctx, cmd_list, A, B, C, bias, residual); return;
+        case EpilogueKind::BiasSiLU: append_mode_l0_impl<Mode, EpilogueKind::BiasSiLU>(ctx, cmd_list, A, B, C, bias, residual); return;
+        case EpilogueKind::ResidualAdd: append_mode_l0_impl<Mode, EpilogueKind::ResidualAdd>(ctx, cmd_list, A, B, C, bias, residual); return;
+        case EpilogueKind::BiasResidualAdd: append_mode_l0_impl<Mode, EpilogueKind::BiasResidualAdd>(ctx, cmd_list, A, B, C, bias, residual); return;
+    }
 }
 
 } // namespace
@@ -410,29 +1777,12 @@ void gemm_bf16_grf256(Context& ctx, const TensorView& A, const TensorView& B,
         throw AurexException("gemm_bf16_grf256 requires RowMajor BF16 A, B, C");
     }
     const int64_t M = A.shape[0], K = A.shape[1], N = B.shape[1];
-    if ((M % kG2BM != 0) || (N % kG2BN != 0) || (K % kG2BK != 0)) {
-        throw AurexException("gemm_bf16_grf256 requires M%256==0, N%128==0, K%32==0");
-    }
-    switch (epi) {
-        case EpilogueKind::None:
-            launch_grf256_eager<EpilogueKind::None>(ctx, A, B, C, bias, residual);
-            return;
-        case EpilogueKind::Bias:
-            launch_grf256_eager<EpilogueKind::Bias>(ctx, A, B, C, bias, residual);
-            return;
-        case EpilogueKind::SiLU:
-            launch_grf256_eager<EpilogueKind::SiLU>(ctx, A, B, C, bias, residual);
-            return;
-        case EpilogueKind::BiasSiLU:
-            launch_grf256_eager<EpilogueKind::BiasSiLU>(ctx, A, B, C, bias, residual);
-            return;
-        case EpilogueKind::ResidualAdd:
-            launch_grf256_eager<EpilogueKind::ResidualAdd>(ctx, A, B, C, bias, residual);
-            return;
-        case EpilogueKind::BiasResidualAdd:
-            launch_grf256_eager<EpilogueKind::BiasResidualAdd>(ctx, A, B, C, bias, residual);
-            return;
-    }
+    const int mode = select_grf256_mode(M, N, K);
+    if (mode == 6) dispatch_mode_eager<6>(ctx, A, B, C, epi, bias, residual);
+    else if (mode == 3) dispatch_mode_eager<3>(ctx, A, B, C, epi, bias, residual);
+    else if (mode == 0) dispatch_mode_eager<0>(ctx, A, B, C, epi, bias, residual);
+    else if (mode == 1) dispatch_mode_eager<1>(ctx, A, B, C, epi, bias, residual);
+    else dispatch_mode_eager<2>(ctx, A, B, C, epi, bias, residual);
 }
 
 namespace detail {
@@ -442,27 +1792,26 @@ std::string append_gemm_bf16_grf256_l0(Context& ctx, ze_command_list_handle_t cm
                                        const TensorView& C, EpilogueKind epi,
                                        const TensorView* bias,
                                        const TensorView* residual) {
-    switch (epi) {
-        case EpilogueKind::None:
-            append_grf256_l0_impl<EpilogueKind::None>(ctx, cmd_list, A, B, C, bias, residual);
-            break;
-        case EpilogueKind::Bias:
-            append_grf256_l0_impl<EpilogueKind::Bias>(ctx, cmd_list, A, B, C, bias, residual);
-            break;
-        case EpilogueKind::SiLU:
-            append_grf256_l0_impl<EpilogueKind::SiLU>(ctx, cmd_list, A, B, C, bias, residual);
-            break;
-        case EpilogueKind::BiasSiLU:
-            append_grf256_l0_impl<EpilogueKind::BiasSiLU>(ctx, cmd_list, A, B, C, bias, residual);
-            break;
-        case EpilogueKind::ResidualAdd:
-            append_grf256_l0_impl<EpilogueKind::ResidualAdd>(ctx, cmd_list, A, B, C, bias, residual);
-            break;
-        case EpilogueKind::BiasResidualAdd:
-            append_grf256_l0_impl<EpilogueKind::BiasResidualAdd>(ctx, cmd_list, A, B, C, bias, residual);
-            break;
+    const int64_t M = A.shape[0], K = A.shape[1], N = B.shape[1];
+    const int mode = select_grf256_mode(M, N, K);
+    if (mode == 6) {
+        dispatch_mode_l0<6>(ctx, cmd_list, A, B, C, epi, bias, residual);
+        return std::string("gemm_bf16_grf256_db48k_128x256s_wg64[") + epilogue_name(epi) + "]";
     }
-    return std::string("gemm_bf16_esimd_grf256_dpasw[") + epilogue_name(epi) + "]";
+    if (mode == 3) {
+        dispatch_mode_l0<3>(ctx, cmd_list, A, B, C, epi, bias, residual);
+        return std::string("gemm_bf16_grf256_n64_bk64[") + epilogue_name(epi) + "]";
+    }
+    if (mode == 0) {
+        dispatch_mode_l0<0>(ctx, cmd_list, A, B, C, epi, bias, residual);
+        return std::string("gemm_bf16_grf256_sb24k_256x128[") + epilogue_name(epi) + "]";
+    }
+    if (mode == 1) {
+        dispatch_mode_l0<1>(ctx, cmd_list, A, B, C, epi, bias, residual);
+        return std::string("gemm_bf16_grf256_sb16k_128x128[") + epilogue_name(epi) + "]";
+    }
+    dispatch_mode_l0<2>(ctx, cmd_list, A, B, C, epi, bias, residual);
+    return std::string("gemm_bf16_grf256_sb16k_128x128g[") + epilogue_name(epi) + "]";
 }
 
 } // namespace detail

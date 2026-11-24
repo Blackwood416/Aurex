@@ -8,10 +8,13 @@
 #include <level_zero/ze_api.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace aurex {
 namespace detail {
@@ -21,6 +24,10 @@ struct NativeKernelEntry {
     sycl::kernel sycl_kernel;
     ze_kernel_handle_t ze_kernel = nullptr;
     uint32_t num_args = 0;
+    uint32_t spill_mem_size = 0;
+    uint32_t private_mem_size = 0;
+    uint32_t local_mem_size = 0;
+    uint32_t max_subgroup_size = 0;
 };
 
 // Per-Context cache keeping extracted SYCL executable bundles alive so their
@@ -55,10 +62,45 @@ public:
             throw AurexException(oss.str());
         }
         auto entry = std::make_unique<NativeKernelEntry>(
-            NativeKernelEntry{std::move(bundle), std::move(sk), zk, kprops.numKernelArgs});
+            NativeKernelEntry{std::move(bundle), std::move(sk), zk, kprops.numKernelArgs,
+                              kprops.spillMemSize, kprops.privateMemSize,
+                              kprops.localMemSize, kprops.maxSubgroupSize});
         auto* raw = entry.get();
         entries_.emplace(key, std::move(entry));
         return *raw;
+    }
+
+    void dump_diagnostics() const {
+        std::string dump_dir;
+#ifdef _WIN32
+        char* env_val = nullptr;
+        size_t env_len = 0;
+        if (_dupenv_s(&env_val, &env_len, "AUREX_DUMP_ISA_DIR") == 0 && env_val) {
+            dump_dir = env_val;
+            std::free(env_val);
+        }
+#else
+        if (const char* p = std::getenv("AUREX_DUMP_ISA_DIR")) dump_dir = p;
+#endif
+        for (const auto& kv : entries_) {
+            const auto& e = *kv.second;
+            std::printf("  [KernelDiag] %-34s args=%2u spill=%5u B priv=%5u B slm=%5u B maxSG=%2u\n",
+                        kv.first.c_str(), e.num_args, e.spill_mem_size, e.private_mem_size,
+                        e.local_mem_size, e.max_subgroup_size);
+            if (!dump_dir.empty()) {
+                auto mods = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(e.bundle);
+                if (!mods.empty()) {
+                    size_t sz = 0;
+                    if (zeModuleGetNativeBinary(mods[0], &sz, nullptr) == ZE_RESULT_SUCCESS && sz > 0) {
+                        std::vector<uint8_t> bin(sz);
+                        if (zeModuleGetNativeBinary(mods[0], &sz, bin.data()) == ZE_RESULT_SUCCESS) {
+                            std::ofstream ofs(dump_dir + "/" + kv.first + ".zebin", std::ios::binary);
+                            ofs.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(sz));
+                        }
+                    }
+                }
+            }
+        }
     }
 
 private:
