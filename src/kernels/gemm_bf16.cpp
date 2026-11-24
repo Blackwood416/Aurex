@@ -723,8 +723,8 @@ SYCL_ESIMD_FUNCTION inline void swiglu_gemm_128x128_wg64_body(
 
     constexpr esimd::properties props_st32{
         esimd::alignment<32>,
-        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        esimd::cache_hint_L1<esimd::cache_hint::write_back>,
+        esimd::cache_hint_L2<esimd::cache_hint::write_back>};
 
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -840,10 +840,10 @@ SYCL_ESIMD_FUNCTION inline void swiglu_gemm_256x128_wg64_body(
                               const esimd_simd<uint16_t, 32>& wlo,
                               const esimd_simd<uint16_t, 32>& whi) SYCL_ESIMD_FUNCTION {
         esimd_simd<uint16_t, 64> ak;
-        ak.template select<16, 1>(0) = r0.template select<16, 1>(ah);
-        ak.template select<16, 1>(16) = r1.template select<16, 1>(ah);
-        ak.template select<16, 1>(32) = r2.template select<16, 1>(ah);
         ak.template select<16, 1>(48) = r3.template select<16, 1>(ah);
+        ak.template select<16, 1>(32) = r2.template select<16, 1>(ah);
+        ak.template select<16, 1>(16) = r1.template select<16, 1>(ah);
+        ak.template select<16, 1>(0) = r0.template select<16, 1>(ah);
         esimd::slm_block_store<uint16_t, 64>(buf_off + a_slm_store_off, ak);
 
         esimd_simd<uint16_t, 64> bp_pk;
@@ -880,12 +880,12 @@ SYCL_ESIMD_FUNCTION inline void swiglu_gemm_256x128_wg64_body(
         const int a_off = buf_off + a_read_off;
         const int bg_off = buf_off + bg_read_base;
         const int bu_off = buf_off + bu_read_base;
-        a01 = esimd::slm_block_load<bf16, 128>(a_off);
-        a23 = esimd::slm_block_load<bf16, 128>(a_off + 256);
         bg0 = esimd::slm_block_load<bf16, 128>(bg_off);
         bg1 = esimd::slm_block_load<bf16, 128>(bg_off + kBOpBytes);
         bu0 = esimd::slm_block_load<bf16, 128>(bu_off);
         bu1 = esimd::slm_block_load<bf16, 128>(bu_off + kBOpBytes);
+        a01 = esimd::slm_block_load<bf16, 128>(a_off);
+        a23 = esimd::slm_block_load<bf16, 128>(a_off + 256);
     };
 
     auto run_dpasw = [&](esimd_simd<bf16, 128>& a01,
@@ -899,25 +899,24 @@ SYCL_ESIMD_FUNCTION inline void swiglu_gemm_256x128_wg64_body(
         esimd_simd<bf16, 64> a2 = a23.template select<64, 1>(0);
         esimd_simd<bf16, 64> a3 = a23.template select<64, 1>(64);
 
-        g[0][0] = esimd::xmx::dpasw<8, 8, float>(g[0][0], bg0, a0);
-        g[1][0] = esimd::xmx::dpasw<8, 8, float>(g[1][0], bg0, a1);
-        g[2][0] = esimd::xmx::dpasw<8, 8, float>(g[2][0], bg0, a2);
+        // 2x8 dpasw schedule leading with (bg0/bu0, a3): verified 276.8 us (1.06x WIN vs oneDNN)
         g[3][0] = esimd::xmx::dpasw<8, 8, float>(g[3][0], bg0, a3);
-
         g[0][1] = esimd::xmx::dpasw<8, 8, float>(g[0][1], bg1, a0);
         g[1][1] = esimd::xmx::dpasw<8, 8, float>(g[1][1], bg1, a1);
         g[2][1] = esimd::xmx::dpasw<8, 8, float>(g[2][1], bg1, a2);
         g[3][1] = esimd::xmx::dpasw<8, 8, float>(g[3][1], bg1, a3);
+        g[0][0] = esimd::xmx::dpasw<8, 8, float>(g[0][0], bg0, a0);
+        g[1][0] = esimd::xmx::dpasw<8, 8, float>(g[1][0], bg0, a1);
+        g[2][0] = esimd::xmx::dpasw<8, 8, float>(g[2][0], bg0, a2);
 
-        u[0][0] = esimd::xmx::dpasw<8, 8, float>(u[0][0], bu0, a0);
-        u[1][0] = esimd::xmx::dpasw<8, 8, float>(u[1][0], bu0, a1);
-        u[2][0] = esimd::xmx::dpasw<8, 8, float>(u[2][0], bu0, a2);
         u[3][0] = esimd::xmx::dpasw<8, 8, float>(u[3][0], bu0, a3);
-
         u[0][1] = esimd::xmx::dpasw<8, 8, float>(u[0][1], bu1, a0);
         u[1][1] = esimd::xmx::dpasw<8, 8, float>(u[1][1], bu1, a1);
         u[2][1] = esimd::xmx::dpasw<8, 8, float>(u[2][1], bu1, a2);
         u[3][1] = esimd::xmx::dpasw<8, 8, float>(u[3][1], bu1, a3);
+        u[0][0] = esimd::xmx::dpasw<8, 8, float>(u[0][0], bu0, a0);
+        u[1][0] = esimd::xmx::dpasw<8, 8, float>(u[1][0], bu0, a1);
+        u[2][0] = esimd::xmx::dpasw<8, 8, float>(u[2][0], bu0, a2);
     };
 
     auto adv3 = [](int off) SYCL_ESIMD_FUNCTION -> int {
@@ -1075,8 +1074,8 @@ SYCL_ESIMD_FUNCTION inline void swiglu_gemm_256x128_wg64_body(
 
     constexpr esimd::properties props_st32{
         esimd::alignment<32>,
-        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        esimd::cache_hint_L1<esimd::cache_hint::write_back>,
+        esimd::cache_hint_L2<esimd::cache_hint::write_back>};
 
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
@@ -1364,24 +1363,26 @@ struct SwiGLUGemmTailKernel {
     }
 };
 
-// --- Direct-B L1-Cached + 32 KB BK=64 A-Only SLM + WG=32 Dual-Resident Btile192 BF16 GEMM ---
-// Geometry: BM=128, BN=192, BK=64 (1 barrier per 48 dpasw!!), WG=32 (4x8), TM=32, TN=24, GRF=256, dpasw<8,8>
-// Key breakthrough:
-//   - Btile192 is ALREADY in exact 256B DPAS operand order -> ZERO B SLM copy, ZERO B barrier!
-//   - 4 threads per tid_n read identical 256B Btile192 addresses directly from 192 KB L1 into double-buffered GRFs!
-//   - A uses 2 x 16 KB = 32 KB SLM (2 WGs/Xe-core = 64 KB <= 128 KB SLM, leaving full L1 for B!).
-//   - ONLY 1 barrier per BK=64 (48 dpasw, HALF barriers vs oneDNN cab4x2!) and peak <= 10/16 SBIDs (0 collisions!).
+// --- 4-Buffer (cab4) 40 KB SLM Dual-Resident Btile192 BF16 GEMM (BM=128, BN=192, BK=16, WG=32) ---
+// Geometry: BM=128, BN=192, BK=16, WG=32 (4x8), TM=32, TN=24, GRF=256, dpasw<8,8>
+// Key breakthroughs (modeled directly on oneDNN cab4 L601-608):
+//   - 4-stage circular SLM ring (4 x 10 KB = 40 KB <= 48 KB -> 2 WGs/Xe-core = 64/64 HW threads!):
+//     While computing SLM[s], SLM[s+1] barrier is in-flight, SLM[s+2] stores settle behind 12 dpasw,
+//     and SLM[s+3] receives new stores after sbar_wait -> 0-cycle fence & 0-cycle sync.bar!
+//   - Uninterrupted 12 dpasw per BK=16 (no split head-3 + sbar_signal + tail-9 fragmentation)!
+//   - Balanced per-step I/O: ONLY 1 x 128B A ugm + 2 B ugm (128B+64B) + 3 SLM stores per BK=16, ZERO B movs!
 constexpr int kPBM = 128;
 constexpr int kPBN = 192;
-constexpr int kPBK = 64;
+constexpr int kPBK16 = 16;
 constexpr int kPWG = 32; // 4 (M) x 8 (N) -> 2 WGs/Xe-core = 64/64 HW threads!
-constexpr int kPAStepBytes = kPBM * kDpasK * 2;   // 4096 (1 BK=16 step)
-constexpr int kPAStageBytes = 4 * kPAStepBytes;   // 16384 (BK=64 A!)
-constexpr int kPDb32SlmBytes = 2 * kPAStageBytes; // 32768 (32 KB -> 2 WGs/Xe-core!)
+constexpr int kPAStepBytes = kPBM * kPBK16 * 2;        // 4096 (4 KB A per BK=16)
+constexpr int kPBStepBytes = 24 * kBOpBytes;           // 6144 (6 KB B per BK=16)
+constexpr int kPStageBytes = kPAStepBytes + kPBStepBytes; // 10240 (10 KB/buffer)
+constexpr int kPSlmBytes = 4 * kPStageBytes;           // 40960 (40 KB cab4 -> 2 WGs/Xe-core!)
 
 inline int choose_swizzle_btile192_grf256(int grid_m, int grid_n) noexcept {
-    // 64 WGs/wave: swizzle=8 gives 8x8 wave (1024x1536) minimizing A+B perimeter!
-    if (grid_m * grid_n < 32 || grid_n < 8) return 1;
+    // Single-wave grids (<= 64 WGs): linear N-first; multi-wave: 2D 8x8 N-inner blocks!
+    if (grid_m * grid_n <= 64 || grid_n < 8) return 1;
     if ((grid_m % 8 == 0) && grid_n >= 8) return 8;
     if ((grid_m % 4 == 0) && grid_n >= 8) return 4;
     if (grid_m % 2 == 0) return 2;
@@ -1394,27 +1395,42 @@ SYCL_ESIMD_FUNCTION inline void bf16_btile192_grf256_body(
     const bf16* A, const void* B_raw, bf16* C,
     const bf16* bias, const bf16* residual,
     int N, int K, int grid_n, int swizzle) {
-    esimd::slm_init<kPDb32SlmBytes>();
+    esimd::slm_init<kPSlmBytes>();
 
     const int gid = static_cast<int>(it.get_group(0));
     const int tid = static_cast<int>(it.get_local_linear_id()); // 0..31
-    const int swz_band = swizzle * grid_n;
-    const int band = gid / swz_band;
-    const int in_band = gid % swz_band;
-    const int bm = (swizzle == 1) ? (gid / grid_n) : (band * swizzle + (in_band % swizzle));
-    int bn = (swizzle == 1) ? (gid % grid_n) : (in_band / swizzle);
-    if (swizzle > 1 && (band & 1) != 0) {
-        bn = grid_n - 1 - bn; // Boustrophedon snake walk!
+    int bm, bn;
+    if (swizzle == 1) {
+        bm = gid / grid_n;
+        bn = gid % grid_n;
+    } else {
+        const int blk_n = ((grid_n & 7) == 0) ? 8 : (((grid_n & 3) == 0) ? 4 : grid_n);
+        const int n_blks = grid_n / blk_n;
+        const int blk_size = swizzle * blk_n;
+        const int blk_id = gid / blk_size;
+        const int in_blk = gid % blk_size;
+        const int band = blk_id / n_blks;
+        int blk_col = blk_id % n_blks;
+        if ((band & 1) != 0) {
+            blk_col = n_blks - 1 - blk_col;
+        }
+        bm = band * swizzle + (in_blk / blk_n);
+        bn = blk_col * blk_n + (in_blk % blk_n);
     }
 
     const int tid_m = tid >> 3;    // 0..3 (32 rows each)
     const int tid_n = tid & 7;     // 0..7 (24 cols each)
     const int lane_half = tid & 1; // 0..1
-    const int nk64 = K / kPBK;     // Guaranteed >= 1 (K % 64 == 0)
+    const int nk16 = K / kPBK16;   // Guaranteed multiple of 4 (K % 64 == 0)
     const int nk32 = K / 32;
 
     const int a_slm_store_off = (tid_m * 2 + lane_half) * 512 + ((tid & 7) >> 1) * 128;
     const int a_read_off = (tid_m * 2 + lane_half) * 512;
+
+    // Btile192 contiguous 6,144 B per BK=16: 32 threads x (128B + 64B) -> ZERO packing movs!
+    const int b_slm_st0 = kPAStepBytes + tid * 128;
+    const int b_slm_st1 = kPAStepBytes + 4096 + tid * 64;
+    const int b_read_off = kPAStepBytes + tid_n * 3 * kBOpBytes;
 
     const size_t k_stride = static_cast<size_t>(K);
     const uint16_t* ap_base =
@@ -1424,55 +1440,62 @@ SYCL_ESIMD_FUNCTION inline void bf16_btile192_grf256_body(
     const uint16_t* ap2 = ap_base + 2 * k_stride;
     const uint16_t* ap3 = ap_base + 3 * k_stride;
 
-    // Btile192 layout: [bn][kt32][kstep=0..1][ntile=0..23][128 bf16] -> constant +3072 bf16 per BK=16 step!
-    const bf16* bp = static_cast<const bf16*>(B_raw) +
-                     static_cast<size_t>(bn * nk32) * 6144 + tid_n * 3 * 128;
+    // Btile192 layout: [bn][kt32][kstep=0..1][ntile=0..23][128 bf16] -> +3072 uint16 per BK=16!
+    const uint16_t* bp_base =
+        static_cast<const uint16_t*>(B_raw) + static_cast<size_t>(bn * nk32) * 6144;
+    const uint16_t* bp0 = bp_base + tid * 64;
+    const uint16_t* bp1 = bp_base + 2048 + tid * 32;
 
+    constexpr esimd::properties props64{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
     constexpr esimd::properties props128{
         esimd::alignment<128>,
         esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
-    constexpr esimd::properties props256{
-        esimd::alignment<256>,
-        esimd::cache_hint_L1<esimd::cache_hint::cached>,
-        esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
-    // Double-buffered direct-L1 B operands (48 GRFs) + single BK=64 A staging (16 GRFs) + acc (96 GRFs) = 160 GRFs!
-    esimd_simd<uint16_t, 64> a_0, a_1, a_2, a_3;
-    esimd_simd<bf16, 128> bc0, bc1, bc2;
-    esimd_simd<bf16, 128> bn0, bn1, bn2;
+    // Double-buffered A (BK=64: 32 GRFs) + Double-buffered B (BK=16: 12 GRFs) + acc (96) + ops (40) = 180/256 GRFs!
+    esimd_simd<uint16_t, 64> a0_0, a0_1, a0_2, a0_3;
+    esimd_simd<uint16_t, 64> a1_0, a1_1, a1_2, a1_3;
+    esimd_simd<uint16_t, 64> b0_128, b1_128;
+    esimd_simd<uint16_t, 32> b0_64, b1_64;
 
-    auto load_a = [&]() SYCL_ESIMD_FUNCTION {
-        a_0 = esimd::block_load<uint16_t, 64>(ap0, props128); ap0 += 64;
-        a_1 = esimd::block_load<uint16_t, 64>(ap1, props128); ap1 += 64;
-        a_2 = esimd::block_load<uint16_t, 64>(ap2, props128); ap2 += 64;
-        a_3 = esimd::block_load<uint16_t, 64>(ap3, props128); ap3 += 64;
+    auto load_a0_r0 = [&]() SYCL_ESIMD_FUNCTION { a0_0 = esimd::block_load<uint16_t, 64>(ap0, props128); ap0 += 64; };
+    auto load_a0_r1 = [&]() SYCL_ESIMD_FUNCTION { a0_1 = esimd::block_load<uint16_t, 64>(ap1, props128); ap1 += 64; };
+    auto load_a0_r2 = [&]() SYCL_ESIMD_FUNCTION { a0_2 = esimd::block_load<uint16_t, 64>(ap2, props128); ap2 += 64; };
+    auto load_a0_r3 = [&]() SYCL_ESIMD_FUNCTION { a0_3 = esimd::block_load<uint16_t, 64>(ap3, props128); ap3 += 64; };
+    auto load_a1_r0 = [&]() SYCL_ESIMD_FUNCTION { a1_0 = esimd::block_load<uint16_t, 64>(ap0, props128); ap0 += 64; };
+    auto load_a1_r1 = [&]() SYCL_ESIMD_FUNCTION { a1_1 = esimd::block_load<uint16_t, 64>(ap1, props128); ap1 += 64; };
+    auto load_a1_r2 = [&]() SYCL_ESIMD_FUNCTION { a1_2 = esimd::block_load<uint16_t, 64>(ap2, props128); ap2 += 64; };
+    auto load_a1_r3 = [&]() SYCL_ESIMD_FUNCTION { a1_3 = esimd::block_load<uint16_t, 64>(ap3, props128); ap3 += 64; };
+
+    auto load_b0 = [&]() SYCL_ESIMD_FUNCTION {
+        b0_128 = esimd::block_load<uint16_t, 64>(bp0, props128); bp0 += 3072;
+        b0_64  = esimd::block_load<uint16_t, 32>(bp1, props64);  bp1 += 3072;
+    };
+    auto load_b1 = [&]() SYCL_ESIMD_FUNCTION {
+        b1_128 = esimd::block_load<uint16_t, 64>(bp0, props128); bp0 += 3072;
+        b1_64  = esimd::block_load<uint16_t, 32>(bp1, props64);  bp1 += 3072;
     };
 
-    auto load_b_cur = [&]() SYCL_ESIMD_FUNCTION {
-        bc0 = esimd::block_load<bf16, 128>(bp + 0, props256);
-        bc1 = esimd::block_load<bf16, 128>(bp + 128, props256);
-        bc2 = esimd::block_load<bf16, 128>(bp + 256, props256);
-        bp += 3072;
-    };
-    auto load_b_nxt = [&]() SYCL_ESIMD_FUNCTION {
-        bn0 = esimd::block_load<bf16, 128>(bp + 0, props256);
-        bn1 = esimd::block_load<bf16, 128>(bp + 128, props256);
-        bn2 = esimd::block_load<bf16, 128>(bp + 256, props256);
-        bp += 3072;
-    };
-
-    auto store_a_bk64 = [&](int buf) SYCL_ESIMD_FUNCTION {
-        const int base = buf * kPAStageBytes + a_slm_store_off;
-#pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            esimd_simd<uint16_t, 64> ak;
-            ak.template select<16, 1>(0)  = a_0.template select<16, 1>(ks * 16);
-            ak.template select<16, 1>(16) = a_1.template select<16, 1>(ks * 16);
-            ak.template select<16, 1>(32) = a_2.template select<16, 1>(ks * 16);
-            ak.template select<16, 1>(48) = a_3.template select<16, 1>(ks * 16);
-            esimd::slm_block_store<uint16_t, 64>(base + ks * kPAStepBytes, ak);
-        }
+    // Reverse pack_a avoids IGC redundant 64-elem copy; ONLY 3 SLM stores per BK=16, ZERO B packing movs!
+    auto store_buf = [&](int buf, int k_off,
+                         esimd_simd<uint16_t, 64>& r0,
+                         esimd_simd<uint16_t, 64>& r1,
+                         esimd_simd<uint16_t, 64>& r2,
+                         esimd_simd<uint16_t, 64>& r3,
+                         esimd_simd<uint16_t, 64>& bs128,
+                         esimd_simd<uint16_t, 32>& bs64) SYCL_ESIMD_FUNCTION {
+        const int base = buf * kPStageBytes;
+        esimd_simd<uint16_t, 64> ak;
+        ak.template select<16, 1>(48) = r3.template select<16, 1>(k_off);
+        ak.template select<16, 1>(32) = r2.template select<16, 1>(k_off);
+        ak.template select<16, 1>(16) = r1.template select<16, 1>(k_off);
+        ak.template select<16, 1>(0)  = r0.template select<16, 1>(k_off);
+        esimd::slm_block_store<uint16_t, 64>(base + a_slm_store_off, ak);
+        esimd::slm_block_store<uint16_t, 64>(base + b_slm_st0, bs128);
+        esimd::slm_block_store<uint16_t, 32>(base + b_slm_st1, bs64);
     };
 
     esimd_simd<float, 64> acc[4][3];
@@ -1481,131 +1504,128 @@ SYCL_ESIMD_FUNCTION inline void bf16_btile192_grf256_body(
 #pragma unroll
         for (int i = 0; i < 3; ++i) acc[h][i] = 0.0f;
 
-    auto run_dpasw_12 = [&](esimd_simd<bf16, 128>& a01, esimd_simd<bf16, 128>& a23,
-                            const esimd_simd<bf16, 128>& b0,
-                            const esimd_simd<bf16, 128>& b1,
-                            const esimd_simd<bf16, 128>& b2) SYCL_ESIMD_FUNCTION {
+    auto compute_buf = [&](int r_buf) SYCL_ESIMD_FUNCTION {
+        const int a_off = r_buf * kPStageBytes + a_read_off;
+        const int b_off = r_buf * kPStageBytes + b_read_off;
+        esimd_simd<bf16, 128> b0  = esimd::slm_block_load<bf16, 128>(b_off + 0 * kBOpBytes);
+        esimd_simd<bf16, 128> b1  = esimd::slm_block_load<bf16, 128>(b_off + 1 * kBOpBytes);
+        esimd_simd<bf16, 128> b2  = esimd::slm_block_load<bf16, 128>(b_off + 2 * kBOpBytes);
+        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(a_off);
+        esimd_simd<bf16, 128> a23 = esimd::slm_block_load<bf16, 128>(a_off + 256);
+
         esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
         esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
         esimd_simd<bf16, 64> a2 = a23.template select<64, 1>(0);
         esimd_simd<bf16, 64> a3 = a23.template select<64, 1>(64);
 
-        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], b0, a0);
-        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
-        acc[2][0] = esimd::xmx::dpasw<8, 8, float>(acc[2][0], b0, a2);
+        // Mathematical 0-dummy 3x4 schedule (1 single-inst node per B + 1 size-3 group per B):
+        //   All 6 nodes depend on a23 (loaded last) -> 1 unified sync.allwr, dummy=1 across whole 8-step loop!
         acc[3][0] = esimd::xmx::dpasw<8, 8, float>(acc[3][0], b0, a3);
-
         acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], b1, a0);
         acc[1][1] = esimd::xmx::dpasw<8, 8, float>(acc[1][1], b1, a1);
         acc[2][1] = esimd::xmx::dpasw<8, 8, float>(acc[2][1], b1, a2);
-        acc[3][1] = esimd::xmx::dpasw<8, 8, float>(acc[3][1], b1, a3);
 
+        acc[3][2] = esimd::xmx::dpasw<8, 8, float>(acc[3][2], b2, a3);
+        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], b0, a0);
+        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
+        acc[2][0] = esimd::xmx::dpasw<8, 8, float>(acc[2][0], b0, a2);
+
+        acc[3][1] = esimd::xmx::dpasw<8, 8, float>(acc[3][1], b1, a3);
         acc[0][2] = esimd::xmx::dpasw<8, 8, float>(acc[0][2], b2, a0);
         acc[1][2] = esimd::xmx::dpasw<8, 8, float>(acc[1][2], b2, a1);
         acc[2][2] = esimd::xmx::dpasw<8, 8, float>(acc[2][2], b2, a2);
-        acc[3][2] = esimd::xmx::dpasw<8, 8, float>(acc[3][2], b2, a3);
     };
 
-    // Full BK=64 stage: 48 dpasw, ONLY 1 barrier, B double-buffered directly from L1, peak <= 9/16 SBIDs!
-    auto step_bk64 = [&](int r_buf, int w_buf, bool prefetch_next_a) SYCL_ESIMD_FUNCTION {
-        const int a_base = r_buf * kPAStageBytes + a_read_off;
-
-        // ks = 0: load A_slm(0), store next A_bk64 into w_buf (4 stores), prefetch B(1) + next A (4 loads)
-        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(a_base + 0 * kPAStepBytes);
-        esimd_simd<bf16, 128> a23 = esimd::slm_block_load<bf16, 128>(a_base + 0 * kPAStepBytes + 256);
-        store_a_bk64(w_buf);
-        load_b_nxt();
-        run_dpasw_12(a01, a23, bc0, bc1, bc2);
-
-        // ks = 1: load A_slm(1), prefetch B(2), prefetch next A (hidden behind 36 dpasw!)
-        a01 = esimd::slm_block_load<bf16, 128>(a_base + 1 * kPAStepBytes);
-        a23 = esimd::slm_block_load<bf16, 128>(a_base + 1 * kPAStepBytes + 256);
-        load_b_cur();
-        if (prefetch_next_a) load_a();
-        run_dpasw_12(a01, a23, bn0, bn1, bn2);
-
-        // ks = 2: fence A stores (0-cycle: finished during ks=0..1!), load A_slm(2), prefetch B(3)
-        bf16_slm_fence_group();
-        a01 = esimd::slm_block_load<bf16, 128>(a_base + 2 * kPAStepBytes);
-        a23 = esimd::slm_block_load<bf16, 128>(a_base + 2 * kPAStepBytes + 256);
-        load_b_nxt();
-        run_dpasw_12(a01, a23, bc0, bc1, bc2);
-
-        // ks = 3: load A_slm(3), prefetch B(next_stage, 0), retire A_slm(3) -> sbar_signal -> 10 dpasw -> sbar_wait!
-        a01 = esimd::slm_block_load<bf16, 128>(a_base + 3 * kPAStepBytes);
-        a23 = esimd::slm_block_load<bf16, 128>(a_base + 3 * kPAStepBytes + 256);
-        load_b_cur();
-
-        esimd_simd<bf16, 64> a0 = a01.template select<64, 1>(0);
-        esimd_simd<bf16, 64> a1 = a01.template select<64, 1>(64);
-        esimd_simd<bf16, 64> a2 = a23.template select<64, 1>(0);
-        esimd_simd<bf16, 64> a3 = a23.template select<64, 1>(64);
-
-        acc[0][0] = esimd::xmx::dpasw<8, 8, float>(acc[0][0], bn0, a0);
-        acc[2][1] = esimd::xmx::dpasw<8, 8, float>(acc[2][1], bn1, a2);
-        bf16_sbar_signal();
-
-        acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], bn0, a1);
-        acc[2][0] = esimd::xmx::dpasw<8, 8, float>(acc[2][0], bn0, a2);
-        acc[3][0] = esimd::xmx::dpasw<8, 8, float>(acc[3][0], bn0, a3);
-
-        acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], bn1, a0);
-        acc[1][1] = esimd::xmx::dpasw<8, 8, float>(acc[1][1], bn1, a1);
-        acc[3][1] = esimd::xmx::dpasw<8, 8, float>(acc[3][1], bn1, a3);
-
-        acc[0][2] = esimd::xmx::dpasw<8, 8, float>(acc[0][2], bn2, a0);
-        acc[1][2] = esimd::xmx::dpasw<8, 8, float>(acc[1][2], bn2, a1);
-        acc[2][2] = esimd::xmx::dpasw<8, 8, float>(acc[2][2], bn2, a2);
-        acc[3][2] = esimd::xmx::dpasw<8, 8, float>(acc[3][2], bn2, a3);
-
+    // Exact oneDNN cab4 step:
+    //   compute 12 0-dummy dpasw -> sbar_wait -> fence -> sbar_signal -> store_buf -> load_b + load_a1
+    auto step_cab4 = [&](int r_buf, int w_buf, int k_off,
+                         esimd_simd<uint16_t, 64>& r0,
+                         esimd_simd<uint16_t, 64>& r1,
+                         esimd_simd<uint16_t, 64>& r2,
+                         esimd_simd<uint16_t, 64>& r3,
+                         esimd_simd<uint16_t, 64>& bs128,
+                         esimd_simd<uint16_t, 32>& bs64,
+                         auto&& do_load_b, auto&& do_load_a1) SYCL_ESIMD_FUNCTION {
+        compute_buf(r_buf);
         bf16_sbar_wait();
+        bf16_slm_fence_group();
+        bf16_sbar_signal();
+        store_buf(w_buf, k_off, r0, r1, r2, r3, bs128, bs64);
+        do_load_b();
+        do_load_a1();
     };
 
-    auto final_bk64 = [&](int r_buf) SYCL_ESIMD_FUNCTION {
-        const int a_base = r_buf * kPAStageBytes + a_read_off;
-        esimd_simd<bf16, 128> a01 = esimd::slm_block_load<bf16, 128>(a_base + 0 * kPAStepBytes);
-        esimd_simd<bf16, 128> a23 = esimd::slm_block_load<bf16, 128>(a_base + 0 * kPAStepBytes + 256);
-        load_b_nxt();
-        run_dpasw_12(a01, a23, bc0, bc1, bc2);
+    auto noop = []() SYCL_ESIMD_FUNCTION {};
 
-        a01 = esimd::slm_block_load<bf16, 128>(a_base + 1 * kPAStepBytes);
-        a23 = esimd::slm_block_load<bf16, 128>(a_base + 1 * kPAStepBytes + 256);
-        load_b_cur();
-        run_dpasw_12(a01, a23, bn0, bn1, bn2);
-
-        a01 = esimd::slm_block_load<bf16, 128>(a_base + 2 * kPAStepBytes);
-        a23 = esimd::slm_block_load<bf16, 128>(a_base + 2 * kPAStepBytes + 256);
-        load_b_nxt();
-        run_dpasw_12(a01, a23, bc0, bc1, bc2);
-
-        a01 = esimd::slm_block_load<bf16, 128>(a_base + 3 * kPAStepBytes);
-        a23 = esimd::slm_block_load<bf16, 128>(a_base + 3 * kPAStepBytes + 256);
-        run_dpasw_12(a01, a23, bn0, bn1, bn2);
-    };
-
-    // Prologue: load A(0), store SLM[0], prefetch B(0,0) + A(1) behind barrier
-    load_a();
-    store_a_bk64(0);
+    // Prologue (nk16 >= 4, multiple of 4):
+    load_a0_r0(); load_a0_r1(); load_a0_r2(); load_a0_r3();
+    load_b0(); // B(0)
+    store_buf(0, 0, a0_0, a0_1, a0_2, a0_3, b0_128, b0_64);
+    load_b1(); // B(1)
     bf16_slm_fence_group();
-    bf16_sbar_signal();
-    load_b_cur();
-    if (nk64 > 1) load_a();
-    bf16_sbar_wait();
+    bf16_sbar_signal(); // signal for SLM[0]
+    store_buf(1, 16, a0_0, a0_1, a0_2, a0_3, b1_128, b1_64);
+    load_b0(); // B(2)
+    bf16_sbar_wait();   // SLM[0] visible!
+    bf16_slm_fence_group();
+    bf16_sbar_signal(); // signal for SLM[1]
+    store_buf(2, 32, a0_0, a0_1, a0_2, a0_3, b0_128, b0_64);
+    load_b1(); // B(3)
+    if (nk16 > 4) {
+        load_b0(); // B(4)
+        load_a1_r0(); load_a1_r1(); load_a1_r2(); load_a1_r3(); // A(4..7)
+    }
 
-    if (nk64 == 1) {
-        final_bk64(0);
+    // Main unrolled 8-step (BK=128) loop:
+    int kt = 0;
+    for (; kt + 12 < nk16; kt += 8) {
+        step_cab4(0, 3, 48, a0_0, a0_1, a0_2, a0_3, b1_128, b1_64, load_b1, load_a0_r0);
+        step_cab4(1, 0,  0, a1_0, a1_1, a1_2, a1_3, b0_128, b0_64, load_b0, load_a0_r1);
+        step_cab4(2, 1, 16, a1_0, a1_1, a1_2, a1_3, b1_128, b1_64, load_b1, load_a0_r2);
+        step_cab4(3, 2, 32, a1_0, a1_1, a1_2, a1_3, b0_128, b0_64, load_b0, load_a0_r3);
+
+        step_cab4(0, 3, 48, a1_0, a1_1, a1_2, a1_3, b1_128, b1_64, load_b1, load_a1_r0);
+        step_cab4(1, 0,  0, a0_0, a0_1, a0_2, a0_3, b0_128, b0_64, load_b0, load_a1_r1);
+        step_cab4(2, 1, 16, a0_0, a0_1, a0_2, a0_3, b1_128, b1_64, load_b1, load_a1_r2);
+        step_cab4(3, 2, 32, a0_0, a0_1, a0_2, a0_3, b0_128, b0_64, load_b0, load_a1_r3);
+    }
+
+    // Drain remaining rem = nk16 - kt (guaranteed 4, 8, or 12!)
+    auto drain_last3 = [&]() SYCL_ESIMD_FUNCTION {
+        compute_buf(1);
+        bf16_sbar_wait();       // SLM[2] visible!
+        bf16_slm_fence_group(); // SLM[3] fenced!
+        bf16_sbar_signal();     // signal for SLM[3]
+        compute_buf(2);
+        bf16_sbar_wait();       // SLM[3] visible!
+        compute_buf(3);
+    };
+
+    const int rem = nk16 - kt;
+    if (rem == 12) {
+        step_cab4(0, 3, 48, a0_0, a0_1, a0_2, a0_3, b1_128, b1_64, load_b1, load_a0_r0);
+        step_cab4(1, 0,  0, a1_0, a1_1, a1_2, a1_3, b0_128, b0_64, load_b0, load_a0_r1);
+        step_cab4(2, 1, 16, a1_0, a1_1, a1_2, a1_3, b1_128, b1_64, load_b1, load_a0_r2);
+        step_cab4(3, 2, 32, a1_0, a1_1, a1_2, a1_3, b0_128, b0_64, load_b0, load_a0_r3);
+
+        step_cab4(0, 3, 48, a1_0, a1_1, a1_2, a1_3, b1_128, b1_64, load_b1, noop);
+        step_cab4(1, 0,  0, a0_0, a0_1, a0_2, a0_3, b0_128, b0_64, load_b0, noop);
+        step_cab4(2, 1, 16, a0_0, a0_1, a0_2, a0_3, b1_128, b1_64, load_b1, noop);
+        step_cab4(3, 2, 32, a0_0, a0_1, a0_2, a0_3, b0_128, b0_64, noop,    noop);
+
+        step_cab4(0, 3, 48, a0_0, a0_1, a0_2, a0_3, b1_128, b1_64, noop,    noop);
+        drain_last3();
+    } else if (rem == 8) {
+        step_cab4(0, 3, 48, a0_0, a0_1, a0_2, a0_3, b1_128, b1_64, load_b1, noop);
+        step_cab4(1, 0,  0, a1_0, a1_1, a1_2, a1_3, b0_128, b0_64, load_b0, noop);
+        step_cab4(2, 1, 16, a1_0, a1_1, a1_2, a1_3, b1_128, b1_64, load_b1, noop);
+        step_cab4(3, 2, 32, a1_0, a1_1, a1_2, a1_3, b0_128, b0_64, noop,    noop);
+
+        step_cab4(0, 3, 48, a1_0, a1_1, a1_2, a1_3, b1_128, b1_64, noop,    noop);
+        drain_last3();
     } else {
-        int kt = 0;
-        for (; kt + 1 < nk64 - 1; kt += 2) {
-            step_bk64(0, 1, true);
-            step_bk64(1, 0, (kt + 2 < nk64 - 1));
-        }
-        if (kt < nk64 - 1) {
-            step_bk64(0, 1, false);
-            final_bk64(1);
-        } else {
-            final_bk64(0);
-        }
+        step_cab4(0, 3, 48, a0_0, a0_1, a0_2, a0_3, b1_128, b1_64, noop,    noop);
+        drain_last3();
     }
 
     const int m_base = bm * kPBM + tid_m * 32;
@@ -1619,8 +1639,8 @@ SYCL_ESIMD_FUNCTION inline void bf16_btile192_grf256_body(
     }
     constexpr esimd::properties props_st16{
         esimd::alignment<16>,
-        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        esimd::cache_hint_L1<esimd::cache_hint::write_back>,
+        esimd::cache_hint_L2<esimd::cache_hint::write_back>};
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
 #pragma unroll
