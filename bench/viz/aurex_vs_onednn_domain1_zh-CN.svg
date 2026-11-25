@@ -1,0 +1,216 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160" viewBox="0 0 3840 2160">
+  <defs>
+    <style>
+      .sans { font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif; }
+      .mono { font-family: "Consolas", "Cascadia Mono", "Courier New", monospace; font-variant-numeric: tabular-nums; }
+      .halo { paint-order: stroke; stroke: #070B14; stroke-width: 7px; stroke-linejoin: round; }
+      .halo-inset { paint-order: stroke; stroke: #0A1120; stroke-width: 6px; stroke-linejoin: round; }
+    </style>
+    <linearGradient id="aurexBarGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="aurexWinGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <linearGradient id="bwGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0D9488"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <rect width="3840" height="2160" fill="#070B14"/>
+
+  <rect x="0" y="0" width="3840" height="5" fill="#34D399"/>
+  <text x="96" y="92" class="mono" font-size="22" font-weight="700" letter-spacing="2.4" fill="#34D399">DOMAIN-I MEMORY BANDWIDTH · CACHE-ASSISTED WORKLOADS · TIER-3 .ZEBIN DAG FUSION</text>
+  <text x="96" y="168" class="sans" font-size="60" font-weight="800" fill="#F8FAFC">Aurex <tspan fill="#34D399">带宽分层表现与单核图融合</tspan><tspan fill="#94A3B8" font-weight="400"> vs </tspan><tspan fill="#E2E8F0">Intel oneDNN 3.13.2</tspan></text>
+  <text x="96" y="220" class="sans" font-size="26" fill="#CBD5E1">Intel Arc A770 (16 MB 共享 L3/LLC) · 实测显存读带宽 <tspan class="mono" fill="#F59E0B" font-weight="700">403.1 GB/s</tspan> / 写带宽 <tspan class="mono" fill="#14B8A6" font-weight="700">464.6 GB/s</tspan> (512 MiB 流式基线) · <tspan class="mono" fill="#CBD5E1">Effective Bandwidth = 逻辑读写字节量 / 执行耗时</tspan></text>
+  <line x1="96" y1="256" x2="3744" y2="256" stroke="#1E2D47" stroke-width="2"/>
+  <text x="96" y="316" class="sans" font-size="33" font-weight="800" fill="#F8FAFC">1A. VRAM Streaming / 大工作集算子（工作集 &gt; 16 MB LLC · 0–500 GB/s）</text>
+  <rect x="1910" y="294" width="22" height="16" rx="3" fill="#22D3EE"/>
+  <text x="1942" y="310" class="sans" font-size="22" font-weight="700" fill="#F8FAFC">Aurex</text>
+  <rect x="2050" y="294" width="22" height="16" rx="3" fill="#52637A"/>
+  <text x="2082" y="310" class="sans" font-size="22" fill="#CBD5E1">oneDNN 3.13.2</text>
+  <line x1="685.0" y1="352" x2="685.0" y2="1036" stroke="#162238" stroke-width="1.2"/>
+  <text x="685.0" y="1068" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">0</text>
+  <line x1="901.0" y1="352" x2="901.0" y2="1036" stroke="#162238" stroke-width="1.2"/>
+  <text x="901.0" y="1068" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">100</text>
+  <line x1="1117.0" y1="352" x2="1117.0" y2="1036" stroke="#162238" stroke-width="1.2"/>
+  <text x="1117.0" y="1068" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">200</text>
+  <line x1="1333.0" y1="352" x2="1333.0" y2="1036" stroke="#162238" stroke-width="1.2"/>
+  <text x="1333.0" y="1068" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">300</text>
+  <line x1="1549.0" y1="352" x2="1549.0" y2="1036" stroke="#162238" stroke-width="1.2"/>
+  <text x="1549.0" y="1068" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">400</text>
+  <line x1="1765.0" y1="352" x2="1765.0" y2="1036" stroke="#162238" stroke-width="1.2"/>
+  <text x="1765.0" y="1068" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">500</text>
+  <line x1="1555.7" y1="352" x2="1555.7" y2="1036" stroke="#F59E0B" stroke-width="2.2" stroke-dasharray="7,5"/>
+  <line x1="1688.5" y1="352" x2="1688.5" y2="1036" stroke="#14B8A6" stroke-width="2.2" stroke-dasharray="7,5"/>
+  <text x="1547.7" y="346" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#F59E0B">实测读 403.1</text>
+  <text x="1696.5" y="346" class="mono" font-size="20" font-weight="700" fill="#14B8A6">实测写 464.6 GB/s</text>
+  <text x="96" y="404" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">BF16 GEMV 1×32768×2560</text>
+  <text x="96" y="431" class="mono" font-size="21" fill="#94A3B8">工作集: 167.8 MB</text>
+  <rect x="685" y="384" width="874.3" height="24" rx="4" fill="url(#bwGrad)"/>
+  <rect x="685" y="413" width="807.4" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="407" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">404.8 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">373.8</tspan> GB/s</text>
+  <text x="2325" y="408" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">1.08× [WIN]</text>
+  <text x="96" y="514" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">W8A16 GEMV lm_head r1 (I8)</text>
+  <text x="96" y="541" class="mono" font-size="21" fill="#94A3B8">工作集: 413.3 MB</text>
+  <rect x="685" y="494" width="802.2" height="24" rx="4" fill="url(#bwGrad)"/>
+  <rect x="685" y="523" width="777.5" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="517" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">371.4 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">360.0</tspan> GB/s</text>
+  <text x="2325" y="518" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">1.03× [WIN]</text>
+  <text x="96" y="624" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">W8A16 GEMV lm_head r4 (I8)</text>
+  <text x="96" y="651" class="mono" font-size="21" fill="#94A3B8">工作集: ~414 MB</text>
+  <rect x="685" y="604" width="771.1" height="24" rx="4" fill="url(#bwGrad)"/>
+  <rect x="685" y="633" width="775.8" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="627" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">357.0 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">359.2</tspan> GB/s</text>
+  <text x="2325" y="628" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#38BDF8">0.99× [TIE]</text>
+  <text x="96" y="734" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">LayerNorm BF16 2048×4096 (R+W)</text>
+  <text x="96" y="761" class="mono" font-size="21" fill="#94A3B8">工作集: 33.6 MB</text>
+  <rect x="685" y="714" width="897.5" height="24" rx="4" fill="url(#bwGrad)"/>
+  <rect x="685" y="743" width="530.1" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="737" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">415.5 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">245.4</tspan> GB/s</text>
+  <text x="2325" y="738" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">1.69× [WIN]</text>
+  <text x="96" y="844" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">LayerNorm F32 2048×4096 (R+W)</text>
+  <text x="96" y="871" class="mono" font-size="21" fill="#94A3B8">工作集: 67.1 MB</text>
+  <rect x="685" y="824" width="897.3" height="24" rx="4" fill="url(#bwGrad)"/>
+  <rect x="685" y="853" width="418.6" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="847" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">415.4 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">193.8</tspan> GB/s</text>
+  <text x="2325" y="848" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">2.14× [WIN]</text>
+  <text x="96" y="954" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">Softmax F32 1024×4096 (R+W)</text>
+  <text x="96" y="981" class="mono" font-size="21" fill="#94A3B8">工作集: 33.6 MB</text>
+  <rect x="685" y="934" width="816.2" height="24" rx="4" fill="url(#bwGrad)"/>
+  <rect x="685" y="963" width="349.3" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="957" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">377.9 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">161.7</tspan> GB/s</text>
+  <text x="2325" y="958" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">2.34× [WIN]</text>
+  <text x="96" y="1104" class="sans" font-size="20" fill="#94A3B8">注：纯读主导算子 (GEMV) 以 403.1 GB/s 为参考；R+W 混合算子处于 403.1 读与 464.6 GB/s 写带宽区间内。</text>
+  <line x1="96" y1="1132" x2="2330" y2="1132" stroke="#1E2D47" stroke-width="2"/>
+  <text x="96" y="1186" class="sans" font-size="33" font-weight="800" fill="#F8FAFC">1B. 小工作集 / 缓存辅助场景（工作集 ≤ 16 MB LLC · Effective BW 0–1250 GB/s）</text>
+  <line x1="685.0" y1="1220" x2="685.0" y2="1788" stroke="#162238" stroke-width="1.2"/>
+  <text x="685.0" y="1820" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">0</text>
+  <line x1="901.0" y1="1220" x2="901.0" y2="1788" stroke="#162238" stroke-width="1.2"/>
+  <text x="901.0" y="1820" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">250</text>
+  <line x1="1117.0" y1="1220" x2="1117.0" y2="1788" stroke="#162238" stroke-width="1.2"/>
+  <text x="1117.0" y="1820" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">500</text>
+  <line x1="1333.0" y1="1220" x2="1333.0" y2="1788" stroke="#162238" stroke-width="1.2"/>
+  <text x="1333.0" y="1820" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">750</text>
+  <line x1="1549.0" y1="1220" x2="1549.0" y2="1788" stroke="#162238" stroke-width="1.2"/>
+  <text x="1549.0" y="1820" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">1000</text>
+  <line x1="1765.0" y1="1220" x2="1765.0" y2="1788" stroke="#162238" stroke-width="1.2"/>
+  <text x="1765.0" y="1820" text-anchor="middle" class="mono" font-size="21" fill="#CBD5E1">1250</text>
+  <text x="96" y="1274" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">GN_BF16 4×256×56² G32</text>
+  <text x="96" y="1301" class="mono" font-size="21" fill="#94A3B8">工作集: 12.8 MB (≤16M)</text>
+  <rect x="685" y="1254" width="954.5" height="24" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="685" y="1283" width="5.6" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="1277" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">1104.8 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">6.5</tspan> GB/s</text>
+  <text x="2325" y="1278" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">170.67× [WIN]</text>
+  <text x="96" y="1382" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">LN_BF16 1024×2560 (Qwen4)</text>
+  <text x="96" y="1409" class="mono" font-size="21" fill="#94A3B8">工作集: 10.5 MB (≤16M)</text>
+  <rect x="685" y="1362" width="910.5" height="24" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="685" y="1391" width="171.9" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="1385" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">1053.8 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">199.0</tspan> GB/s</text>
+  <text x="2325" y="1386" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">5.30× [WIN]</text>
+  <text x="96" y="1490" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">LN_F32 1024×1024 (ViT)</text>
+  <text x="96" y="1517" class="mono" font-size="21" fill="#94A3B8">工作集: 8.4 MB (≤16M)</text>
+  <rect x="685" y="1470" width="804.7" height="24" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="685" y="1499" width="169.5" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="1493" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">931.4 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">196.2</tspan> GB/s</text>
+  <text x="2325" y="1494" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">4.75× [WIN]</text>
+  <text x="96" y="1598" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">MaxPool2D 1×64×160² 2×2s2</text>
+  <text x="96" y="1625" class="mono" font-size="21" fill="#94A3B8">工作集: 4.1 MB (≤16M)</text>
+  <rect x="685" y="1578" width="504.6" height="24" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="685" y="1607" width="146.3" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="1601" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">584.0 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">169.3</tspan> GB/s</text>
+  <text x="2325" y="1602" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">3.45× [WIN]</text>
+  <text x="96" y="1706" class="sans" font-size="25" font-weight="700" fill="#F8FAFC">Softmax F32 1024×1024</text>
+  <text x="96" y="1733" class="mono" font-size="21" fill="#94A3B8">工作集: 8.4 MB (≤16M)</text>
+  <rect x="685" y="1686" width="443.4" height="24" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="685" y="1715" width="132.5" height="14" rx="3" fill="#52637A"/>
+  <text x="1820" y="1709" class="mono" font-size="26" font-weight="700" fill="#F8FAFC">513.2 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">153.3</tspan> GB/s</text>
+  <text x="2325" y="1710" text-anchor="end" class="mono" font-size="28" font-weight="800" fill="#34D399">3.35× [WIN]</text>
+  <rect x="96" y="1852" width="2232" height="142" rx="8" fill="#0D1629" stroke="#1E2D47" stroke-width="1.5"/>
+  <text x="122" y="1892" class="sans" font-size="23" font-weight="700" fill="#CBD5E1">口径说明与分类边界：</text>
+  <text x="122" y="1932" class="sans" font-size="21" fill="#94A3B8">① Effective Bandwidth 按逻辑字节 / 执行时间计算；高于显存带宽反映小工作集缓存辅助效应，非物理 VRAM 带宽突破（未采集硬件 LLC 计数器）。</text>
+  <text x="122" y="1968" class="sans" font-size="21" fill="#94A3B8">② 未归类项示例：<tspan class="mono" fill="#22D3EE">Softmax F16 32×32768</tspan> (136.9 vs 20.3 GB/s, <tspan class="mono" fill="#34D399">6.74×</tspan>, 4.2 MB) 受 32 行低并发及归约延迟限制，详见 BENCHMARK_METHODOLOGY.md。</text>
+  <line x1="2368" y1="292" x2="2368" y2="2005" stroke="#1E2D47" stroke-width="2"/>
+  <text x="2410" y="316" class="sans" font-size="35" font-weight="800" fill="#F8FAFC">2. Tier-3 .zebin 单核图融合 (2048×4096)</text>
+  <text x="2410" y="356" class="mono" font-size="21" font-weight="700" fill="#22D3EE">Single-Kernel DAG Fusion · Reduced Intermediate Memory Traffic · Reduced Kernel Dispatch Overhead</text>
+  <rect x="2410" y="382" width="1334" height="172" rx="10" fill="#0D1629" stroke="#1E2D47" stroke-width="1.5"/>
+  <text x="2432" y="422" class="mono" font-size="21" font-weight="700" fill="#94A3B8">oneDNN (对照):</text>
+  <rect x="2645" y="395" width="265" height="42" rx="6" fill="#52637A" fill-opacity="0.34" stroke="#52637A" stroke-width="1.5"/>
+  <text x="2777.5" y="422" text-anchor="middle" class="sans" font-size="20" font-weight="600" fill="#CBD5E1">多独立 Primitive</text>
+  <text x="2928.0" y="423" text-anchor="middle" class="mono" font-size="22" fill="#94A3B8">→</text>
+  <rect x="2946" y="395" width="295" height="42" rx="6" fill="#52637A" fill-opacity="0.34" stroke="#52637A" stroke-width="1.5"/>
+  <text x="3093.5" y="422" text-anchor="middle" class="sans" font-size="20" font-weight="600" fill="#CBD5E1">中间张量全局读写</text>
+  <text x="3259.0" y="423" text-anchor="middle" class="mono" font-size="22" fill="#94A3B8">→</text>
+  <rect x="3277" y="395" width="260" height="42" rx="6" fill="#52637A" fill-opacity="0.34" stroke="#52637A" stroke-width="1.5"/>
+  <text x="3407.0" y="422" text-anchor="middle" class="sans" font-size="20" font-weight="600" fill="#CBD5E1">多次 Dispatch</text>
+  <text x="3555.0" y="423" text-anchor="middle" class="mono" font-size="22" fill="#94A3B8">→</text>
+  <rect x="3573" y="395" width="100" height="42" rx="6" fill="#52637A" fill-opacity="0.34" stroke="#52637A" stroke-width="1.5"/>
+  <text x="3623.0" y="422" text-anchor="middle" class="sans" font-size="20" font-weight="600" fill="#CBD5E1">Output</text>
+  <text x="2432" y="494" class="mono" font-size="21" font-weight="700" fill="#22D3EE">Aurex Tier-3:</text>
+  <rect x="2645" y="466" width="230" height="44" rx="6" fill="#22D3EE" fill-opacity="0.16" stroke="#22D3EE" stroke-width="1.8"/>
+  <text x="2760.0" y="494" text-anchor="middle" class="sans" font-size="20" font-weight="700" fill="#F8FAFC">Fused DAG</text>
+  <text x="2899.0" y="495" text-anchor="middle" class="mono" font-size="22" font-weight="700" fill="#22D3EE">→</text>
+  <rect x="2923" y="466" width="480" height="44" rx="6" fill="#34D399" fill-opacity="0.16" stroke="#34D399" stroke-width="1.8"/>
+  <text x="3163.0" y="494" text-anchor="middle" class="sans" font-size="20" font-weight="700" fill="#F8FAFC">单一 .zebin Kernel (寄存器/SLM 内传递)</text>
+  <text x="3427.0" y="495" text-anchor="middle" class="mono" font-size="22" font-weight="700" fill="#22D3EE">→</text>
+  <rect x="3451" y="466" width="240" height="44" rx="6" fill="#22D3EE" fill-opacity="0.16" stroke="#22D3EE" stroke-width="1.8"/>
+  <text x="3571.0" y="494" text-anchor="middle" class="sans" font-size="20" font-weight="700" fill="#F8FAFC">Output</text>
+  <text x="2432" y="538" class="sans" font-size="19" fill="#94A3B8">注：对照测试中 oneDNN 以 2–3 个独立 Primitive 串联执行（未针对该组合启用跨算子全融合）。</text>
+  <text x="2410" y="598" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Bias + GELU + Mul (F32) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 3-step</tspan></text>
+  <text x="3744" y="650" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">2.38×</text>
+  <text x="3744" y="682" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#22D3EE">耗时 -57.9%</text>
+  <rect x="2410" y="622" width="303.1" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2729.1" y="648" class="mono" font-size="27" font-weight="800" fill="#F8FAFC">231.4 μs <tspan font-size="20" font-weight="500" fill="#CBD5E1">(Eff. BW 435.0 GB/s)</tspan></text>
+  <rect x="2410" y="670" width="720.0" height="24" rx="4" fill="#52637A"/>
+  <text x="3146.0" y="690" class="mono" font-size="24" font-weight="600" fill="#CBD5E1">549.7 μs <tspan font-size="20" fill="#94A3B8">(183.1 GB/s)</tspan></text>
+  <text x="2410" y="730" class="sans" font-size="20" fill="#94A3B8">消除中间张量往返，执行延迟由 549.7 μs 降至 231.4 μs</text>
+  <line x1="2410" y1="762" x2="3744" y2="762" stroke="#162238" stroke-width="1.5"/>
+  <text x="2410" y="832" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Bias + GELU + Mul (BF16) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 3-step</tspan></text>
+  <text x="3744" y="884" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.84×</text>
+  <text x="3744" y="916" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#22D3EE">耗时 -45.8%</text>
+  <rect x="2410" y="856" width="390.4" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2816.4" y="882" class="mono" font-size="27" font-weight="800" fill="#F8FAFC">155.6 μs <tspan font-size="20" font-weight="500" fill="#CBD5E1">(Eff. BW 323.5 GB/s)</tspan></text>
+  <rect x="2410" y="904" width="720.0" height="24" rx="4" fill="#52637A"/>
+  <text x="3146.0" y="924" class="mono" font-size="24" font-weight="600" fill="#CBD5E1">286.9 μs <tspan font-size="20" fill="#94A3B8">(175.4 GB/s)</tspan></text>
+  <text x="2410" y="964" class="sans" font-size="20" fill="#94A3B8">消除中间张量往返，执行延迟由 286.9 μs 降至 155.6 μs</text>
+  <line x1="2410" y1="996" x2="3744" y2="996" stroke="#162238" stroke-width="1.5"/>
+  <text x="2410" y="1066" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Add + GeluErf + LN (F32) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 3-step</tspan></text>
+  <text x="3744" y="1118" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.73×</text>
+  <text x="3744" y="1150" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#22D3EE">耗时 -42.2%</text>
+  <rect x="2410" y="1090" width="416.0" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2842.0" y="1116" class="mono" font-size="27" font-weight="800" fill="#F8FAFC">423.4 μs <tspan font-size="20" font-weight="500" fill="#CBD5E1">(Eff. BW 237.8 GB/s)</tspan></text>
+  <rect x="2410" y="1138" width="720.0" height="24" rx="4" fill="#52637A"/>
+  <text x="3146.0" y="1158" class="mono" font-size="24" font-weight="600" fill="#CBD5E1">732.8 μs <tspan font-size="20" fill="#94A3B8">(137.4 GB/s)</tspan></text>
+  <text x="2410" y="1198" class="sans" font-size="20" fill="#94A3B8">消除中间张量往返，执行延迟由 732.8 μs 降至 423.4 μs</text>
+  <line x1="2410" y1="1230" x2="3744" y2="1230" stroke="#162238" stroke-width="1.5"/>
+  <text x="2410" y="1300" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Add + GeluErf + LN (BF16) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 3-step</tspan></text>
+  <text x="3744" y="1352" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.44×</text>
+  <text x="3744" y="1384" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#22D3EE">耗时 -30.8%</text>
+  <rect x="2410" y="1324" width="498.3" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2924.3" y="1350" class="mono" font-size="27" font-weight="800" fill="#F8FAFC">233.1 μs <tspan font-size="20" font-weight="500" fill="#CBD5E1">(Eff. BW 216.1 GB/s)</tspan></text>
+  <rect x="2410" y="1372" width="720.0" height="24" rx="4" fill="#52637A"/>
+  <text x="3146.0" y="1392" class="mono" font-size="24" font-weight="600" fill="#CBD5E1">336.8 μs <tspan font-size="20" fill="#94A3B8">(149.5 GB/s)</tspan></text>
+  <text x="2410" y="1432" class="sans" font-size="20" fill="#94A3B8">消除中间张量往返，执行延迟由 336.8 μs 降至 233.1 μs</text>
+  <line x1="2410" y1="1464" x2="3744" y2="1464" stroke="#162238" stroke-width="1.5"/>
+  <text x="2410" y="1534" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Add + LayerNorm (F32) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 2-step</tspan></text>
+  <text x="3744" y="1586" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.44×</text>
+  <text x="3744" y="1618" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#22D3EE">耗时 -30.4%</text>
+  <rect x="2410" y="1558" width="501.2" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2927.2" y="1584" class="mono" font-size="27" font-weight="800" fill="#F8FAFC">404.8 μs <tspan font-size="20" font-weight="500" fill="#CBD5E1">(Eff. BW 248.8 GB/s)</tspan></text>
+  <rect x="2410" y="1606" width="720.0" height="24" rx="4" fill="#52637A"/>
+  <text x="3146.0" y="1626" class="mono" font-size="24" font-weight="600" fill="#CBD5E1">581.5 μs <tspan font-size="20" fill="#94A3B8">(173.2 GB/s)</tspan></text>
+  <text x="2410" y="1666" class="sans" font-size="20" fill="#94A3B8">消除中间张量往返，执行延迟由 581.5 μs 降至 404.8 μs</text>
+  <line x1="2410" y1="1698" x2="3744" y2="1698" stroke="#162238" stroke-width="1.5"/>
+  <text x="2410" y="1768" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Add + LayerNorm (BF16) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 2-step</tspan></text>
+  <text x="3744" y="1820" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.25×</text>
+  <text x="3744" y="1852" text-anchor="end" class="mono" font-size="22" font-weight="700" fill="#22D3EE">耗时 -19.9%</text>
+  <rect x="2410" y="1792" width="576.7" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="3002.7" y="1818" class="mono" font-size="27" font-weight="800" fill="#F8FAFC">204.6 μs <tspan font-size="20" font-weight="500" fill="#CBD5E1">(Eff. BW 246.2 GB/s)</tspan></text>
+  <rect x="2410" y="1840" width="720.0" height="24" rx="4" fill="#52637A"/>
+  <text x="3146.0" y="1860" class="mono" font-size="24" font-weight="600" fill="#CBD5E1">255.4 μs <tspan font-size="20" fill="#94A3B8">(197.2 GB/s)</tspan></text>
+  <text x="2410" y="1900" class="sans" font-size="20" fill="#94A3B8">消除中间张量往返，执行延迟由 255.4 μs 降至 204.6 μs</text>
+  <text x="96" y="2114" class="sans" font-size="20" fill="#94A3B8">测试环境：Intel Arc A770 · Win11 25H2 · Driver 32.0.101.9150 · oneAPI 2026.2 · oneDNN 3.13.2 · Commit 2ad91cf · 右侧条形按 oneDNN 耗时 = 100% 绘制（越短越快）。</text>
+  <text x="3744" y="2114" text-anchor="end" class="mono" font-size="20" fill="#94A3B8">Aurex v0.2 · Domain-I &amp; Tier-3 · Errors = 0 · Zero Spill</text>
+</svg>

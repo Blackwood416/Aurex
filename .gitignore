@@ -18,3 +18,5 @@ CMakeCache.txt
 CMakeFiles/
 compile_commands.json
 HANDOFF.md
+__pycache__/
+*.pyc
