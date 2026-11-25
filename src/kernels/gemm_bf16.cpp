@@ -1820,6 +1820,7 @@ void dispatch_btile192_grf256_eager(Context& ctx, const TensorView& A, const Ten
         case EpilogueKind::BiasSiLU: launch_btile192_grf256_eager<EpilogueKind::BiasSiLU>(ctx, A, B, C, bias, residual); return;
         case EpilogueKind::ResidualAdd: launch_btile192_grf256_eager<EpilogueKind::ResidualAdd>(ctx, A, B, C, bias, residual); return;
         case EpilogueKind::BiasResidualAdd: launch_btile192_grf256_eager<EpilogueKind::BiasResidualAdd>(ctx, A, B, C, bias, residual); return;
+        default: throw AurexException("Unsupported epilogue for btile192_grf256");
     }
 }
 
@@ -1833,6 +1834,7 @@ void dispatch_btile192_grf256_l0(Context& ctx, ze_command_list_handle_t cmd_list
         case EpilogueKind::BiasSiLU: append_btile192_grf256_l0<EpilogueKind::BiasSiLU>(ctx, cmd_list, A, B, C, bias, residual); return;
         case EpilogueKind::ResidualAdd: append_btile192_grf256_l0<EpilogueKind::ResidualAdd>(ctx, cmd_list, A, B, C, bias, residual); return;
         case EpilogueKind::BiasResidualAdd: append_btile192_grf256_l0<EpilogueKind::BiasResidualAdd>(ctx, cmd_list, A, B, C, bias, residual); return;
+        default: throw AurexException("Unsupported epilogue for btile192_grf256");
     }
 }
 
@@ -2037,6 +2039,8 @@ void dispatch_fast_eager(Context& ctx, const TensorView& A, const TensorView& B,
         case EpilogueKind::BiasResidualAdd:
             launch_fast_eager<Prepack, EpilogueKind::BiasResidualAdd>(ctx, A, B, C, bias, residual);
             return;
+        default:
+            throw AurexException("Unsupported epilogue for gemm_bf16 fast path");
     }
 }
 
@@ -2064,6 +2068,8 @@ void dispatch_fast_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         case EpilogueKind::BiasResidualAdd:
             append_fast_l0<Prepack, EpilogueKind::BiasResidualAdd>(ctx, cmd_list, A, B, C, bias, residual);
             return;
+        default:
+            throw AurexException("Unsupported epilogue for gemm_bf16 fast path");
     }
 }
 

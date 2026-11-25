@@ -2289,6 +2289,7 @@ void dispatch_mode_eager(Context& ctx, const TensorView& A, const TensorView& B,
         case EpilogueKind::BiasSiLU: launch_mode_eager<Mode, EpilogueKind::BiasSiLU>(ctx, A, B, C, bias, residual); return;
         case EpilogueKind::ResidualAdd: launch_mode_eager<Mode, EpilogueKind::ResidualAdd>(ctx, A, B, C, bias, residual); return;
         case EpilogueKind::BiasResidualAdd: launch_mode_eager<Mode, EpilogueKind::BiasResidualAdd>(ctx, A, B, C, bias, residual); return;
+        default: throw AurexException("Unsupported epilogue for gemm_bf16_grf256");
     }
 }
 
@@ -2303,6 +2304,7 @@ void dispatch_mode_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         case EpilogueKind::BiasSiLU: append_mode_l0_impl<Mode, EpilogueKind::BiasSiLU>(ctx, cmd_list, A, B, C, bias, residual); return;
         case EpilogueKind::ResidualAdd: append_mode_l0_impl<Mode, EpilogueKind::ResidualAdd>(ctx, cmd_list, A, B, C, bias, residual); return;
         case EpilogueKind::BiasResidualAdd: append_mode_l0_impl<Mode, EpilogueKind::BiasResidualAdd>(ctx, cmd_list, A, B, C, bias, residual); return;
+        default: throw AurexException("Unsupported epilogue for gemm_bf16_grf256");
     }
 }
 

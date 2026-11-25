@@ -14,6 +14,7 @@
 namespace aurex {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
+using f16 = sycl::half;
 
 enum class DType : uint8_t {
     F32 = 0,
@@ -22,6 +23,7 @@ enum class DType : uint8_t {
     I32 = 3,
     U32 = 4,
     U8 = 5,
+    F16 = 6,
 };
 
 inline constexpr size_t dtype_size(DType dt) noexcept {
@@ -32,6 +34,7 @@ inline constexpr size_t dtype_size(DType dt) noexcept {
         case DType::I32: return 4;
         case DType::U32: return 4;
         case DType::U8: return 1;
+        case DType::F16: return 2;
     }
     return 0;
 }
@@ -44,6 +47,7 @@ inline constexpr const char* dtype_name(DType dt) noexcept {
         case DType::I32: return "i32";
         case DType::U32: return "u32";
         case DType::U8: return "u8";
+        case DType::F16: return "f16";
     }
     return "unknown";
 }
@@ -74,8 +78,9 @@ inline constexpr std::array<float, 16> kDefaultNf4QuantMap = {
 };
 
 enum class BLayout : uint8_t {
-    RowMajor = 0,   // Standard B[K, N] row-major (zero prepack)
-    Btile192 = 1,   // P13 64B-aligned 1:1 SLM-image tile-packed B (fast reuse)
+    RowMajor = 0,    // Standard B[K, N] row-major (zero prepack)
+    Btile192 = 1,    // P13 64B-aligned 1:1 SLM-image tile-packed B (fast reuse)
+    ColMajorNT = 2,  // Transposed weight B[N, K] stored row-major (compute A @ B^T without transpose)
 };
 
 enum class EpilogueKind : uint8_t {
@@ -85,6 +90,10 @@ enum class EpilogueKind : uint8_t {
     BiasSiLU = 3,
     ResidualAdd = 4,
     BiasResidualAdd = 5,
+    GELU = 6,
+    BiasGELU = 7,
+    ReLU = 8,
+    BiasReLU = 9,
 };
 
 inline constexpr const char* epilogue_name(EpilogueKind epi) noexcept {
@@ -95,9 +104,41 @@ inline constexpr const char* epilogue_name(EpilogueKind epi) noexcept {
         case EpilogueKind::BiasSiLU: return "bias+silu";
         case EpilogueKind::ResidualAdd: return "residual_add";
         case EpilogueKind::BiasResidualAdd: return "bias+residual_add";
+        case EpilogueKind::GELU: return "gelu";
+        case EpilogueKind::BiasGELU: return "bias+gelu";
+        case EpilogueKind::ReLU: return "relu";
+        case EpilogueKind::BiasReLU: return "bias+relu";
     }
     return "unknown";
 }
+
+enum class ReduceOp : uint8_t {
+    Sum = 0,
+    Mean = 1,
+    Max = 2,
+    Min = 3,
+};
+
+enum class PoolKind : uint8_t {
+    Max = 0,
+    AvgIncludePad = 1,
+    AvgExcludePad = 2,
+};
+
+enum class ResampleMode : uint8_t {
+    Nearest = 0,
+    Bilinear = 1,
+};
+
+enum class ActKind : uint8_t {
+    None = 0,
+    ReLU = 1,
+    SiLU = 2,
+    GELU = 3,     // tanh approximation: 0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715*x^3)))
+    GELUErf = 4,  // exact erf: 0.5*x*(1+erf(x/sqrt(2)))
+    Sigmoid = 5,
+    Tanh = 6,
+};
 
 class AurexException : public std::runtime_error {
 public:
