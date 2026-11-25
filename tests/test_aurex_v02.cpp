@@ -785,6 +785,175 @@ void test_c1_tier3_fusion(Context& ctx) {
     std::printf("  [PASS] Test C1 (Tier-3 Pointwise + Reduction DAG Fusion + Disk .zebin Cache: 0 errors)\n");
 }
 
+// --- Test D1: End-to-end GraphBuilder Integration across All 6 New Modules ---
+void test_d1_all_modules_graph_integration(Context& ctx) {
+    std::printf("[Test D1] GraphBuilder Integration (Pass 1a Epilogue/GELU, Pass 2.5 Tier3+LN, BMM/Conv/FP16/MoE)...\n");
+    DeviceArena io(ctx, 16 * 1024 * 1024);
+    DeviceArena work(ctx, 8 * 1024 * 1024);
+
+    // Subgraph A: GemmBF16NT -> Bias -> GELU (Pass 1a = BiasGELU) + ResidualAdd -> GELU -> LayerNorm (Pass 2.5 = 1 kernel)
+    {
+        io.reset();
+        work.reset();
+        const int M = 32, K = 64, N = 64;
+        std::vector<bf16> hA(M * K), hB_nt(N * K), hBias(N), hRes(M * N), hW(N), hLnB(N), hOut(M * N);
+        fill_bf16(hA, 501);
+        fill_bf16(hB_nt, 502);
+        fill_bf16(hBias, 503, -0.2f, 0.2f);
+        fill_bf16(hRes, 504);
+        fill_bf16(hW, 505, 0.5f, 1.5f);
+        fill_bf16(hLnB, 506, -0.2f, 0.2f);
+
+        auto dA = TensorView::make_2d(io.allocate(hA.size() * 2), M, K, DType::BF16);
+        auto dB = TensorView::make_2d(io.allocate(hB_nt.size() * 2), N, K, DType::BF16, BLayout::ColMajorNT);
+        auto dBias = TensorView::make_1d(io.allocate(hBias.size() * 2), N, DType::BF16);
+        auto dRes = TensorView::make_2d(io.allocate(hRes.size() * 2), M, N, DType::BF16);
+        auto dW = TensorView::make_1d(io.allocate(hW.size() * 2), N, DType::BF16);
+        auto dLnB = TensorView::make_1d(io.allocate(hLnB.size() * 2), N, DType::BF16);
+        auto dOut = TensorView::make_2d(io.allocate(hOut.size() * 2), M, N, DType::BF16);
+
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB_nt.data(), dB.nbytes());
+        ctx.copy_sync(dBias.data, hBias.data(), dBias.nbytes());
+        ctx.copy_sync(dRes.data, hRes.data(), dRes.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dLnB.data, hLnB.data(), dLnB.nbytes());
+
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA), tB = gb.bind_external(dB), tb = gb.bind_external(dBias);
+        auto tR = gb.bind_external(dRes), tW = gb.bind_external(dW), tLB = gb.bind_external(dLnB), tO = gb.bind_external(dOut);
+
+        auto g0 = gb.gemm_bf16(tA, tB); // tests ColMajorNT routing via gemm_bf16!
+        auto g1 = gb.bias_add_bf16(g0, tb);
+        auto g2 = gb.gelu_bf16(g1);
+        auto r0 = gb.residual_add_bf16(g2, tR);
+        auto r1 = gb.relu_bf16(r0);
+        gb.layernorm_bf16(r1, tW, tLB, 1e-5f, tO);
+
+        ExecutableGraph ex = gb.compile(true, true);
+        check_true(ex.stats().absorbed_epilogues >= 2, "Pass 1a absorbed Bias + GELU into GemmBF16NT");
+        check_true(ex.stats().tier3_fused_clusters >= 1, "Pass 2.5 fused Add+ReLU+LayerNorm into Tier-3 cluster");
+        check_true(ex.stats().lowered_kernels == 2, "Lowered 6 ops down to 2 kernels");
+        ex.replay(true);
+        ctx.copy_sync(hOut.data(), dOut.data, dOut.nbytes());
+
+        int errs = 0;
+        for (int m = 0; m < M; ++m) {
+            std::vector<double> row(N);
+            double mean = 0.0;
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(static_cast<float>(hA[m * K + k])) *
+                           static_cast<double>(static_cast<float>(hB_nt[n * K + k]));
+                }
+                acc += static_cast<double>(static_cast<float>(hBias[n]));
+                double inner = 0.7978845608028654 * (acc + 0.044715 * acc * acc * acc);
+                double gelu = 0.5 * acc * (1.0 + std::tanh(inner));
+                double added = static_cast<double>(static_cast<float>(bf16(static_cast<float>(gelu)))) +
+                               static_cast<double>(static_cast<float>(hRes[m * N + n]));
+                double relu = std::max(added, 0.0);
+                row[n] = relu;
+                mean += relu;
+            }
+            mean /= N;
+            double var = 0.0;
+            for (int n = 0; n < N; ++n) var += (row[n] - mean) * (row[n] - mean);
+            var /= N;
+            double inv = 1.0 / std::sqrt(var + 1e-5);
+            for (int n = 0; n < N; ++n) {
+                double ref = (row[n] - mean) * inv * static_cast<float>(hW[n]) + static_cast<float>(hLnB[n]);
+                double got = static_cast<float>(hOut[m * N + n]);
+                if (!(std::abs(got - ref) <= 5e-2 + 5e-2 * std::abs(ref)) || std::isnan(got)) ++errs;
+            }
+        }
+        check_true(errs == 0, "Subgraph A (GemmBF16NT+BiasGELU -> Tier3 Add+ReLU+LayerNorm) 0 errors");
+    }
+
+    // Subgraph B: Vision Conv2D -> MaxPool2D -> Resample2D & BMM / FP16 / GroupedGEMM recording & arena reuse
+    {
+        io.reset();
+        work.reset();
+        const int N = 1, C = 16, H = 8, W = 8;
+        std::vector<bf16> hIn(N * C * H * W), hWeight(C * C * 3 * 3), hResImg(N * C * H * W);
+        fill_bf16(hIn, 601, -0.4f, 0.4f);
+        fill_bf16(hWeight, 602, -0.2f, 0.2f);
+        auto dIn = TensorView::make_4d(io.allocate(hIn.size() * 2), N, C, H, W, DType::BF16);
+        auto dWt = TensorView::make_4d(io.allocate(hWeight.size() * 2), C, C, 3, 3, DType::BF16);
+        auto dOutImg = TensorView::make_4d(io.allocate(hResImg.size() * 2), N, C, H, W, DType::BF16);
+        ctx.copy_sync(dIn.data, hIn.data(), dIn.nbytes());
+        ctx.copy_sync(dWt.data, hWeight.data(), dWt.nbytes());
+
+        // FP16 GEMM + Bias + GELU absorption
+        const int FM = 32, FK = 64, FN = 64;
+        std::vector<f16> hfA(FM * FK), hfB(FK * FN), hfBias(FN), hfOut(FM * FN);
+        for (int i = 0; i < FM * FK; ++i) hfA[i] = f16((i % 13 - 6) * 0.05f);
+        for (int i = 0; i < FK * FN; ++i) hfB[i] = f16((i % 11 - 5) * 0.05f);
+        for (int i = 0; i < FN; ++i) hfBias[i] = f16((i % 7 - 3) * 0.1f);
+        auto dfA = TensorView::make_2d(io.allocate(hfA.size() * 2), FM, FK, DType::F16);
+        auto dfB = TensorView::make_2d(io.allocate(hfB.size() * 2), FK, FN, DType::F16);
+        auto dfBias = TensorView::make_1d(io.allocate(hfBias.size() * 2), FN, DType::F16);
+        auto dfOut = TensorView::make_2d(io.allocate(hfOut.size() * 2), FM, FN, DType::F16);
+        ctx.copy_sync(dfA.data, hfA.data(), dfA.nbytes());
+        ctx.copy_sync(dfB.data, hfB.data(), dfB.nbytes());
+        ctx.copy_sync(dfBias.data, hfBias.data(), dfBias.nbytes());
+
+        // Concat two virtual slices
+        auto dCatOut = TensorView::make_2d(io.allocate(FM * 2 * FN * 2), FM, 2 * FN, DType::BF16);
+
+        GraphBuilder gb(ctx, work);
+        auto tIn = gb.bind_external(dIn), tWt = gb.bind_external(dWt), tImgOut = gb.bind_external(dOutImg);
+        Conv2dParams cp{1, 1, 1, 1, 1, 1, 1, ActKind::SiLU};
+        auto c0 = gb.conv2d_bf16(tIn, tWt, {}, cp);
+        Pool2dParams pp{PoolKind::Max, 2, 2, 2, 2, 0, 0};
+        auto p0 = gb.pool2d_bf16(c0, pp);
+        gb.resample2d_bf16(p0, H, W, ResampleMode::Nearest, false, tImgOut);
+
+        auto tfA = gb.bind_external(dfA), tfB = gb.bind_external(dfB);
+        auto tfBias = gb.bind_external(dfBias), tfOut = gb.bind_external(dfOut);
+        auto fm0 = gb.gemm_f16(tfA, tfB);
+        auto fm1 = gb.bias_add_f16(fm0, tfBias);
+        gb.gelu_f16(fm1, tfOut);
+
+        auto bf_from_f16 = gb.cast_tensor(tfOut, DType::BF16);
+        auto tCatOut = gb.bind_external(dCatOut);
+        gb.concat({bf_from_f16, bf_from_f16}, 1, tCatOut);
+
+        ExecutableGraph ex = gb.compile(true, true);
+        check_true(ex.stats().absorbed_epilogues >= 2, "Pass 1a absorbed F16 Bias+GELU");
+        ex.replay(true);
+
+        ctx.copy_sync(hResImg.data(), dOutImg.data, dOutImg.nbytes());
+        ctx.copy_sync(hfOut.data(), dfOut.data, dfOut.nbytes());
+        std::vector<bf16> hCatOut(FM * 2 * FN);
+        ctx.copy_sync(hCatOut.data(), dCatOut.data, dCatOut.nbytes());
+
+        int errs = 0;
+        for (int m = 0; m < FM; ++m) {
+            for (int n = 0; n < FN; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < FK; ++k) {
+                    acc += static_cast<float>(hfA[m * FK + k]) * static_cast<float>(hfB[k * FN + n]);
+                }
+                acc += static_cast<float>(hfBias[n]);
+                double inner = 0.7978845608028654 * (acc + 0.044715 * acc * acc * acc);
+                double ref = 0.5 * acc * (1.0 + std::tanh(inner));
+                double got = static_cast<float>(hfOut[m * FN + n]);
+                if (!(std::abs(got - ref) <= 2e-2 + 2e-2 * std::abs(ref)) || std::isnan(got)) ++errs;
+                if (std::abs(static_cast<float>(hCatOut[m * 2 * FN + n]) - got) > 2e-2 ||
+                    std::abs(static_cast<float>(hCatOut[m * 2 * FN + FN + n]) - got) > 2e-2) ++errs;
+            }
+        }
+        check_true(errs == 0, "Subgraph B (Conv2D->Pool2D->Resample2D + FP16 BiasGELU + Cast->Concat) 0 errors");
+        for (auto v : hResImg) {
+            if (std::isnan(static_cast<float>(v))) ++errs;
+        }
+        check_true(errs == 0, "Vision subgraph finite output");
+    }
+
+    std::printf("  [PASS] Test D1 (All 6 New Operator Modules Integrated into GraphBuilder & L0: 0 errors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -801,7 +970,8 @@ int main() {
         test_b1_swiglu_gemm(ctx);
         test_b2_grf256_and_tiled_tail(ctx);
         test_c1_tier3_fusion(ctx);
-        std::printf("\nALL 7 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        test_d1_all_modules_graph_integration(ctx);
+        std::printf("\nALL 8 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());

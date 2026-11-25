@@ -1,4 +1,5 @@
 #include "aurex/ops.hpp"
+#include "aurex/ops_gemm_ext.hpp"
 #include "internal/kernel_registry.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -2164,6 +2165,12 @@ void gemm_bf16_tiled_tail(Context& ctx, const TensorView& A, const TensorView& B
 void gemm_bf16(Context& ctx, const TensorView& A, const TensorView& B,
                const TensorView& C, EpilogueKind epi,
                const TensorView* bias, const TensorView* residual) {
+    if (B.layout == BLayout::ColMajorNT ||
+        epi == EpilogueKind::GELU || epi == EpilogueKind::BiasGELU ||
+        epi == EpilogueKind::ReLU || epi == EpilogueKind::BiasReLU) {
+        gemm_bf16_ext(ctx, A, B, C, epi, bias, residual, 1.0f, B.layout == BLayout::ColMajorNT);
+        return;
+    }
     validate_bf16_gemm(A, B, C, epi, bias, residual);
     const int64_t M = A.shape[0];
     const int64_t K = A.shape[1];
@@ -2252,6 +2259,12 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& C, EpilogueKind epi,
                                 const TensorView* bias,
                                 const TensorView* residual) {
+    if (B.layout == BLayout::ColMajorNT ||
+        epi == EpilogueKind::GELU || epi == EpilogueKind::BiasGELU ||
+        epi == EpilogueKind::ReLU || epi == EpilogueKind::BiasReLU) {
+        return append_gemm_bf16_ext_l0(ctx, cmd_list, A, B, C, epi, bias, residual, 1.0f,
+                                       B.layout == BLayout::ColMajorNT);
+    }
     validate_bf16_gemm(A, B, C, epi, bias, residual);
     const int64_t M = A.shape[0];
     const int64_t K = A.shape[1];

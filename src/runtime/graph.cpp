@@ -1,5 +1,6 @@
 #include "aurex/graph.hpp"
 #include "aurex/fusion.hpp"
+#include "aurex/ops.hpp"
 #include "internal/kernel_registry.hpp"
 
 #include <algorithm>
@@ -98,15 +99,6 @@ TensorId GraphBuilder::bind_external(const TensorView& view) {
     return TensorId{id};
 }
 
-TensorId GraphBuilder::alloc_virtual_2d(int64_t rows, int64_t cols, DType dt) {
-    TensorDesc desc;
-    desc.view = TensorView::make_2d(nullptr, rows, cols, dt);
-    desc.is_external = false;
-    const int32_t id = static_cast<int32_t>(tensors_.size());
-    tensors_.push_back(desc);
-    return TensorId{id};
-}
-
 TensorId GraphBuilder::alloc_virtual_1d(int64_t n, DType dt) {
     TensorDesc desc;
     desc.view = TensorView::make_1d(nullptr, n, dt);
@@ -116,9 +108,31 @@ TensorId GraphBuilder::alloc_virtual_1d(int64_t n, DType dt) {
     return TensorId{id};
 }
 
-TensorId GraphBuilder::ensure_out_2d(TensorId out, int64_t rows, int64_t cols, DType dt) {
-    if (out.valid()) return out;
-    return alloc_virtual_2d(rows, cols, dt);
+TensorId GraphBuilder::alloc_virtual_2d(int64_t rows, int64_t cols, DType dt) {
+    TensorDesc desc;
+    desc.view = TensorView::make_2d(nullptr, rows, cols, dt);
+    desc.is_external = false;
+    const int32_t id = static_cast<int32_t>(tensors_.size());
+    tensors_.push_back(desc);
+    return TensorId{id};
+}
+
+TensorId GraphBuilder::alloc_virtual_3d(int64_t d0, int64_t d1, int64_t d2, DType dt) {
+    TensorDesc desc;
+    desc.view = TensorView::make_3d(nullptr, d0, d1, d2, dt);
+    desc.is_external = false;
+    const int32_t id = static_cast<int32_t>(tensors_.size());
+    tensors_.push_back(desc);
+    return TensorId{id};
+}
+
+TensorId GraphBuilder::alloc_virtual_4d(int64_t d0, int64_t d1, int64_t d2, int64_t d3, DType dt) {
+    TensorDesc desc;
+    desc.view = TensorView::make_4d(nullptr, d0, d1, d2, d3, dt);
+    desc.is_external = false;
+    const int32_t id = static_cast<int32_t>(tensors_.size());
+    tensors_.push_back(desc);
+    return TensorId{id};
 }
 
 TensorId GraphBuilder::ensure_out_1d(TensorId out, int64_t n, DType dt) {
@@ -126,11 +140,40 @@ TensorId GraphBuilder::ensure_out_1d(TensorId out, int64_t n, DType dt) {
     return alloc_virtual_1d(n, dt);
 }
 
+TensorId GraphBuilder::ensure_out_2d(TensorId out, int64_t rows, int64_t cols, DType dt) {
+    if (out.valid()) return out;
+    return alloc_virtual_2d(rows, cols, dt);
+}
+
+TensorId GraphBuilder::ensure_out_3d(TensorId out, int64_t d0, int64_t d1, int64_t d2, DType dt) {
+    if (out.valid()) return out;
+    return alloc_virtual_3d(d0, d1, d2, dt);
+}
+
+TensorId GraphBuilder::ensure_out_4d(TensorId out, int64_t d0, int64_t d1, int64_t d2, int64_t d3, DType dt) {
+    if (out.valid()) return out;
+    return alloc_virtual_4d(d0, d1, d2, d3, dt);
+}
+
+TensorId GraphBuilder::ensure_out_like(TensorId out, const TensorView& like, DType dt) {
+    if (out.valid()) return out;
+    TensorDesc desc;
+    desc.view = like;
+    desc.view.data = nullptr;
+    desc.view.dtype = dt;
+    desc.view.layout = BLayout::RowMajor;
+    desc.is_external = false;
+    const int32_t id = static_cast<int32_t>(tensors_.size());
+    tensors_.push_back(desc);
+    return TensorId{id};
+}
+
 TensorId GraphBuilder::gemm_bf16(TensorId a, TensorId b, TensorId out,
                                  EpilogueKind epi, TensorId bias, TensorId residual) {
     const auto& va = tensors_.at(a.id).view;
     const auto& vb = tensors_.at(b.id).view;
-    out = ensure_out_2d(out, va.shape[0], vb.shape[1], DType::BF16);
+    const int64_t out_n = (vb.layout == BLayout::ColMajorNT) ? vb.shape[0] : vb.shape[1];
+    out = ensure_out_2d(out, va.shape[0], out_n, DType::BF16);
     OpNode node;
     node.kind = OpKind::GemmBF16;
     node.in0 = a;
@@ -139,6 +182,72 @@ TensorId GraphBuilder::gemm_bf16(TensorId a, TensorId b, TensorId out,
     node.in3 = residual;
     node.out = out;
     node.epilogue = epi;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemm_bf16_nt(TensorId a, TensorId b_nk, TensorId out,
+                                    EpilogueKind epi, TensorId bias, TensorId residual,
+                                    float alpha) {
+    const auto& va = tensors_.at(a.id).view;
+    const auto& vb = tensors_.at(b_nk.id).view;
+    out = ensure_out_2d(out, va.shape[0], vb.shape[0], DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GemmBF16NT;
+    node.in0 = a;
+    node.in1 = b_nk;
+    node.in2 = bias;
+    node.in3 = residual;
+    node.out = out;
+    node.epilogue = epi;
+    node.param0 = alpha;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemm_bf16_ext(TensorId a, TensorId b, TensorId out,
+                                     EpilogueKind epi, TensorId bias, TensorId residual,
+                                     float alpha, bool trans_b) {
+    const auto& va = tensors_.at(a.id).view;
+    const auto& vb = tensors_.at(b.id).view;
+    const bool nt = trans_b || (vb.layout == BLayout::ColMajorNT);
+    const int64_t out_n = nt ? vb.shape[0] : vb.shape[1];
+    out = ensure_out_2d(out, va.shape[0], out_n, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GemmBF16Ext;
+    node.in0 = a;
+    node.in1 = b;
+    node.in2 = bias;
+    node.in3 = residual;
+    node.out = out;
+    node.epilogue = epi;
+    node.param0 = alpha;
+    node.bflag0 = nt;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::bmm_bf16(TensorId a, TensorId b, TensorId out,
+                                bool trans_b, float alpha, bool broadcast_b) {
+    const auto& va = tensors_.at(a.id).view;
+    const auto& vb = tensors_.at(b.id).view;
+    const int64_t m = (va.ndim >= 2) ? va.shape[va.ndim - 2] : va.shape[0];
+    const int64_t n = trans_b ? vb.shape[vb.ndim - 2] : vb.shape[vb.ndim - 1];
+    if (!out.valid()) {
+        if (va.ndim == 4) {
+            out = alloc_virtual_4d(va.shape[0], va.shape[1], m, n, DType::BF16);
+        } else {
+            out = alloc_virtual_3d(va.shape[0], m, n, DType::BF16);
+        }
+    }
+    OpNode node;
+    node.kind = OpKind::BmmBF16;
+    node.in0 = a;
+    node.in1 = b;
+    node.out = out;
+    node.bflag0 = trans_b;
+    node.bflag1 = broadcast_b;
+    node.param0 = alpha;
     ops_.push_back(node);
     return out;
 }
@@ -499,16 +608,815 @@ TensorId GraphBuilder::gemv_f32(TensorId a, TensorId x, TensorId out) {
 
 TensorId GraphBuilder::dynamic_scale_step_f32(TensorId x, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    if (vx.ndim == 1) {
-        out = ensure_out_1d(out, vx.shape[0], DType::F32);
-    } else {
-        out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F32);
-    }
+    out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
     node.kind = OpKind::DynamicScaleStepF32;
     node.in0 = x;
     node.out = out;
     node.step_idx = dynamic_step_counter_++;
+    ops_.push_back(node);
+    return out;
+}
+
+// --- Extended Eltwise / Binary (BF16 & F32) ---
+#define AUREX_GB_UNARY(method, kind_enum, dt)                                  \
+    TensorId GraphBuilder::method(TensorId x, TensorId out) {                  \
+        const auto& vx = tensors_.at(x.id).view;                               \
+        out = ensure_out_like(out, vx, dt);                                    \
+        OpNode node;                                                           \
+        node.kind = OpKind::kind_enum;                                         \
+        node.in0 = x;                                                          \
+        node.out = out;                                                        \
+        ops_.push_back(node);                                                  \
+        return out;                                                            \
+    }
+
+#define AUREX_GB_BINARY(method, kind_enum, dt)                                 \
+    TensorId GraphBuilder::method(TensorId a, TensorId b, TensorId out) {      \
+        const auto& va = tensors_.at(a.id).view;                               \
+        const auto& vb = tensors_.at(b.id).view;                               \
+        const auto& main_v = (va.numel() >= vb.numel()) ? va : vb;             \
+        out = ensure_out_like(out, main_v, dt);                                \
+        OpNode node;                                                           \
+        node.kind = OpKind::kind_enum;                                         \
+        node.in0 = a;                                                          \
+        node.in1 = b;                                                          \
+        node.out = out;                                                        \
+        ops_.push_back(node);                                                  \
+        return out;                                                            \
+    }
+
+AUREX_GB_UNARY(gelu_bf16, GeluBF16, DType::BF16)
+AUREX_GB_UNARY(gelu_erf_bf16, GeluErfBF16, DType::BF16)
+AUREX_GB_UNARY(relu_bf16, ReLUBF16, DType::BF16)
+AUREX_GB_UNARY(sigmoid_bf16, SigmoidBF16, DType::BF16)
+AUREX_GB_UNARY(tanh_bf16, TanhBF16, DType::BF16)
+AUREX_GB_UNARY(exp_bf16, ExpBF16, DType::BF16)
+AUREX_GB_UNARY(log_bf16, LogBF16, DType::BF16)
+AUREX_GB_UNARY(sqrt_bf16, SqrtBF16, DType::BF16)
+AUREX_GB_UNARY(rsqrt_bf16, RsqrtBF16, DType::BF16)
+AUREX_GB_UNARY(abs_bf16, AbsBF16, DType::BF16)
+AUREX_GB_UNARY(neg_bf16, NegBF16, DType::BF16)
+
+TensorId GraphBuilder::clamp_bf16(TensorId x, float lo, float hi, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::ClampBF16;
+    node.in0 = x;
+    node.out = out;
+    node.param0 = lo;
+    node.param1 = hi;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::scale_bf16(TensorId x, float alpha, float beta, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::ScaleBF16;
+    node.in0 = x;
+    node.out = out;
+    node.param0 = alpha;
+    node.param1 = beta;
+    ops_.push_back(node);
+    return out;
+}
+
+AUREX_GB_BINARY(sub_bf16, SubBF16, DType::BF16)
+AUREX_GB_BINARY(div_bf16, DivBF16, DType::BF16)
+AUREX_GB_BINARY(max_bf16, MaxBF16, DType::BF16)
+AUREX_GB_BINARY(min_bf16, MinBF16, DType::BF16)
+
+AUREX_GB_UNARY(gelu_erf_f32, GeluErfF32, DType::F32)
+AUREX_GB_UNARY(relu_f32, ReLUF32, DType::F32)
+AUREX_GB_UNARY(sigmoid_f32, SigmoidF32, DType::F32)
+AUREX_GB_UNARY(tanh_f32, TanhF32, DType::F32)
+AUREX_GB_UNARY(exp_f32, ExpF32, DType::F32)
+AUREX_GB_UNARY(log_f32, LogF32, DType::F32)
+AUREX_GB_UNARY(sqrt_f32, SqrtF32, DType::F32)
+AUREX_GB_UNARY(rsqrt_f32, RsqrtF32, DType::F32)
+AUREX_GB_UNARY(abs_f32, AbsF32, DType::F32)
+AUREX_GB_UNARY(neg_f32, NegF32, DType::F32)
+
+TensorId GraphBuilder::clamp_f32(TensorId x, float lo, float hi, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::F32);
+    OpNode node;
+    node.kind = OpKind::ClampF32;
+    node.in0 = x;
+    node.out = out;
+    node.param0 = lo;
+    node.param1 = hi;
+    ops_.push_back(node);
+    return out;
+}
+
+AUREX_GB_BINARY(sub_f32, SubF32, DType::F32)
+AUREX_GB_BINARY(div_f32, DivF32, DType::F32)
+AUREX_GB_BINARY(max_f32, MaxF32, DType::F32)
+AUREX_GB_BINARY(min_f32, MinF32, DType::F32)
+
+#undef AUREX_GB_UNARY
+#undef AUREX_GB_BINARY
+
+// --- Normalization / Reduction / Tensor Glue Ops ---
+TensorId GraphBuilder::layernorm_bf16(TensorId x, TensorId weight, TensorId bias,
+                                      float eps, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::LayerNormBF16;
+    node.in0 = x;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.eps = eps;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::layernorm_f32(TensorId x, TensorId weight, TensorId bias,
+                                     float eps, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::F32);
+    OpNode node;
+    node.kind = OpKind::LayerNormF32;
+    node.in0 = x;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.eps = eps;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::groupnorm_bf16(TensorId x, int num_groups, TensorId weight,
+                                      TensorId bias, float eps, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GroupNormBF16;
+    node.in0 = x;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.iarg0 = num_groups;
+    node.eps = eps;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::groupnorm_f32(TensorId x, int num_groups, TensorId weight,
+                                     TensorId bias, float eps, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::F32);
+    OpNode node;
+    node.kind = OpKind::GroupNormF32;
+    node.in0 = x;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.iarg0 = num_groups;
+    node.eps = eps;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::softmax_bf16(TensorId x, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::SoftmaxBF16;
+    node.in0 = x;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+static TensorView make_reduced_view_desc(const TensorView& vi, int axis, bool keepdim, DType dt) {
+    const int nd = vi.ndim;
+    int ax = (axis < 0) ? (nd + axis) : axis;
+    TensorView out = vi;
+    out.data = nullptr;
+    out.dtype = dt;
+    out.layout = BLayout::RowMajor;
+    if (keepdim) {
+        out.shape[ax] = 1;
+        return out;
+    }
+    if (nd <= 1) {
+        return TensorView::make_1d(nullptr, 1, dt);
+    }
+    std::array<int64_t, 4> dims{1, 1, 1, 1};
+    int j = 0;
+    for (int i = 0; i < nd; ++i) {
+        if (i != ax) dims[j++] = vi.shape[i];
+    }
+    out.ndim = nd - 1;
+    out.shape = dims;
+    return out;
+}
+
+TensorId GraphBuilder::reduce_bf16(TensorId in, int axis, ReduceOp op, bool keepdim, TensorId out) {
+    const auto& vi = tensors_.at(in.id).view;
+    if (!out.valid()) {
+        TensorDesc desc;
+        desc.view = make_reduced_view_desc(vi, axis, keepdim, DType::BF16);
+        desc.is_external = false;
+        out = TensorId{static_cast<int32_t>(tensors_.size())};
+        tensors_.push_back(desc);
+    }
+    OpNode node;
+    node.kind = OpKind::ReduceBF16;
+    node.in0 = in;
+    node.out = out;
+    node.iarg0 = axis;
+    node.reduce_op = op;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::reduce_f32(TensorId in, int axis, ReduceOp op, bool keepdim, TensorId out) {
+    const auto& vi = tensors_.at(in.id).view;
+    if (!out.valid()) {
+        TensorDesc desc;
+        desc.view = make_reduced_view_desc(vi, axis, keepdim, DType::F32);
+        desc.is_external = false;
+        out = TensorId{static_cast<int32_t>(tensors_.size())};
+        tensors_.push_back(desc);
+    }
+    OpNode node;
+    node.kind = OpKind::ReduceF32;
+    node.in0 = in;
+    node.out = out;
+    node.iarg0 = axis;
+    node.reduce_op = op;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::transpose_2d(TensorId in, TensorId out) {
+    const auto& vi = tensors_.at(in.id).view;
+    out = ensure_out_2d(out, vi.shape[1], vi.shape[0], vi.dtype);
+    OpNode node;
+    node.kind = OpKind::Transpose2D;
+    node.in0 = in;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::permute(TensorId in, const std::vector<int>& perm, TensorId out) {
+    const auto& vi = tensors_.at(in.id).view;
+    if (!out.valid()) {
+        TensorView pv = vi;
+        pv.data = nullptr;
+        pv.layout = BLayout::RowMajor;
+        for (int i = 0; i < vi.ndim; ++i) {
+            pv.shape[i] = vi.shape[perm[static_cast<size_t>(i)]];
+        }
+        TensorDesc desc;
+        desc.view = pv;
+        desc.is_external = false;
+        out = TensorId{static_cast<int32_t>(tensors_.size())};
+        tensors_.push_back(desc);
+    }
+    OpNode node;
+    node.kind = OpKind::Permute;
+    node.in0 = in;
+    node.out = out;
+    node.iparams.assign(perm.begin(), perm.end());
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::cast_tensor(TensorId in, DType target_dtype, TensorId out) {
+    const auto& vi = tensors_.at(in.id).view;
+    out = ensure_out_like(out, vi, target_dtype);
+    OpNode node;
+    node.kind = OpKind::CastTensor;
+    node.in0 = in;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::concat(const std::vector<TensorId>& inputs, int axis, TensorId out) {
+    if (inputs.empty()) {
+        throw AurexException("GraphBuilder::concat requires at least 1 input");
+    }
+    const auto& v0 = tensors_.at(inputs[0].id).view;
+    const int ax = (axis < 0) ? (v0.ndim + axis) : axis;
+    if (!out.valid()) {
+        TensorView cv = v0;
+        cv.data = nullptr;
+        cv.layout = BLayout::RowMajor;
+        int64_t sum_ax = 0;
+        for (TensorId tid : inputs) {
+            sum_ax += tensors_.at(tid.id).view.shape[ax];
+        }
+        cv.shape[ax] = sum_ax;
+        TensorDesc desc;
+        desc.view = cv;
+        desc.is_external = false;
+        out = TensorId{static_cast<int32_t>(tensors_.size())};
+        tensors_.push_back(desc);
+    }
+    OpNode node;
+    node.kind = OpKind::Concat;
+    node.extra_ins = inputs;
+    node.out = out;
+    node.iarg0 = axis;
+    ops_.push_back(node);
+    return out;
+}
+
+// --- Vision / Audio Convolution, Pooling & Resampling Ops ---
+TensorId GraphBuilder::conv2d_bf16(TensorId input, TensorId weight, TensorId bias,
+                                   const Conv2dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    const auto& vw = tensors_.at(weight.id).view;
+    if (!out.valid()) {
+        const int oh = conv_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
+                                    params.stride_h, params.pad_h, params.pad_h, params.dilation_h);
+        const int ow = conv_out_dim(static_cast<int>(vi.shape[3]), static_cast<int>(vw.shape[3]),
+                                    params.stride_w, params.pad_w, params.pad_w, params.dilation_w);
+        out = alloc_virtual_4d(vi.shape[0], vw.shape[0], oh, ow, DType::BF16);
+    }
+    OpNode node;
+    node.kind = OpKind::Conv2dBF16;
+    node.in0 = input;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.act_kind = params.act;
+    node.iparams = {params.stride_h, params.stride_w, params.pad_h, params.pad_w,
+                    params.dilation_h, params.dilation_w, params.groups};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::conv2d_f32(TensorId input, TensorId weight, TensorId bias,
+                                  const Conv2dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    const auto& vw = tensors_.at(weight.id).view;
+    if (!out.valid()) {
+        const int oh = conv_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
+                                    params.stride_h, params.pad_h, params.pad_h, params.dilation_h);
+        const int ow = conv_out_dim(static_cast<int>(vi.shape[3]), static_cast<int>(vw.shape[3]),
+                                    params.stride_w, params.pad_w, params.pad_w, params.dilation_w);
+        out = alloc_virtual_4d(vi.shape[0], vw.shape[0], oh, ow, DType::F32);
+    }
+    OpNode node;
+    node.kind = OpKind::Conv2dF32;
+    node.in0 = input;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.act_kind = params.act;
+    node.iparams = {params.stride_h, params.stride_w, params.pad_h, params.pad_w,
+                    params.dilation_h, params.dilation_w, params.groups};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::conv1d_bf16(TensorId input, TensorId weight, TensorId bias,
+                                   const Conv1dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    const auto& vw = tensors_.at(weight.id).view;
+    if (!out.valid()) {
+        const int ol = conv_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
+                                    params.stride, params.pad_left, params.pad_right, params.dilation);
+        out = alloc_virtual_3d(vi.shape[0], vw.shape[0], ol, DType::BF16);
+    }
+    OpNode node;
+    node.kind = OpKind::Conv1dBF16;
+    node.in0 = input;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.act_kind = params.act;
+    node.iparams = {params.stride, params.pad_left, params.pad_right, params.dilation, params.groups};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::conv1d_f32(TensorId input, TensorId weight, TensorId bias,
+                                  const Conv1dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    const auto& vw = tensors_.at(weight.id).view;
+    if (!out.valid()) {
+        const int ol = conv_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
+                                    params.stride, params.pad_left, params.pad_right, params.dilation);
+        out = alloc_virtual_3d(vi.shape[0], vw.shape[0], ol, DType::F32);
+    }
+    OpNode node;
+    node.kind = OpKind::Conv1dF32;
+    node.in0 = input;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.act_kind = params.act;
+    node.iparams = {params.stride, params.pad_left, params.pad_right, params.dilation, params.groups};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::conv_transpose1d_bf16(TensorId input, TensorId weight, TensorId bias,
+                                             const ConvTranspose1dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    const auto& vw = tensors_.at(weight.id).view;
+    if (!out.valid()) {
+        const int ol = conv_transpose_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
+                                              params.stride, params.pad, params.output_pad, params.dilation);
+        out = alloc_virtual_3d(vi.shape[0], vw.shape[1] * params.groups, ol, DType::BF16);
+    }
+    OpNode node;
+    node.kind = OpKind::ConvTranspose1dBF16;
+    node.in0 = input;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.act_kind = params.act;
+    node.iparams = {params.stride, params.pad, params.output_pad, params.dilation, params.groups};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::conv_transpose1d_f32(TensorId input, TensorId weight, TensorId bias,
+                                            const ConvTranspose1dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    const auto& vw = tensors_.at(weight.id).view;
+    if (!out.valid()) {
+        const int ol = conv_transpose_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
+                                              params.stride, params.pad, params.output_pad, params.dilation);
+        out = alloc_virtual_3d(vi.shape[0], vw.shape[1] * params.groups, ol, DType::F32);
+    }
+    OpNode node;
+    node.kind = OpKind::ConvTranspose1dF32;
+    node.in0 = input;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.act_kind = params.act;
+    node.iparams = {params.stride, params.pad, params.output_pad, params.dilation, params.groups};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::conv_transpose2d_bf16(TensorId input, TensorId weight, TensorId bias,
+                                             const ConvTranspose2dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    const auto& vw = tensors_.at(weight.id).view;
+    if (!out.valid()) {
+        const int oh = conv_transpose_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
+                                              params.stride_h, params.pad_h, params.output_pad_h, params.dilation_h);
+        const int ow = conv_transpose_out_dim(static_cast<int>(vi.shape[3]), static_cast<int>(vw.shape[3]),
+                                              params.stride_w, params.pad_w, params.output_pad_w, params.dilation_w);
+        out = alloc_virtual_4d(vi.shape[0], vw.shape[1] * params.groups, oh, ow, DType::BF16);
+    }
+    OpNode node;
+    node.kind = OpKind::ConvTranspose2dBF16;
+    node.in0 = input;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.act_kind = params.act;
+    node.iparams = {params.stride_h, params.stride_w, params.pad_h, params.pad_w,
+                    params.output_pad_h, params.output_pad_w,
+                    params.dilation_h, params.dilation_w, params.groups};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::conv_transpose2d_f32(TensorId input, TensorId weight, TensorId bias,
+                                            const ConvTranspose2dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    const auto& vw = tensors_.at(weight.id).view;
+    if (!out.valid()) {
+        const int oh = conv_transpose_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
+                                              params.stride_h, params.pad_h, params.output_pad_h, params.dilation_h);
+        const int ow = conv_transpose_out_dim(static_cast<int>(vi.shape[3]), static_cast<int>(vw.shape[3]),
+                                              params.stride_w, params.pad_w, params.output_pad_w, params.dilation_w);
+        out = alloc_virtual_4d(vi.shape[0], vw.shape[1] * params.groups, oh, ow, DType::F32);
+    }
+    OpNode node;
+    node.kind = OpKind::ConvTranspose2dF32;
+    node.in0 = input;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.act_kind = params.act;
+    node.iparams = {params.stride_h, params.stride_w, params.pad_h, params.pad_w,
+                    params.output_pad_h, params.output_pad_w,
+                    params.dilation_h, params.dilation_w, params.groups};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::pool2d_bf16(TensorId input, const Pool2dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    if (!out.valid()) {
+        const int oh = pool_out_dim(static_cast<int>(vi.shape[2]), params.kh, params.stride_h, params.pad_h);
+        const int ow = pool_out_dim(static_cast<int>(vi.shape[3]), params.kw, params.stride_w, params.pad_w);
+        out = alloc_virtual_4d(vi.shape[0], vi.shape[1], oh, ow, DType::BF16);
+    }
+    OpNode node;
+    node.kind = OpKind::Pool2dBF16;
+    node.in0 = input;
+    node.out = out;
+    node.pool_kind = params.kind;
+    node.iparams = {params.kh, params.kw, params.stride_h, params.stride_w, params.pad_h, params.pad_w};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::pool2d_f32(TensorId input, const Pool2dParams& params, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    if (!out.valid()) {
+        const int oh = pool_out_dim(static_cast<int>(vi.shape[2]), params.kh, params.stride_h, params.pad_h);
+        const int ow = pool_out_dim(static_cast<int>(vi.shape[3]), params.kw, params.stride_w, params.pad_w);
+        out = alloc_virtual_4d(vi.shape[0], vi.shape[1], oh, ow, DType::F32);
+    }
+    OpNode node;
+    node.kind = OpKind::Pool2dF32;
+    node.in0 = input;
+    node.out = out;
+    node.pool_kind = params.kind;
+    node.iparams = {params.kh, params.kw, params.stride_h, params.stride_w, params.pad_h, params.pad_w};
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::resample2d_bf16(TensorId input, int out_h, int out_w,
+                                       ResampleMode mode, bool align_corners, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    out = ensure_out_4d(out, vi.shape[0], vi.shape[1], out_h, out_w, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::Resample2dBF16;
+    node.in0 = input;
+    node.out = out;
+    node.resample_mode = mode;
+    node.bflag0 = align_corners;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::resample2d_f32(TensorId input, int out_h, int out_w,
+                                      ResampleMode mode, bool align_corners, TensorId out) {
+    const auto& vi = tensors_.at(input.id).view;
+    out = ensure_out_4d(out, vi.shape[0], vi.shape[1], out_h, out_w, DType::F32);
+    OpNode node;
+    node.kind = OpKind::Resample2dF32;
+    node.in0 = input;
+    node.out = out;
+    node.resample_mode = mode;
+    node.bflag0 = align_corners;
+    ops_.push_back(node);
+    return out;
+}
+
+// --- FP16 (DType::F16) Operator Line ---
+TensorId GraphBuilder::gemm_f16(TensorId a, TensorId b, TensorId out,
+                                EpilogueKind epi, TensorId bias, TensorId residual,
+                                DType out_dtype) {
+    const auto& va = tensors_.at(a.id).view;
+    const auto& vb = tensors_.at(b.id).view;
+    const int64_t out_n = (vb.layout == BLayout::ColMajorNT) ? vb.shape[0] : vb.shape[1];
+    out = ensure_out_2d(out, va.shape[0], out_n, out_dtype);
+    OpNode node;
+    node.kind = OpKind::GemmF16;
+    node.in0 = a;
+    node.in1 = b;
+    node.in2 = bias;
+    node.in3 = residual;
+    node.out = out;
+    node.epilogue = epi;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemv_f16(TensorId w_nk, TensorId x, TensorId out) {
+    const auto& vw = tensors_.at(w_nk.id).view;
+    const auto& vx = tensors_.at(x.id).view;
+    out = (vx.ndim == 1) ? ensure_out_1d(out, vw.shape[0], DType::F16)
+                         : ensure_out_2d(out, vx.shape[0], vw.shape[0], DType::F16);
+    OpNode node;
+    node.kind = OpKind::GemvF16;
+    node.in0 = w_nk;
+    node.in1 = x;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::rmsnorm_f16(TensorId x, TensorId weight, float eps, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    OpNode node;
+    node.kind = OpKind::RmsNormF16;
+    node.in0 = x;
+    node.in1 = weight;
+    node.out = out;
+    node.eps = eps;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::layernorm_f16(TensorId x, TensorId weight, TensorId bias,
+                                     float eps, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    OpNode node;
+    node.kind = OpKind::LayerNormF16;
+    node.in0 = x;
+    node.in1 = weight;
+    node.in2 = bias;
+    node.out = out;
+    node.eps = eps;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::softmax_f16(TensorId x, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    OpNode node;
+    node.kind = OpKind::SoftmaxF16;
+    node.in0 = x;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+void GraphBuilder::rope_f16(TensorId q, TensorId k, int num_heads_q, int num_heads_kv,
+                            int head_dim, int rotary_dim, int start_pos, float theta) {
+    OpNode node;
+    node.kind = OpKind::RoPEF16;
+    node.in0 = q;
+    node.in1 = k;
+    node.out = q;
+    node.iarg0 = num_heads_q;
+    node.iarg1 = num_heads_kv;
+    node.iarg2 = head_dim;
+    node.iarg3 = rotary_dim;
+    node.iarg4 = start_pos;
+    node.param0 = theta;
+    ops_.push_back(node);
+}
+
+TensorId GraphBuilder::sdpa_decode_f16(TensorId q, TensorId k_cache, TensorId v_cache,
+                                       int num_heads, int num_kv_heads, int seq_len,
+                                       int max_seq_len, float scale, TensorId out) {
+    const auto& vq = tensors_.at(q.id).view;
+    out = ensure_out_like(out, vq, DType::F16);
+    OpNode node;
+    node.kind = OpKind::SdpaDecodeF16;
+    node.in0 = q;
+    node.in1 = k_cache;
+    node.in2 = v_cache;
+    node.out = out;
+    node.iarg0 = num_heads;
+    node.iarg1 = num_kv_heads;
+    node.iarg2 = seq_len;
+    node.iarg3 = max_seq_len;
+    node.param0 = scale;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::residual_add_f16(TensorId x, TensorId residual, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    OpNode node;
+    node.kind = OpKind::ResidualAddF16;
+    node.in0 = x;
+    node.in1 = residual;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::mul_f16(TensorId a, TensorId b, TensorId out) {
+    const auto& va = tensors_.at(a.id).view;
+    out = ensure_out_2d(out, va.shape[0], va.shape[1], DType::F16);
+    OpNode node;
+    node.kind = OpKind::MulF16;
+    node.in0 = a;
+    node.in1 = b;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::bias_add_f16(TensorId x, TensorId bias, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    OpNode node;
+    node.kind = OpKind::BiasAddF16;
+    node.in0 = x;
+    node.in1 = bias;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::silu_f16(TensorId x, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    OpNode node;
+    node.kind = OpKind::SiLUF16;
+    node.in0 = x;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gelu_f16(TensorId x, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    OpNode node;
+    node.kind = OpKind::GELUF16;
+    node.in0 = x;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+// --- MoE Grouped GEMM & W8A16 / W8A8 Quantized Ops ---
+TensorId GraphBuilder::grouped_gemm_bf16(TensorId a, TensorId w, TensorId offsets,
+                                           TensorId out, bool trans_b, TensorId bias,
+                                           DType out_dtype) {
+    const auto& va = tensors_.at(a.id).view;
+    const auto& vw = tensors_.at(w.id).view;
+    const int64_t out_n = trans_b ? vw.shape[1] : vw.shape[2];
+    out = ensure_out_2d(out, va.shape[0], out_n, out_dtype);
+    OpNode node;
+    node.kind = OpKind::GroupedGemmBF16;
+    node.in0 = a;
+    node.in1 = w;
+    node.in2 = offsets;
+    node.in3 = bias;
+    node.out = out;
+    node.bflag0 = trans_b;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemv_w8a16_bf16(TensorId w_q, TensorId scales, TensorId x,
+                                         int group_size, TensorId zero_points,
+                                         TensorId bias, TensorId out, DType out_dtype) {
+    const auto& vw = tensors_.at(w_q.id).view;
+    const auto& vx = tensors_.at(x.id).view;
+    out = (vx.ndim == 1) ? ensure_out_1d(out, vw.shape[0], out_dtype)
+                         : ensure_out_2d(out, vx.shape[0], vw.shape[0], out_dtype);
+    OpNode node;
+    node.kind = OpKind::GemvW8A16BF16;
+    node.in0 = w_q;
+    node.in1 = scales;
+    node.in2 = x;
+    node.in3 = zero_points;
+    node.in4 = bias;
+    node.out = out;
+    node.iarg0 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemm_w8a16_bf16(TensorId a, TensorId w_q, TensorId scales,
+                                         int group_size, TensorId zero_points,
+                                         TensorId bias, TensorId out, DType out_dtype) {
+    const auto& va = tensors_.at(a.id).view;
+    const auto& vw = tensors_.at(w_q.id).view;
+    out = ensure_out_2d(out, va.shape[0], vw.shape[0], out_dtype);
+    OpNode node;
+    node.kind = OpKind::GemmW8A16BF16;
+    node.in0 = a;
+    node.in1 = w_q;
+    node.in2 = scales;
+    node.in3 = zero_points;
+    node.in4 = bias;
+    node.out = out;
+    node.iarg0 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemm_w8a8_bf16(TensorId a_q, TensorId a_scales, TensorId w_q, TensorId w_scales,
+                                        TensorId bias, TensorId out, DType out_dtype) {
+    const auto& va = tensors_.at(a_q.id).view;
+    const auto& vw = tensors_.at(w_q.id).view;
+    out = ensure_out_2d(out, va.shape[0], vw.shape[0], out_dtype);
+    OpNode node;
+    node.kind = OpKind::GemmW8A8BF16;
+    node.in0 = a_q;
+    node.in1 = a_scales;
+    node.in2 = w_q;
+    node.in3 = w_scales;
+    node.in4 = bias;
+    node.out = out;
     ops_.push_back(node);
     return out;
 }
@@ -538,17 +1446,39 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
             if (op.in2.valid()) tensors_[op.in2.id].consumer_count++;
             if (op.in3.valid()) tensors_[op.in3.id].consumer_count++;
             if (op.in4.valid()) tensors_[op.in4.id].consumer_count++;
+            for (auto tid : op.extra_ins) {
+                if (tid.valid()) tensors_[tid.id].consumer_count++;
+            }
         }
     };
     recompute_consumers();
 
     // --- Pass 1: Epilogue Absorption + Horizontal Dual-Tile SwiGLU GEMM Fusion ---
     if (enable_fusion) {
+        auto op_uses_tid = [](const OpNode& op, int32_t tid_val) -> bool {
+            if (op.in0.id == tid_val || op.in1.id == tid_val ||
+                op.in2.id == tid_val || op.in3.id == tid_val || op.in4.id == tid_val) {
+                return true;
+            }
+            for (auto tid : op.extra_ins) {
+                if (tid.id == tid_val) return true;
+            }
+            return false;
+        };
+
         for (size_t i = 0; i < ops_.size(); ++i) {
             if (!ops_[i].alive) continue;
 
-            // 1a. Absorb trailing Bias / SiLU / ResidualAdd into GemmBF16.
-            if (ops_[i].kind == OpKind::GemmBF16) {
+            // 1a. Absorb trailing Bias / SiLU / GELU / ReLU / ResidualAdd into BF16 / F16 GEMM.
+            const bool is_bf16_gemm =
+                (ops_[i].kind == OpKind::GemmBF16 ||
+                 ops_[i].kind == OpKind::GemmBF16NT ||
+                 ops_[i].kind == OpKind::GemmBF16Ext);
+            const bool is_f16_gemm =
+                (ops_[i].kind == OpKind::GemmF16 &&
+                 tensors_[ops_[i].out.id].view.dtype == DType::F16);
+
+            if (is_bf16_gemm || is_f16_gemm) {
                 bool changed = true;
                 while (changed) {
                     changed = false;
@@ -560,7 +1490,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                     size_t next_idx = ops_.size();
                     for (size_t j = i + 1; j < ops_.size(); ++j) {
                         if (!ops_[j].alive) continue;
-                        if (ops_[j].in0.id == cur_out.id || ops_[j].in1.id == cur_out.id) {
+                        if (op_uses_tid(ops_[j], cur_out.id)) {
                             next_idx = j;
                             break;
                         }
@@ -568,43 +1498,120 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                     if (next_idx >= ops_.size()) break;
 
                     auto& next = ops_[next_idx];
-                    if (next.kind == OpKind::BiasAddBF16 && next.in0.id == cur_out.id &&
-                        ops_[i].epilogue == EpilogueKind::None) {
-                        ops_[i].epilogue = EpilogueKind::Bias;
-                        ops_[i].in2 = next.in1;
-                        ops_[i].out = next.out;
-                        tensors_[cur_out.id].eliminated = true;
-                        next.alive = false;
-                        stats.absorbed_epilogues++;
-                        changed = true;
-                        recompute_consumers();
-                    } else if (next.kind == OpKind::SiLUBF16 && next.in0.id == cur_out.id &&
-                               (ops_[i].epilogue == EpilogueKind::None ||
-                                ops_[i].epilogue == EpilogueKind::Bias)) {
-                        ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
-                                               ? EpilogueKind::BiasSiLU
-                                               : EpilogueKind::SiLU;
-                        ops_[i].out = next.out;
-                        tensors_[cur_out.id].eliminated = true;
-                        next.alive = false;
-                        stats.absorbed_epilogues++;
-                        changed = true;
-                        recompute_consumers();
-                    } else if (next.kind == OpKind::ResidualAddBF16 &&
-                               (next.in0.id == cur_out.id || next.in1.id == cur_out.id) &&
-                               (ops_[i].epilogue == EpilogueKind::None ||
-                                ops_[i].epilogue == EpilogueKind::Bias)) {
-                        TensorId res_id = (next.in0.id == cur_out.id) ? next.in1 : next.in0;
-                        ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
-                                               ? EpilogueKind::BiasResidualAdd
-                                               : EpilogueKind::ResidualAdd;
-                        ops_[i].in3 = res_id;
-                        ops_[i].out = next.out;
-                        tensors_[cur_out.id].eliminated = true;
-                        next.alive = false;
-                        stats.absorbed_epilogues++;
-                        changed = true;
-                        recompute_consumers();
+                    if (is_bf16_gemm) {
+                        if (next.kind == OpKind::BiasAddBF16 && next.in0.id == cur_out.id &&
+                            ops_[i].epilogue == EpilogueKind::None) {
+                            ops_[i].epilogue = EpilogueKind::Bias;
+                            ops_[i].in2 = next.in1;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        } else if (next.kind == OpKind::SiLUBF16 && next.in0.id == cur_out.id &&
+                                   (ops_[i].epilogue == EpilogueKind::None ||
+                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                   ? EpilogueKind::BiasSiLU
+                                                   : EpilogueKind::SiLU;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        } else if (next.kind == OpKind::GeluBF16 && next.in0.id == cur_out.id &&
+                                   (ops_[i].epilogue == EpilogueKind::None ||
+                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                   ? EpilogueKind::BiasGELU
+                                                   : EpilogueKind::GELU;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        } else if (next.kind == OpKind::ReLUBF16 && next.in0.id == cur_out.id &&
+                                   (ops_[i].epilogue == EpilogueKind::None ||
+                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                   ? EpilogueKind::BiasReLU
+                                                   : EpilogueKind::ReLU;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        } else if (next.kind == OpKind::ResidualAddBF16 &&
+                                   (next.in0.id == cur_out.id || next.in1.id == cur_out.id) &&
+                                   (ops_[i].epilogue == EpilogueKind::None ||
+                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                            TensorId res_id = (next.in0.id == cur_out.id) ? next.in1 : next.in0;
+                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                   ? EpilogueKind::BiasResidualAdd
+                                                   : EpilogueKind::ResidualAdd;
+                            ops_[i].in3 = res_id;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        }
+                    } else { // is_f16_gemm
+                        if (next.kind == OpKind::BiasAddF16 && next.in0.id == cur_out.id &&
+                            ops_[i].epilogue == EpilogueKind::None) {
+                            ops_[i].epilogue = EpilogueKind::Bias;
+                            ops_[i].in2 = next.in1;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        } else if (next.kind == OpKind::SiLUF16 && next.in0.id == cur_out.id &&
+                                   (ops_[i].epilogue == EpilogueKind::None ||
+                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                   ? EpilogueKind::BiasSiLU
+                                                   : EpilogueKind::SiLU;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        } else if (next.kind == OpKind::GELUF16 && next.in0.id == cur_out.id &&
+                                   (ops_[i].epilogue == EpilogueKind::None ||
+                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                   ? EpilogueKind::BiasGELU
+                                                   : EpilogueKind::GELU;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        } else if (next.kind == OpKind::ResidualAddF16 &&
+                                   (next.in0.id == cur_out.id || next.in1.id == cur_out.id) &&
+                                   (ops_[i].epilogue == EpilogueKind::None ||
+                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                            TensorId res_id = (next.in0.id == cur_out.id) ? next.in1 : next.in0;
+                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                   ? EpilogueKind::BiasResidualAdd
+                                                   : EpilogueKind::ResidualAdd;
+                            ops_[i].in3 = res_id;
+                            ops_[i].out = next.out;
+                            tensors_[cur_out.id].eliminated = true;
+                            next.alive = false;
+                            stats.absorbed_epilogues++;
+                            changed = true;
+                            recompute_consumers();
+                        }
                     }
                 }
             }
@@ -670,7 +1677,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
             recompute_consumers();
         }
 
-        // --- Pass 2: Hand-Tuned Domain-I Add + RMSNorm Fusion (F32 & BF16) ---
+        // --- Pass 2: Hand-Tuned Domain-I Add + RMSNorm Fusion (F32, BF16 & F16) ---
         for (size_t i = 0; i < ops_.size(); ++i) {
             if (!ops_[i].alive) continue;
             if (ops_[i].kind == OpKind::ResidualAddF32) {
@@ -705,6 +1712,22 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                     }
                     break;
                 }
+            } else if (ops_[i].kind == OpKind::ResidualAddF16) {
+                TensorId sum_id = ops_[i].out;
+                for (size_t j = i + 1; j < ops_.size(); ++j) {
+                    if (!ops_[j].alive) continue;
+                    if (ops_[j].kind == OpKind::RmsNormF16 && ops_[j].in0.id == sum_id.id) {
+                        ops_[i].kind = OpKind::FusedAddRmsNormF16;
+                        ops_[i].in2 = ops_[j].in1;
+                        ops_[i].in3 = sum_id;
+                        ops_[i].out = ops_[j].out;
+                        ops_[i].eps = ops_[j].eps;
+                        ops_[j].alive = false;
+                        stats.fused_domain1_ops++;
+                        recompute_consumers();
+                    }
+                    break;
+                }
             }
         }
 
@@ -716,32 +1739,102 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                 switch (k) {
                     case OpKind::ResidualAddF32:
                     case OpKind::ResidualAddBF16:
+                    case OpKind::ResidualAddF16:
                         return static_cast<int>(Tier3OpKind::Add);
                     case OpKind::MulF32:
                     case OpKind::MulBF16:
+                    case OpKind::MulF16:
                         return static_cast<int>(Tier3OpKind::Mul);
                     case OpKind::BiasAddF32:
                     case OpKind::BiasAddBF16:
+                    case OpKind::BiasAddF16:
                         in1_broadcast = true;
                         return static_cast<int>(Tier3OpKind::BiasAdd);
                     case OpKind::SiLUF32:
                     case OpKind::SiLUBF16:
+                    case OpKind::SiLUF16:
                         return static_cast<int>(Tier3OpKind::SiLU);
                     case OpKind::GELUF32:
+                    case OpKind::GeluBF16:
+                    case OpKind::GELUF16:
                         return static_cast<int>(Tier3OpKind::GELU);
+                    case OpKind::GeluErfF32:
+                    case OpKind::GeluErfBF16:
+                        return static_cast<int>(Tier3OpKind::GeluErf);
                     case OpKind::ScaleF32:
+                    case OpKind::ScaleBF16:
                         return static_cast<int>(Tier3OpKind::Scale);
+                    case OpKind::SubF32:
+                    case OpKind::SubBF16:
+                        return static_cast<int>(Tier3OpKind::Sub);
+                    case OpKind::DivF32:
+                    case OpKind::DivBF16:
+                        return static_cast<int>(Tier3OpKind::Div);
+                    case OpKind::MaxF32:
+                    case OpKind::MaxBF16:
+                        return static_cast<int>(Tier3OpKind::Max);
+                    case OpKind::MinF32:
+                    case OpKind::MinBF16:
+                        return static_cast<int>(Tier3OpKind::Min);
+                    case OpKind::ReLUF32:
+                    case OpKind::ReLUBF16:
+                        return static_cast<int>(Tier3OpKind::ReLU);
+                    case OpKind::SigmoidF32:
+                    case OpKind::SigmoidBF16:
+                        return static_cast<int>(Tier3OpKind::Sigmoid);
+                    case OpKind::TanhF32:
+                    case OpKind::TanhBF16:
+                        return static_cast<int>(Tier3OpKind::Tanh);
+                    case OpKind::ExpF32:
+                    case OpKind::ExpBF16:
+                        return static_cast<int>(Tier3OpKind::Exp);
+                    case OpKind::LogF32:
+                    case OpKind::LogBF16:
+                        return static_cast<int>(Tier3OpKind::Log);
+                    case OpKind::SqrtF32:
+                    case OpKind::SqrtBF16:
+                        return static_cast<int>(Tier3OpKind::Sqrt);
+                    case OpKind::RsqrtF32:
+                    case OpKind::RsqrtBF16:
+                        return static_cast<int>(Tier3OpKind::Rsqrt);
+                    case OpKind::AbsF32:
+                    case OpKind::AbsBF16:
+                        return static_cast<int>(Tier3OpKind::Abs);
+                    case OpKind::NegF32:
+                    case OpKind::NegBF16:
+                        return static_cast<int>(Tier3OpKind::Neg);
+                    case OpKind::ClampF32:
+                    case OpKind::ClampBF16:
+                        return static_cast<int>(Tier3OpKind::Clamp);
                     case OpKind::RmsNormF32:
                     case OpKind::RmsNormBF16:
+                    case OpKind::RmsNormF16:
                         is_reduction = true;
                         in1_broadcast = true;
                         return static_cast<int>(Tier3OpKind::RmsNorm);
+                    case OpKind::LayerNormF32:
+                    case OpKind::LayerNormBF16:
+                    case OpKind::LayerNormF16:
+                        is_reduction = true;
+                        in1_broadcast = true;
+                        return static_cast<int>(Tier3OpKind::LayerNorm);
                     case OpKind::SoftmaxF32:
+                    case OpKind::SoftmaxBF16:
+                    case OpKind::SoftmaxF16:
                         is_reduction = true;
                         return static_cast<int>(Tier3OpKind::Softmax);
                     default:
                         return -1;
                 }
+            };
+
+            auto valid_tier3_tensor = [&](TensorId tid, int64_t rows, int64_t cols, bool allow_1d) -> bool {
+                if (!tid.valid()) return true;
+                const auto& v = tensors_[tid.id].view;
+                if (v.dtype != DType::F32 && v.dtype != DType::BF16 && v.dtype != DType::F16) return false;
+                if (v.ndim == 2 && v.shape[0] == rows && v.shape[1] == cols) return true;
+                if (allow_1d && v.ndim == 1 && v.shape[0] == cols) return true;
+                return false;
             };
 
             size_t i = 0;
@@ -759,6 +1852,12 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                 }
                 const int64_t c_rows = tensors_[ops_[i].out.id].view.shape[0];
                 const int64_t c_cols = tensors_[ops_[i].out.id].view.shape[1];
+                if (!valid_tier3_tensor(ops_[i].in0, c_rows, c_cols, true) ||
+                    !valid_tier3_tensor(ops_[i].in1, c_rows, c_cols, true) ||
+                    !valid_tier3_tensor(ops_[i].out, c_rows, c_cols, false)) {
+                    ++i;
+                    continue;
+                }
 
                 std::vector<size_t> cluster_ops = {i};
                 std::unordered_set<int32_t> produced_in_cluster = {ops_[i].out.id};
@@ -776,10 +1875,17 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                     if (tk < 0) break;
                     const auto& ov = tensors_[ops_[j].out.id].view;
                     if (ov.ndim != 2 || ov.shape[0] != c_rows || ov.shape[1] != c_cols) break;
+                    if (!valid_tier3_tensor(ops_[j].in0, c_rows, c_cols, !is_red) ||
+                        !valid_tier3_tensor(ops_[j].in1, c_rows, c_cols, true) ||
+                        !valid_tier3_tensor(ops_[j].in2, c_rows, c_cols, is_red) ||
+                        !valid_tier3_tensor(ops_[j].out, c_rows, c_cols, false)) {
+                        break;
+                    }
 
                     // Must consume at least one tensor produced inside this cluster to form a connected DAG.
                     bool connected = produced_in_cluster.count(ops_[j].in0.id) > 0 ||
-                                     (ops_[j].in1.valid() && produced_in_cluster.count(ops_[j].in1.id) > 0);
+                                     (ops_[j].in1.valid() && produced_in_cluster.count(ops_[j].in1.id) > 0) ||
+                                     (ops_[j].in2.valid() && produced_in_cluster.count(ops_[j].in2.id) > 0);
                     if (!connected) break;
 
                     cluster_ops.push_back(j);
@@ -808,6 +1914,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                             for (auto tid : op.tier3->input_tids) bump(tid);
                         } else {
                             bump(op.in0); bump(op.in1); bump(op.in2); bump(op.in3); bump(op.in4);
+                            for (auto tid : op.extra_ins) bump(tid);
                         }
                     }
 
@@ -843,18 +1950,27 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                         int tk = to_tier3_kind(op.kind, is_red, bcast);
                         Tier3NodeSpec nd;
                         nd.kind = static_cast<Tier3OpKind>(tk);
-                        nd.in0 = get_or_add_val(op.in0, produced_in_cluster.count(op.in0.id) == 0, false, false);
+                        const bool in0_is_ext = (produced_in_cluster.count(op.in0.id) == 0);
+                        const bool in0_1d = in0_is_ext && (tensors_[op.in0.id].view.ndim == 1);
+                        nd.in0 = get_or_add_val(op.in0, in0_is_ext, false, in0_1d);
                         if (op.in1.valid()) {
-                            nd.in1 = get_or_add_val(op.in1, produced_in_cluster.count(op.in1.id) == 0, false, bcast);
+                            const bool in1_is_ext = (produced_in_cluster.count(op.in1.id) == 0);
+                            const bool in1_1d = bcast || (in1_is_ext && tensors_[op.in1.id].view.ndim == 1);
+                            nd.in1 = get_or_add_val(op.in1, in1_is_ext, false, in1_1d);
+                        }
+                        if (op.in2.valid()) {
+                            const bool in2_is_ext = (produced_in_cluster.count(op.in2.id) == 0);
+                            const bool in2_1d = (tensors_[op.in2.id].view.ndim == 1);
+                            nd.in2 = get_or_add_val(op.in2, in2_is_ext, false, in2_1d);
                         }
                         const bool is_last_op = (op_idx == cluster_ops.back());
                         const bool needs_materialize =
                             is_last_op || tensors_[op.out.id].is_external || external_uses[op.out.id] > 0;
                         nd.out = get_or_add_val(op.out, false, needs_materialize, false);
-                        if (nd.kind == Tier3OpKind::Scale) {
+                        if (nd.kind == Tier3OpKind::Scale || nd.kind == Tier3OpKind::Clamp) {
                             nd.param0 = op.param0;
                             nd.param1 = op.param1;
-                        } else if (nd.kind == Tier3OpKind::RmsNorm) {
+                        } else if (nd.kind == Tier3OpKind::RmsNorm || nd.kind == Tier3OpKind::LayerNorm) {
                             nd.param0 = op.eps;
                         }
                         payload->spec.nodes.push_back(nd);
@@ -927,6 +2043,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
             mark_use(op.in2, step);
             mark_use(op.in3, step);
             mark_use(op.in4, step);
+            for (auto tid : op.extra_ins) mark_use(tid, step);
             mark_use(op.out, step);
         }
     }
@@ -1010,6 +2127,30 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                     op.epilogue, b_ptr, r_ptr);
                 break;
             }
+            case OpKind::GemmBF16NT: {
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                const TensorView* r_ptr = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
+                label = detail::append_gemm_bf16_nt_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.out.id].view,
+                    op.epilogue, b_ptr, r_ptr, op.param0);
+                break;
+            }
+            case OpKind::GemmBF16Ext: {
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                const TensorView* r_ptr = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
+                label = detail::append_gemm_bf16_ext_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.out.id].view,
+                    op.epilogue, b_ptr, r_ptr, op.param0, op.bflag0);
+                break;
+            }
+            case OpKind::BmmBF16:
+                label = detail::append_bmm_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.out.id].view,
+                    op.bflag0, op.param0, op.bflag1);
+                break;
             case OpKind::SwiGLUGemmBF16: {
                 const TensorView* bg = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
                 const TensorView* bu = op.in4.valid() ? &tensors_[op.in4.id].view : nullptr;
@@ -1168,6 +2309,288 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
                     ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
                     tensors_[op.out.id].view, exec.d_ctrl_, op.step_idx);
                 break;
+            case OpKind::GeluBF16:
+                label = detail::append_gelu_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::GeluErfBF16:
+                label = detail::append_gelu_erf_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::ReLUBF16:
+                label = detail::append_relu_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::SigmoidBF16:
+                label = detail::append_sigmoid_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::TanhBF16:
+                label = detail::append_tanh_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::ExpBF16:
+                label = detail::append_exp_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::LogBF16:
+                label = detail::append_log_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::SqrtBF16:
+                label = detail::append_sqrt_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::RsqrtBF16:
+                label = detail::append_rsqrt_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::AbsBF16:
+                label = detail::append_abs_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::NegBF16:
+                label = detail::append_neg_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::ClampBF16:
+                label = detail::append_clamp_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, op.param0, op.param1, tensors_[op.out.id].view);
+                break;
+            case OpKind::ScaleBF16:
+                label = detail::append_scale_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, op.param0, op.param1, tensors_[op.out.id].view);
+                break;
+            case OpKind::SubBF16:
+                label = detail::append_sub_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::DivBF16:
+                label = detail::append_div_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::MaxBF16:
+                label = detail::append_max_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::MinBF16:
+                label = detail::append_min_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::GeluErfF32:
+                label = detail::append_gelu_erf_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::ReLUF32:
+                label = detail::append_relu_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::SigmoidF32:
+                label = detail::append_sigmoid_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::TanhF32:
+                label = detail::append_tanh_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::ExpF32:
+                label = detail::append_exp_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::LogF32:
+                label = detail::append_log_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::SqrtF32:
+                label = detail::append_sqrt_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::RsqrtF32:
+                label = detail::append_rsqrt_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::AbsF32:
+                label = detail::append_abs_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::NegF32:
+                label = detail::append_neg_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::ClampF32:
+                label = detail::append_clamp_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, op.param0, op.param1, tensors_[op.out.id].view);
+                break;
+            case OpKind::SubF32:
+                label = detail::append_sub_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::DivF32:
+                label = detail::append_div_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::MaxF32:
+                label = detail::append_max_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::MinF32:
+                label = detail::append_min_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::LayerNormBF16: {
+                const TensorView* w_ptr = op.in1.valid() ? &tensors_[op.in1.id].view : nullptr;
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_layernorm_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, w_ptr, b_ptr, tensors_[op.out.id].view, op.eps);
+                break;
+            }
+            case OpKind::LayerNormF32: {
+                const TensorView* w_ptr = op.in1.valid() ? &tensors_[op.in1.id].view : nullptr;
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_layernorm_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, w_ptr, b_ptr, tensors_[op.out.id].view, op.eps);
+                break;
+            }
+            case OpKind::GroupNormBF16: {
+                const TensorView* w_ptr = op.in1.valid() ? &tensors_[op.in1.id].view : nullptr;
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_groupnorm_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, op.iarg0, w_ptr, b_ptr, tensors_[op.out.id].view, op.eps);
+                break;
+            }
+            case OpKind::GroupNormF32: {
+                const TensorView* w_ptr = op.in1.valid() ? &tensors_[op.in1.id].view : nullptr;
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_groupnorm_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, op.iarg0, w_ptr, b_ptr, tensors_[op.out.id].view, op.eps);
+                break;
+            }
+            case OpKind::SoftmaxBF16:
+                label = detail::append_softmax_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::ReduceBF16:
+                label = detail::append_reduce_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view, op.iarg0, op.reduce_op);
+                break;
+            case OpKind::ReduceF32:
+                label = detail::append_reduce_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view, op.iarg0, op.reduce_op);
+                break;
+            case OpKind::Transpose2D:
+                label = detail::append_transpose_2d_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::Permute: {
+                std::vector<int> pv(op.iparams.begin(), op.iparams.end());
+                label = detail::append_permute_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view, pv);
+                break;
+            }
+            case OpKind::CastTensor:
+                label = detail::append_cast_tensor_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::Concat: {
+                std::vector<TensorView> inv;
+                inv.reserve(op.extra_ins.size());
+                for (auto tid : op.extra_ins) inv.push_back(tensors_[tid.id].view);
+                label = detail::append_concat_l0(ctx_, exec.cmd_list_, inv, tensors_[op.out.id].view, op.iarg0);
+                break;
+            }
+            case OpKind::Conv2dBF16: {
+                Conv2dParams p{op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3],
+                               op.iparams[4], op.iparams[5], op.iparams[6], op.act_kind};
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_conv2d_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, b_ptr, tensors_[op.out.id].view, p);
+                break;
+            }
+            case OpKind::Conv2dF32: {
+                Conv2dParams p{op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3],
+                               op.iparams[4], op.iparams[5], op.iparams[6], op.act_kind};
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_conv2d_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, b_ptr, tensors_[op.out.id].view, p);
+                break;
+            }
+            case OpKind::Conv1dBF16: {
+                Conv1dParams p{op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3], op.iparams[4], op.act_kind};
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_conv1d_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, b_ptr, tensors_[op.out.id].view, p);
+                break;
+            }
+            case OpKind::Conv1dF32: {
+                Conv1dParams p{op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3], op.iparams[4], op.act_kind};
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_conv1d_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, b_ptr, tensors_[op.out.id].view, p);
+                break;
+            }
+            case OpKind::ConvTranspose1dBF16: {
+                ConvTranspose1dParams p{op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3], op.iparams[4], op.act_kind};
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_conv_transpose1d_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, b_ptr, tensors_[op.out.id].view, p);
+                break;
+            }
+            case OpKind::ConvTranspose1dF32: {
+                ConvTranspose1dParams p{op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3], op.iparams[4], op.act_kind};
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_conv_transpose1d_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, b_ptr, tensors_[op.out.id].view, p);
+                break;
+            }
+            case OpKind::ConvTranspose2dBF16: {
+                ConvTranspose2dParams p{op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3],
+                                        op.iparams[4], op.iparams[5], op.iparams[6], op.iparams[7], op.iparams[8], op.act_kind};
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_conv_transpose2d_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, b_ptr, tensors_[op.out.id].view, p);
+                break;
+            }
+            case OpKind::ConvTranspose2dF32: {
+                ConvTranspose2dParams p{op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3],
+                                        op.iparams[4], op.iparams[5], op.iparams[6], op.iparams[7], op.iparams[8], op.act_kind};
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_conv_transpose2d_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, b_ptr, tensors_[op.out.id].view, p);
+                break;
+            }
+            case OpKind::Pool2dBF16:
+                label = detail::append_pool2d_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view,
+                                                      op.pool_kind, op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3], op.iparams[4], op.iparams[5]);
+                break;
+            case OpKind::Pool2dF32:
+                label = detail::append_pool2d_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view,
+                                                     op.pool_kind, op.iparams[0], op.iparams[1], op.iparams[2], op.iparams[3], op.iparams[4], op.iparams[5]);
+                break;
+            case OpKind::Resample2dBF16:
+                label = detail::append_resample2d_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view, op.resample_mode, op.bflag0);
+                break;
+            case OpKind::Resample2dF32:
+                label = detail::append_resample2d_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view, op.resample_mode, op.bflag0);
+                break;
+            case OpKind::GemmF16: {
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                const TensorView* r_ptr = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
+                label = detail::append_gemm_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view, op.epilogue, b_ptr, r_ptr);
+                break;
+            }
+            case OpKind::GemvF16:
+                label = detail::append_gemv_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::RmsNormF16:
+                label = detail::append_rmsnorm_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view, op.eps);
+                break;
+            case OpKind::FusedAddRmsNormF16:
+                label = detail::append_fused_add_rmsnorm_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.in2.id].view, tensors_[op.in3.id].view, tensors_[op.out.id].view, op.eps);
+                break;
+            case OpKind::LayerNormF16: {
+                const TensorView* w_ptr = op.in1.valid() ? &tensors_[op.in1.id].view : nullptr;
+                const TensorView* b_ptr = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_layernorm_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, w_ptr, b_ptr, tensors_[op.out.id].view, op.eps);
+                break;
+            }
+            case OpKind::SoftmaxF16:
+                label = detail::append_softmax_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::RoPEF16: {
+                const TensorView* k_ptr = op.in1.valid() ? &tensors_[op.in1.id].view : nullptr;
+                label = detail::append_rope_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, k_ptr, op.iarg0, op.iarg1, op.iarg2, op.iarg3, op.iarg4, op.param0);
+                break;
+            }
+            case OpKind::SdpaDecodeF16:
+                label = detail::append_sdpa_decode_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.in2.id].view, tensors_[op.out.id].view, op.iarg0, op.iarg1, op.iarg2, op.iarg3, op.param0);
+                break;
+            case OpKind::ResidualAddF16:
+                label = detail::append_residual_add_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::MulF16:
+                label = detail::append_mul_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::BiasAddF16:
+                label = detail::append_bias_add_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::SiLUF16:
+                label = detail::append_silu_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::GELUF16:
+                label = detail::append_gelu_f16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::GroupedGemmBF16: {
+                const TensorView* b_ptr = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
+                label = detail::append_grouped_gemm_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.in2.id].view, tensors_[op.out.id].view, op.bflag0, b_ptr);
+                break;
+            }
+            case OpKind::GemvW8A16BF16: {
+                const TensorView* zp_ptr = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
+                const TensorView* b_ptr = op.in4.valid() ? &tensors_[op.in4.id].view : nullptr;
+                label = detail::append_gemv_w8a16_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.in2.id].view, tensors_[op.out.id].view, op.iarg0, zp_ptr, b_ptr);
+                break;
+            }
+            case OpKind::GemmW8A16BF16: {
+                const TensorView* zp_ptr = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
+                const TensorView* b_ptr = op.in4.valid() ? &tensors_[op.in4.id].view : nullptr;
+                label = detail::append_gemm_w8a16_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.in2.id].view, tensors_[op.out.id].view, op.iarg0, zp_ptr, b_ptr);
+                break;
+            }
+            case OpKind::GemmW8A8BF16: {
+                const TensorView* b_ptr = op.in4.valid() ? &tensors_[op.in4.id].view : nullptr;
+                label = detail::append_gemm_w8a8_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.in2.id].view, tensors_[op.in3.id].view, tensors_[op.out.id].view, b_ptr);
+                break;
+            }
             case OpKind::Tier3FusedCluster: {
                 auto& compiler = ctx_.tier3_compiler();
                 const auto& compiled = compiler.compile_or_load(op.tier3->spec);

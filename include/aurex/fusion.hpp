@@ -16,24 +16,44 @@ class Context;
 
 // Domain-I DAG operation kinds supported by the Tier-3 OpenCL-C/SPIR-V fusion compiler.
 enum class Tier3OpKind : uint8_t {
-    Add = 0,          // out = a + b (same shape)
-    Mul = 1,          // out = a * b (same shape)
+    Add = 0,          // out = a + b (same shape or 1D broadcast)
+    Mul = 1,          // out = a * b (same shape or 1D broadcast)
     BiasAdd = 2,      // out[r,c] = a[r,c] + bias[c] (1D broadcast over cols)
     SiLU = 3,         // out = x / (1 + exp(-x))
     GELU = 4,         // out = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
     Scale = 5,        // out = x * alpha + beta
     RmsNorm = 6,      // row reduction: out[r,c] = x[r,c] * rsqrt(mean(x^2) + eps) * w[c]
     Softmax = 7,      // row reduction: out[r,c] = exp(x[r,c] - max) / sum(exp)
+    // Binary ops
+    Sub = 8,          // out = a - b
+    Div = 9,          // out = a / b
+    Max = 10,         // out = fmax(a, b)
+    Min = 11,         // out = fmin(a, b)
+    // Unary ops
+    ReLU = 12,        // out = fmax(x, 0.0f)
+    Sigmoid = 13,     // out = 1.0f / (1.0f + exp(-x))
+    Tanh = 14,        // out = tanh(x)
+    Exp = 15,         // out = exp(x)
+    Log = 16,         // out = log(x)
+    Sqrt = 17,        // out = sqrt(x)
+    Rsqrt = 18,       // out = rsqrt(x)
+    Abs = 19,         // out = fabs(x)
+    Neg = 20,         // out = -x
+    Clamp = 21,       // out = clamp(x, param0, param1)
+    GeluErf = 22,     // out = 0.5f * x * (1.0f + erf(x * 0.7071067811865475f))
+    // Row reduction ops
+    LayerNorm = 23,   // row reduction: out[r,c] = ((x - mean) * rsqrt(var + eps)) * w[c] + b[c]
 };
 
 // Describes a single node inside a fused Tier-3 Domain-I DAG cluster.
 struct Tier3NodeSpec {
     Tier3OpKind kind = Tier3OpKind::Add;
     int32_t in0 = -1;       // local value id
-    int32_t in1 = -1;       // local value id (-1 if unary)
+    int32_t in1 = -1;       // local value id (-1 if unary or optional weight absent)
     int32_t out = -1;       // local value id
-    float param0 = 0.0f;    // alpha or eps
-    float param1 = 0.0f;    // beta
+    float param0 = 0.0f;    // alpha, eps, or clamp lo
+    float param1 = 0.0f;    // beta or clamp hi
+    int32_t in2 = -1;       // optional 3rd input (e.g., LayerNorm bias; -1 if absent)
 };
 
 // Describes a value (external input, external output, or internal register temporary) in a Tier-3 cluster.
@@ -41,7 +61,7 @@ struct Tier3ValueSpec {
     DType dtype = DType::F32;
     bool is_input = false;
     bool is_output = false;
-    bool is_1d_broadcast = false; // true for [cols] vectors (bias / rmsnorm weight)
+    bool is_1d_broadcast = false; // true for [cols] vectors (bias / norm weight / norm bias)
 };
 
 // Complete structural specification of a Domain-I fused cluster.
@@ -60,7 +80,8 @@ struct Tier3CompiledKernel {
     std::string hash_hex;
     std::string kernel_name;
     std::string ocl_source;
-    uint32_t wg_size = 256;
+    uint32_t wg_size = 128;
+    uint32_t elems_per_item = 1;
     bool is_row_kernel = false;
     bool from_memory_cache = false;
     bool from_disk_cache = false;
@@ -75,8 +96,8 @@ struct Tier3CacheStats {
 };
 
 // Tier-3 Generic Domain-I DAG Fusion Compiler:
-// - Lowers arbitrary chains/DAGs of pointwise + broadcast + trailing row reduction (RMSNorm/Softmax)
-//   into a single coalesced OpenCL-C kernel.
+// - Lowers arbitrary chains/DAGs of pointwise + broadcast + trailing row reduction (RMSNorm/LayerNorm/Softmax)
+//   into a single coalesced OpenCL-C kernel (WG <= 128, F32/BF16/F16 IO with F32 compute).
 // - Compiles via in-process ocloc64.dll (oclocInvoke -spv_only -device dg2, with ocloc.exe fallback)
 //   -> zeModuleCreate(ZE_MODULE_FORMAT_IL_SPIRV) -> zeModuleGetNativeBinary()
 // - Persists native driver binaries (.zebin) keyed by SHA-256(source + deviceId + driverVersion)

@@ -3,6 +3,7 @@
 
 #include <sycl/ext/oneapi/group_local_memory.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -266,11 +267,27 @@ struct SiLUBf16Kernel {
     bf16* out;
     int total;
 
-    void operator()(sycl::nd_item<1> it) const {
-        const int idx = static_cast<int>(it.get_global_linear_id());
-        if (idx >= total) return;
-        const float v = static_cast<float>(x[idx]);
-        out[idx] = bf16(v / (1.0f + sycl::exp(-v)));
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const int base = static_cast<int>(it.get_global_linear_id()) * 8;
+        if (base >= total) return;
+        const bool aligned16 =
+            (((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u);
+        if (aligned16 && base + 8 <= total) {
+            const auto vx = *reinterpret_cast<const sycl::vec<bf16, 8>*>(x + base);
+            const sycl::vec<float, 8> vf = vx.template convert<float>();
+            sycl::vec<float, 8> vo;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                vo[i] = vf[i] / (1.0f + sycl::exp(-vf[i]));
+            }
+            *reinterpret_cast<sycl::vec<bf16, 8>*>(out + base) = vo.template convert<bf16>();
+        } else {
+            const int end = (base + 8 < total) ? (base + 8) : total;
+            for (int i = base; i < end; ++i) {
+                const float v = static_cast<float>(x[i]);
+                out[i] = bf16(v / (1.0f + sycl::exp(-v)));
+            }
+        }
     }
 };
 
@@ -435,8 +452,9 @@ void bias_add_bf16(Context& ctx, const TensorView& x, const TensorView& bias,
 
 void silu_bf16(Context& ctx, const TensorView& x, const TensorView& out) {
     const int total = static_cast<int>(x.numel());
-    constexpr int wg = 256;
-    const int wgs = (total + wg - 1) / wg;
+    constexpr int wg = 128;
+    const int n_work = (total + 7) / 8;
+    const int wgs = std::max(1, (n_work + wg - 1) / wg);
     ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg)),
         SiLUBf16Kernel{x.ptr<bf16>(), out.ptr<bf16>(), total});
@@ -510,8 +528,9 @@ std::string append_silu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "silu arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "silu arg1");
     ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "silu arg2");
-    constexpr uint32_t wg = 256;
-    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    constexpr uint32_t wg = 128;
+    const uint32_t n_work = static_cast<uint32_t>((total + 7) / 8);
+    const uint32_t wgs = std::max(1u, (n_work + wg - 1u) / wg);
     ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(silu)");
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),

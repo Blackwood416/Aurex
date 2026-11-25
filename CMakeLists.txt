@@ -70,9 +70,15 @@ add_library(aurex STATIC
     src/runtime/graph.cpp
     src/kernels/gemm_bf16.cpp
     src/kernels/gemm_bf16_grf256.cpp
+    src/kernels/gemm_ext_bf16.cpp
     src/kernels/gemm_int8.cpp
     src/kernels/domain1_ops.cpp
     src/kernels/domain1_bf16_ops.cpp
+    src/kernels/eltwise_ext_ops.cpp
+    src/kernels/norm_tensor_ops.cpp
+    src/kernels/conv_pool_ops.cpp
+    src/kernels/ops_fp16.cpp
+    src/kernels/moe_quant_ops.cpp
     src/kernels/sdpa_bf16.cpp
     src/kernels/quant_int4_nf4.cpp
 )
@@ -129,6 +135,30 @@ if(AUREX_BUILD_TESTS)
     add_executable(test_aurex_v02 tests/test_aurex_v02.cpp)
     target_link_libraries(test_aurex_v02 PRIVATE Aurex::aurex)
     add_test(NAME aurex_v02_tests COMMAND test_aurex_v02)
+
+    add_executable(test_gemm_ext tests/test_gemm_ext.cpp)
+    target_link_libraries(test_gemm_ext PRIVATE Aurex::aurex)
+    add_test(NAME aurex_gemm_ext_tests COMMAND test_gemm_ext)
+
+    add_executable(test_norm_tensor tests/test_norm_tensor.cpp)
+    target_link_libraries(test_norm_tensor PRIVATE Aurex::aurex)
+    add_test(NAME norm_tensor_tests COMMAND test_norm_tensor)
+
+    add_executable(test_conv_pool tests/test_conv_pool.cpp)
+    target_link_libraries(test_conv_pool PRIVATE Aurex::aurex)
+    add_test(NAME aurex_conv_pool_tests COMMAND test_conv_pool)
+
+    add_executable(test_fp16 tests/test_fp16.cpp)
+    target_link_libraries(test_fp16 PRIVATE Aurex::aurex)
+    add_test(NAME aurex_fp16_tests COMMAND test_fp16)
+
+    add_executable(test_moe_quant tests/test_moe_quant.cpp)
+    target_link_libraries(test_moe_quant PRIVATE Aurex::aurex)
+    add_test(NAME moe_quant_tests COMMAND test_moe_quant)
+
+    add_executable(test_tier3_eltwise tests/test_tier3_eltwise.cpp)
+    target_link_libraries(test_tier3_eltwise PRIVATE Aurex::aurex)
+    add_test(NAME tier3_eltwise_tests COMMAND test_tier3_eltwise)
 endif()
 
 if(AUREX_BUILD_BENCH)
@@ -160,6 +190,31 @@ if(AUREX_BUILD_BENCH)
             add_executable(bench_vs_onednn bench/bench_vs_onednn.cpp)
             target_include_directories(bench_vs_onednn SYSTEM PRIVATE "${AUREX_DNNL_INCLUDE_DIR}")
             target_link_libraries(bench_vs_onednn PRIVATE Aurex::aurex "${AUREX_DNNL_LIB}")
+
+            add_executable(bench_gemm_ext_vs_onednn bench/bench_gemm_ext_vs_onednn.cpp)
+            target_include_directories(bench_gemm_ext_vs_onednn SYSTEM PRIVATE "${AUREX_DNNL_INCLUDE_DIR}")
+            target_link_libraries(bench_gemm_ext_vs_onednn PRIVATE Aurex::aurex "${AUREX_DNNL_LIB}")
+
+            add_executable(bench_norm_tensor_vs_onednn bench/bench_norm_tensor_vs_onednn.cpp)
+            target_include_directories(bench_norm_tensor_vs_onednn SYSTEM PRIVATE "${AUREX_DNNL_INCLUDE_DIR}")
+            target_link_libraries(bench_norm_tensor_vs_onednn PRIVATE Aurex::aurex "${AUREX_DNNL_LIB}")
+
+            add_executable(bench_conv_pool_vs_onednn bench/bench_conv_pool_vs_onednn.cpp)
+            target_include_directories(bench_conv_pool_vs_onednn SYSTEM PRIVATE "${AUREX_DNNL_INCLUDE_DIR}")
+            target_link_libraries(bench_conv_pool_vs_onednn PRIVATE Aurex::aurex "${AUREX_DNNL_LIB}")
+
+            add_executable(bench_fp16_vs_onednn bench/bench_fp16_vs_onednn.cpp)
+            target_include_directories(bench_fp16_vs_onednn SYSTEM PRIVATE "${AUREX_DNNL_INCLUDE_DIR}")
+            target_link_libraries(bench_fp16_vs_onednn PRIVATE Aurex::aurex "${AUREX_DNNL_LIB}")
+
+            add_executable(bench_moe_quant_vs_onednn bench/bench_moe_quant_vs_onednn.cpp)
+            target_include_directories(bench_moe_quant_vs_onednn SYSTEM PRIVATE "${AUREX_DNNL_INCLUDE_DIR}")
+            target_link_libraries(bench_moe_quant_vs_onednn PRIVATE Aurex::aurex "${AUREX_DNNL_LIB}")
+
+            add_executable(bench_eltwise_vs_onednn bench/bench_eltwise_vs_onednn.cpp)
+            target_include_directories(bench_eltwise_vs_onednn PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+            target_include_directories(bench_eltwise_vs_onednn SYSTEM PRIVATE "${AUREX_DNNL_INCLUDE_DIR}")
+            target_link_libraries(bench_eltwise_vs_onednn PRIVATE Aurex::aurex "${AUREX_DNNL_LIB}")
         else()
             message(STATUS "oneDNN not found; skipping bench_vs_onednn")
         endif()

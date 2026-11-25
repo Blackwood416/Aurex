@@ -1,0 +1,658 @@
+#include "aurex/aurex.hpp"
+#include "aurex/ops_fp16.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+using namespace aurex;
+
+namespace {
+
+void check_true(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] %s\n", msg);
+        std::exit(1);
+    }
+}
+
+void fill_f16(std::vector<f16>& v, uint32_t seed, float lo = -0.5f, float hi = 0.5f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (auto& x : v) x = static_cast<f16>(dist(rng));
+}
+
+void fill_f32(std::vector<float>& v, uint32_t seed, float lo = -0.5f, float hi = 0.5f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (auto& x : v) x = dist(rng);
+}
+
+// RAII helper to record & execute a native Level Zero Regular Command List
+struct L0CmdList {
+    Context& ctx;
+    ze_command_list_handle_t handle = nullptr;
+
+    explicit L0CmdList(Context& c) : ctx(c) {
+        ze_command_list_desc_t desc{
+            ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &handle),
+                 "zeCommandListCreate");
+    }
+    ~L0CmdList() {
+        if (handle) (void)zeCommandListDestroy(handle);
+    }
+    void close_and_run() {
+        ze_check(zeCommandListClose(handle), "zeCommandListClose");
+        ctx.execute_command_list(handle, true);
+    }
+};
+
+double apply_epi_ref(double v, EpilogueKind epi, double b, double res) {
+    const int e = static_cast<int>(epi);
+    if (e == 1 || e == 3 || e == 5 || e == 7 || e == 9) v += b;
+    if (e == 2 || e == 3) {
+        v = v / (1.0 + std::exp(-v));
+    } else if (e == 6 || e == 7) {
+        constexpr double kSqrt2OverPi = 0.7978845608028654;
+        v = 0.5 * v * (1.0 + std::tanh(kSqrt2OverPi * (v + 0.044715 * v * v * v)));
+    } else if (e == 8 || e == 9) {
+        v = std::max(0.0, v);
+    }
+    if (e == 4 || e == 5) v += res;
+    return v;
+}
+
+// --- Test 1: FP16 GEMM (NN + NT, F16 + F32 out, all 10 epilogues, all engines + odd sizes, Eager + L0) ---
+void test_gemm_f16(Context& ctx) {
+    std::printf("[Test 1] FP16 GEMM (NN & NT, F16 & F32 out, all 10 epilogues, all engines + odd, Eager & L0)...\n");
+    DeviceArena arena(ctx, 128 * 1024 * 1024);
+
+    struct GemmCase {
+        const char* name;
+        int M, N, K;
+        BLayout layout;
+        DType out_dt;
+        EpilogueKind epi;
+        bool use_l0;
+    };
+
+    const GemmCase cases[] = {
+        // Cover every NN engine (cab4 128x256, cab4 L1StreamB, 256x128, 128x128 GuardM, 64x64, tail)
+        {"NN 512x512x128 F16 cab4 Eager",     512, 512, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::None,            false},
+        {"NN 512x512x192 F16 cab4 L0",        512, 512, 192, BLayout::RowMajor,   DType::F16, EpilogueKind::None,            true},
+        {"NN 512x512x256 F16 cab4 rem=8",     512, 512, 256, BLayout::RowMajor,   DType::F16, EpilogueKind::None,            true},
+        {"NN 512x512x64  F16 cab4 rem=4",     512, 512,  64, BLayout::RowMajor,   DType::F16, EpilogueKind::None,            true},
+        {"NN 256x384x128 F16 256x128 L0",     256, 384, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::BiasSiLU,        true},
+        {"NN 256x384x192 F32 256x128 Eager",  256, 384, 192, BLayout::RowMajor,   DType::F32, EpilogueKind::None,            false},
+        {"NN 137x256x96  F16 128x128g L0",    137, 256,  96, BLayout::RowMajor,   DType::F16, EpilogueKind::BiasGELU,        true},
+        {"NN 137x256x96  F32 128x128g L0",    137, 256,  96, BLayout::RowMajor,   DType::F32, EpilogueKind::BiasReLU,        true},
+        {"NN 64x128x128  F16 64x64 L0",        64, 128, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::BiasResidualAdd, true},
+        {"NN 64x128x128  F32 64x64 Eager",     64, 128, 128, BLayout::RowMajor,   DType::F32, EpilogueKind::SiLU,            false},
+        {"NN 37x53x71    F16 odd tail L0",     37,  53,  71, BLayout::RowMajor,   DType::F16, EpilogueKind::BiasSiLU,        true},
+        {"NN 37x53x71    F32 odd tail Eager",  37,  53,  71, BLayout::RowMajor,   DType::F32, EpilogueKind::BiasResidualAdd, false},
+        {"NN 1x7x13      F16 tiny odd L0",      1,   7,  13, BLayout::RowMajor,   DType::F16, EpilogueKind::None,            true},
+
+        // Native NT cab4 (rem=4, 8, 12, loop>12) + NT F32 + NT odd tail
+        {"NT 128x256x64  F16 cab4 rem=4",     128, 256,  64, BLayout::ColMajorNT, DType::F16, EpilogueKind::None,            true},
+        {"NT 128x256x128 F16 cab4 rem=8",     128, 256, 128, BLayout::ColMajorNT, DType::F16, EpilogueKind::None,            false},
+        {"NT 128x256x192 F16 cab4 rem=12",    128, 256, 192, BLayout::ColMajorNT, DType::F16, EpilogueKind::None,            true},
+        {"NT 256x512x320 F16 cab4 loop L0",   256, 512, 320, BLayout::ColMajorNT, DType::F16, EpilogueKind::None,            true},
+        {"NT 256x512x256 F32 cab4 L0",        256, 512, 256, BLayout::ColMajorNT, DType::F32, EpilogueKind::None,            true},
+        {"NT 256x512x256 F32 cab4 BiasGELU",  256, 512, 256, BLayout::ColMajorNT, DType::F32, EpilogueKind::BiasGELU,        true},
+        {"NT 37x53x71    F16 odd tail L0",     37,  53,  71, BLayout::ColMajorNT, DType::F16, EpilogueKind::BiasReLU,        true},
+        {"NT 41x77x99    F32 odd tail Eager",  41,  77,  99, BLayout::ColMajorNT, DType::F32, EpilogueKind::GELU,            false},
+
+        // All 10 epilogues explicitly verified on cab4 512x256x128
+        {"NN 512x256x128 Epi=Bias",           512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::Bias,            true},
+        {"NN 512x256x128 Epi=SiLU",           512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::SiLU,            true},
+        {"NN 512x256x128 Epi=BiasSiLU",       512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::BiasSiLU,        true},
+        {"NN 512x256x128 Epi=GELU",           512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::GELU,            true},
+        {"NN 512x256x128 Epi=BiasGELU",       512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::BiasGELU,        true},
+        {"NN 512x256x128 Epi=ReLU",           512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::ReLU,            true},
+        {"NN 512x256x128 Epi=BiasReLU",       512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::BiasReLU,        true},
+        {"NN 512x256x128 Epi=ResidualAdd",    512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::ResidualAdd,     true},
+        {"NN 512x256x128 Epi=BiasResidual",   512, 256, 128, BLayout::RowMajor,   DType::F16, EpilogueKind::BiasResidualAdd, true},
+        {"NN 512x256x128 F32 Epi=BiasSiLU",   512, 256, 128, BLayout::RowMajor,   DType::F32, EpilogueKind::BiasSiLU,        true},
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto& c = cases[ci];
+        arena.reset();
+        const bool is_nt = (c.layout == BLayout::ColMajorNT);
+        const bool out_f32 = (c.out_dt == DType::F32);
+        std::vector<f16> hA(static_cast<size_t>(c.M) * c.K);
+        std::vector<f16> hB(static_cast<size_t>(c.K) * c.N);
+        fill_f16(hA, 1000 + static_cast<uint32_t>(ci), -0.35f, 0.35f);
+        fill_f16(hB, 2000 + static_cast<uint32_t>(ci), -0.35f, 0.35f);
+
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), c.M, c.K, DType::F16);
+        auto dB = is_nt
+                      ? TensorView::make_2d(arena.allocate(hB.size() * 2), c.N, c.K, DType::F16, BLayout::ColMajorNT)
+                      : TensorView::make_2d(arena.allocate(hB.size() * 2), c.K, c.N, DType::F16, BLayout::RowMajor);
+        auto dC = TensorView::make_2d(arena.allocate(static_cast<size_t>(c.M) * c.N * dtype_size(c.out_dt)),
+                                      c.M, c.N, c.out_dt);
+
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+
+        std::vector<f16> hBias16, hRes16;
+        std::vector<float> hBias32, hRes32;
+        TensorView dBias{}, dRes{};
+        const int e = static_cast<int>(c.epi);
+        const bool needs_bias = (e == 1 || e == 3 || e == 5 || e == 7 || e == 9);
+        const bool needs_res = (e == 4 || e == 5);
+        if (needs_bias) {
+            dBias = TensorView::make_1d(arena.allocate(static_cast<size_t>(c.N) * dtype_size(c.out_dt)), c.N, c.out_dt);
+            if (out_f32) {
+                hBias32.resize(c.N);
+                fill_f32(hBias32, 3000 + static_cast<uint32_t>(ci));
+                ctx.copy_sync(dBias.data, hBias32.data(), dBias.nbytes());
+            } else {
+                hBias16.resize(c.N);
+                fill_f16(hBias16, 3000 + static_cast<uint32_t>(ci));
+                ctx.copy_sync(dBias.data, hBias16.data(), dBias.nbytes());
+            }
+        }
+        if (needs_res) {
+            dRes = TensorView::make_2d(arena.allocate(static_cast<size_t>(c.M) * c.N * dtype_size(c.out_dt)),
+                                      c.M, c.N, c.out_dt);
+            if (out_f32) {
+                hRes32.resize(static_cast<size_t>(c.M) * c.N);
+                fill_f32(hRes32, 4000 + static_cast<uint32_t>(ci));
+                ctx.copy_sync(dRes.data, hRes32.data(), dRes.nbytes());
+            } else {
+                hRes16.resize(static_cast<size_t>(c.M) * c.N);
+                fill_f16(hRes16, 4000 + static_cast<uint32_t>(ci));
+                ctx.copy_sync(dRes.data, hRes16.data(), dRes.nbytes());
+            }
+        }
+
+        if (c.use_l0) {
+            L0CmdList cl(ctx);
+            detail::append_gemm_f16_l0(ctx, cl.handle, dA, dB, dC, c.epi,
+                                       needs_bias ? &dBias : nullptr,
+                                       needs_res ? &dRes : nullptr);
+            cl.close_and_run();
+        } else {
+            gemm_f16(ctx, dA, dB, dC, c.epi,
+                     needs_bias ? &dBias : nullptr,
+                     needs_res ? &dRes : nullptr);
+            ctx.sync_compute();
+        }
+
+        std::vector<f16> hC16;
+        std::vector<float> hC32;
+        if (out_f32) {
+            hC32.resize(static_cast<size_t>(c.M) * c.N);
+            ctx.copy_sync(hC32.data(), dC.data, dC.nbytes());
+        } else {
+            hC16.resize(static_cast<size_t>(c.M) * c.N);
+            ctx.copy_sync(hC16.data(), dC.data, dC.nbytes());
+        }
+
+        // Verify sampled rows (or all rows for small shapes) against FP64 reference
+        const int row_step = (c.M > 64) ? (c.M / 32) : 1;
+        const int col_step = (c.N > 64) ? (c.N / 32) : 1;
+        int errs = 0;
+        double max_diff = 0.0;
+        for (int m = 0; m < c.M; m += row_step) {
+            for (int n = 0; n < c.N; n += col_step) {
+                double acc = 0.0;
+                for (int k = 0; k < c.K; ++k) {
+                    const double av = static_cast<double>(static_cast<float>(hA[static_cast<size_t>(m) * c.K + k]));
+                    const double bv = is_nt
+                                          ? static_cast<double>(static_cast<float>(hB[static_cast<size_t>(n) * c.K + k]))
+                                          : static_cast<double>(static_cast<float>(hB[static_cast<size_t>(k) * c.N + n]));
+                    acc += av * bv;
+                }
+                const double bv = needs_bias ? (out_f32 ? hBias32[n] : static_cast<float>(hBias16[n])) : 0.0;
+                const size_t idx = static_cast<size_t>(m) * c.N + n;
+                const double rv = needs_res ? (out_f32 ? hRes32[idx] : static_cast<float>(hRes16[idx])) : 0.0;
+                const double ref_f64 = apply_epi_ref(acc, c.epi, bv, rv);
+                const float ref = out_f32 ? static_cast<float>(ref_f64)
+                                          : static_cast<float>(static_cast<f16>(static_cast<float>(ref_f64)));
+                const float got = out_f32 ? hC32[idx] : static_cast<float>(hC16[idx]);
+                const double diff = std::abs(static_cast<double>(got) - static_cast<double>(ref));
+                max_diff = std::max(max_diff, diff);
+                const double tol = out_f32 ? (5e-3 + 2e-3 * std::abs(ref)) : (1.5e-2 + 1.5e-2 * std::abs(ref));
+                if (!(diff <= tol) || std::isnan(got)) ++errs;
+            }
+        }
+        if (errs != 0) {
+            std::fprintf(stderr, "  [FAIL] %s: errs=%d max_diff=%.5f\n", c.name, errs, max_diff);
+        }
+        check_true(errs == 0, c.name);
+    }
+    std::printf("  [PASS] Test 1 (31 FP16 GEMM cases NN/NT + F16/F32 + 10 epilogues + odd + Eager/L0: 0 errors)\n");
+}
+
+// --- Test 2: FP16 GEMV (rows=1,2,3,4,5 + aligned & odd, Eager & L0) ---
+void test_gemv_f16(Context& ctx) {
+    std::printf("[Test 2] FP16 GEMV (rows=1..5, aligned & odd N/K, Eager & L0)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    struct Cfg { int rows, N, K; bool use_l0; };
+    const Cfg cfgs[] = {
+        {1, 2560, 1024, false},
+        {1, 1024, 2560, true},
+        {2, 1024, 1024, true},
+        {3,  512,  768, true},
+        {4, 1024, 2048, true},
+        {5,  137,  211, true},
+        {2,  137,  211, false},
+    };
+    for (const auto& c : cfgs) {
+        arena.reset();
+        std::vector<f16> hW(static_cast<size_t>(c.N) * c.K), hX(static_cast<size_t>(c.rows) * c.K), hY(static_cast<size_t>(c.rows) * c.N);
+        fill_f16(hW, 500 + c.N + c.rows);
+        fill_f16(hX, 600 + c.K + c.rows);
+        auto dW = TensorView::make_2d(arena.allocate(hW.size() * 2), c.N, c.K, DType::F16);
+        auto dX = (c.rows == 1) ? TensorView::make_1d(arena.allocate(hX.size() * 2), c.K, DType::F16)
+                                : TensorView::make_2d(arena.allocate(hX.size() * 2), c.rows, c.K, DType::F16);
+        auto dY = (c.rows == 1) ? TensorView::make_1d(arena.allocate(hY.size() * 2), c.N, DType::F16)
+                                : TensorView::make_2d(arena.allocate(hY.size() * 2), c.rows, c.N, DType::F16);
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+
+        if (c.use_l0) {
+            L0CmdList cl(ctx);
+            detail::append_gemv_f16_l0(ctx, cl.handle, dW, dX, dY);
+            cl.close_and_run();
+        } else {
+            gemv_f16(ctx, dW, dX, dY);
+            ctx.sync_compute();
+        }
+        ctx.copy_sync(hY.data(), dY.data, dY.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < c.rows; ++r) {
+            for (int n = 0; n < c.N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < c.K; ++k) {
+                    acc += static_cast<double>(static_cast<float>(hX[r * c.K + k])) *
+                           static_cast<double>(static_cast<float>(hW[static_cast<size_t>(n) * c.K + k]));
+                }
+                const float ref = static_cast<float>(static_cast<f16>(static_cast<float>(acc)));
+                const float got = static_cast<float>(hY[r * c.N + n]);
+                if (!(std::abs(got - ref) <= 1.5e-2f + 1.5e-2f * std::abs(ref)) || std::isnan(got)) ++errs;
+            }
+        }
+        check_true(errs == 0, "gemv_f16 0 errors");
+    }
+    std::printf("  [PASS] Test 2 (FP16 GEMV rows=1..5 aligned & odd Eager/L0: 0 errors)\n");
+}
+
+// --- Test 3: RMSNorm, FusedAddRMSNorm, LayerNorm (all 4 w/b combos), Softmax ---
+void test_norms_and_softmax_f16(Context& ctx) {
+    std::printf("[Test 3] FP16 RMSNorm, FusedAddRMSNorm, LayerNorm (4 w/b modes), Softmax (Eager & L0)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    for (auto [rows, cols] : std::vector<std::pair<int, int>>{{32, 2560}, {13, 333}}) {
+        arena.reset();
+        const size_t n = static_cast<size_t>(rows) * cols;
+        std::vector<f16> hx(n), hr(n), hw(cols), hb(cols), hy(n), ho(n);
+        fill_f16(hx, 701 + cols); fill_f16(hr, 702 + cols);
+        fill_f16(hw, 703 + cols, 0.5f, 1.5f); fill_f16(hb, 704 + cols);
+
+        auto dx = TensorView::make_2d(arena.allocate(n * 2), rows, cols, DType::F16);
+        auto dr = TensorView::make_2d(arena.allocate(n * 2), rows, cols, DType::F16);
+        auto dw = TensorView::make_1d(arena.allocate(cols * 2), cols, DType::F16);
+        auto db = TensorView::make_1d(arena.allocate(cols * 2), cols, DType::F16);
+        auto dy = TensorView::make_2d(arena.allocate(n * 2), rows, cols, DType::F16);
+        auto dout = TensorView::make_2d(arena.allocate(n * 2), rows, cols, DType::F16);
+        ctx.copy_sync(dx.data, hx.data(), dx.nbytes());
+        ctx.copy_sync(dr.data, hr.data(), dr.nbytes());
+        ctx.copy_sync(dw.data, hw.data(), dw.nbytes());
+        ctx.copy_sync(db.data, hb.data(), db.nbytes());
+
+        // 3a. RMSNorm (Eager + L0)
+        const float eps = 1e-6f;
+        for (int mode = 0; mode < 2; ++mode) {
+            if (mode == 0) { rmsnorm_f16(ctx, dx, dw, dout, eps); ctx.sync_compute(); }
+            else { L0CmdList cl(ctx); detail::append_rmsnorm_f16_l0(ctx, cl.handle, dx, dw, dout, eps); cl.close_and_run(); }
+            ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+            int errs = 0;
+            for (int r = 0; r < rows; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < cols; ++c) { double v = static_cast<float>(hx[r * cols + c]); s += v * v; }
+                double inv = 1.0 / std::sqrt(s / cols + eps);
+                for (int c = 0; c < cols; ++c) {
+                    float ref = static_cast<float>(static_cast<f16>(static_cast<float>(static_cast<float>(hx[r * cols + c]) * inv * static_cast<float>(hw[c]))));
+                    float got = static_cast<float>(ho[r * cols + c]);
+                    if (!(std::abs(got - ref) <= 1e-2f + 1e-2f * std::abs(ref))) ++errs;
+                }
+            }
+            check_true(errs == 0, "rmsnorm_f16 0 errors");
+        }
+
+        // 3b. FusedAddRMSNorm (Eager + L0)
+        for (int mode = 0; mode < 2; ++mode) {
+            if (mode == 0) { fused_add_rmsnorm_f16(ctx, dx, dr, dw, dy, dout, eps); ctx.sync_compute(); }
+            else { L0CmdList cl(ctx); detail::append_fused_add_rmsnorm_f16_l0(ctx, cl.handle, dx, dr, dw, dy, dout, eps); cl.close_and_run(); }
+            ctx.copy_sync(hy.data(), dy.data, dy.nbytes());
+            ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+            int errs = 0;
+            for (int r = 0; r < rows; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < cols; ++c) {
+                    double sum = static_cast<double>(static_cast<float>(hx[r * cols + c])) +
+                                 static_cast<double>(static_cast<float>(hr[r * cols + c]));
+                    if (std::abs(static_cast<float>(hy[r * cols + c]) - static_cast<float>(static_cast<f16>(static_cast<float>(sum)))) > 1e-2f) ++errs;
+                    s += sum * sum;
+                }
+                double inv = 1.0 / std::sqrt(s / cols + eps);
+                for (int c = 0; c < cols; ++c) {
+                    double yv = static_cast<float>(hy[r * cols + c]);
+                    float ref = static_cast<float>(static_cast<f16>(static_cast<float>(yv * inv * static_cast<float>(hw[c]))));
+                    float got = static_cast<float>(ho[r * cols + c]);
+                    if (!(std::abs(got - ref) <= 1e-2f + 1e-2f * std::abs(ref))) ++errs;
+                }
+            }
+            check_true(errs == 0, "fused_add_rmsnorm_f16 0 errors");
+        }
+
+        // 3c. LayerNorm (all 4 weight/bias combinations, Eager + L0)
+        const float ln_eps = 1e-5f;
+        for (int wb = 0; wb < 4; ++wb) {
+            const bool hw_flag = (wb & 1) != 0;
+            const bool hb_flag = (wb & 2) != 0;
+            for (int mode = 0; mode < 2; ++mode) {
+                if (mode == 0) {
+                    layernorm_f16(ctx, dx, hw_flag ? &dw : nullptr, hb_flag ? &db : nullptr, dout, ln_eps);
+                    ctx.sync_compute();
+                } else {
+                    L0CmdList cl(ctx);
+                    detail::append_layernorm_f16_l0(ctx, cl.handle, dx, hw_flag ? &dw : nullptr, hb_flag ? &db : nullptr, dout, ln_eps);
+                    cl.close_and_run();
+                }
+                ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+                int errs = 0;
+                for (int r = 0; r < rows; ++r) {
+                    double mean = 0.0;
+                    for (int c = 0; c < cols; ++c) mean += static_cast<float>(hx[r * cols + c]);
+                    mean /= cols;
+                    double var = 0.0;
+                    for (int c = 0; c < cols; ++c) { double d = static_cast<float>(hx[r * cols + c]) - mean; var += d * d; }
+                    var /= cols;
+                    double inv = 1.0 / std::sqrt(var + ln_eps);
+                    for (int c = 0; c < cols; ++c) {
+                        double yv = (static_cast<float>(hx[r * cols + c]) - mean) * inv;
+                        if (hw_flag) yv *= static_cast<float>(hw[c]);
+                        if (hb_flag) yv += static_cast<float>(hb[c]);
+                        float ref = static_cast<float>(static_cast<f16>(static_cast<float>(yv)));
+                        float got = static_cast<float>(ho[r * cols + c]);
+                        if (!(std::abs(got - ref) <= 1.5e-2f + 1.5e-2f * std::abs(ref))) ++errs;
+                    }
+                }
+                check_true(errs == 0, "layernorm_f16 0 errors");
+            }
+        }
+
+        // 3d. Softmax (Eager + L0)
+        for (int mode = 0; mode < 2; ++mode) {
+            if (mode == 0) { softmax_f16(ctx, dx, dout); ctx.sync_compute(); }
+            else { L0CmdList cl(ctx); detail::append_softmax_f16_l0(ctx, cl.handle, dx, dout); cl.close_and_run(); }
+            ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+            int errs = 0;
+            for (int r = 0; r < rows; ++r) {
+                double mx = -1e30;
+                for (int c = 0; c < cols; ++c) mx = std::max(mx, static_cast<double>(static_cast<float>(hx[r * cols + c])));
+                double sm = 0.0;
+                for (int c = 0; c < cols; ++c) sm += std::exp(static_cast<double>(static_cast<float>(hx[r * cols + c])) - mx);
+                for (int c = 0; c < cols; ++c) {
+                    float ref = static_cast<float>(static_cast<f16>(static_cast<float>(std::exp(static_cast<double>(static_cast<float>(hx[r * cols + c])) - mx) / sm)));
+                    float got = static_cast<float>(ho[r * cols + c]);
+                    if (!(std::abs(got - ref) <= 5e-3f + 5e-3f * std::abs(ref)) || std::isnan(got)) ++errs;
+                }
+            }
+            check_true(errs == 0, "softmax_f16 0 errors");
+        }
+    }
+    std::printf("  [PASS] Test 3 (RMSNorm / FusedAddRMSNorm / LayerNorm x4 / Softmax aligned & odd Eager/L0: 0 errors)\n");
+}
+
+// --- Test 4: RoPE F16 (Q+K & Q-only, full & partial rotary, Eager & L0) ---
+void test_rope_f16(Context& ctx) {
+    std::printf("[Test 4] FP16 RoPE (Q+K & Q-only, full & partial rotary, Eager & L0)...\n");
+    DeviceArena arena(ctx, 32 * 1024 * 1024);
+
+    struct RopeCfg { int seq, hq, hkv, dim, rot, start_pos; bool with_k; bool use_l0; };
+    const RopeCfg cfgs[] = {
+        {17,  8, 2, 128, 128,   13, true,  false},
+        { 9, 24, 2, 256,  64, 1024, true,  true},
+        {11,  6, 0, 128,  64,    7, false, false},
+        { 7,  8, 0,  64,  64,   99, false, true},
+    };
+    const float theta = 1000000.0f;
+    for (const auto& rc : cfgs) {
+        arena.reset();
+        std::vector<f16> hq(rc.seq * rc.hq * rc.dim);
+        fill_f16(hq, 801 + rc.dim + rc.start_pos);
+        std::vector<f16> hq_ref = hq;
+        auto dq = TensorView::make_2d(arena.allocate(hq.size() * 2), rc.seq, rc.hq * rc.dim, DType::F16);
+        ctx.copy_sync(dq.data, hq.data(), dq.nbytes());
+
+        std::vector<f16> hk, hk_ref;
+        TensorView dk{};
+        if (rc.with_k) {
+            hk.resize(rc.seq * rc.hkv * rc.dim);
+            fill_f16(hk, 802 + rc.rot);
+            hk_ref = hk;
+            dk = TensorView::make_2d(arena.allocate(hk.size() * 2), rc.seq, rc.hkv * rc.dim, DType::F16);
+            ctx.copy_sync(dk.data, hk.data(), dk.nbytes());
+        }
+
+        if (rc.use_l0) {
+            L0CmdList cl(ctx);
+            detail::append_rope_f16_l0(ctx, cl.handle, dq, rc.with_k ? &dk : nullptr,
+                                       rc.hq, rc.hkv, rc.dim, rc.rot, rc.start_pos, theta);
+            cl.close_and_run();
+        } else {
+            rope_f16(ctx, dq, rc.with_k ? &dk : nullptr, rc.hq, rc.hkv, rc.dim, rc.rot, rc.start_pos, theta);
+            ctx.sync_compute();
+        }
+        ctx.copy_sync(hq.data(), dq.data, dq.nbytes());
+        if (rc.with_k) ctx.copy_sync(hk.data(), dk.data, dk.nbytes());
+
+        auto ref_rope = [&](std::vector<f16>& arr, int nh) {
+            const int half = rc.rot / 2;
+            for (int s = 0; s < rc.seq; ++s) {
+                const double pos = static_cast<double>(rc.start_pos + s);
+                for (int h = 0; h < nh; ++h) {
+                    f16* p = arr.data() + (static_cast<size_t>(s) * nh + h) * rc.dim;
+                    for (int d = 0; d < half; ++d) {
+                        const double angle = pos / std::pow(static_cast<double>(theta), (2.0 * d) / rc.rot);
+                        const double c = std::cos(angle), sn = std::sin(angle);
+                        const double x0 = static_cast<float>(p[d]), x1 = static_cast<float>(p[d + half]);
+                        p[d] = static_cast<f16>(static_cast<float>(x0 * c - x1 * sn));
+                        p[d + half] = static_cast<f16>(static_cast<float>(x1 * c + x0 * sn));
+                    }
+                }
+            }
+        };
+        ref_rope(hq_ref, rc.hq);
+        if (rc.with_k) ref_rope(hk_ref, rc.hkv);
+        int errs = 0;
+        for (size_t i = 0; i < hq.size(); ++i)
+            if (std::abs(static_cast<float>(hq[i]) - static_cast<float>(hq_ref[i])) > 1e-2f) ++errs;
+        for (size_t i = 0; i < hk.size(); ++i)
+            if (std::abs(static_cast<float>(hk[i]) - static_cast<float>(hk_ref[i])) > 1e-2f) ++errs;
+        check_true(errs == 0, "rope_f16 0 errors");
+    }
+    std::printf("  [PASS] Test 4 (FP16 RoPE Q+K & Q-only, full & partial, Eager/L0: 0 errors)\n");
+}
+
+// --- Test 5: SDPA Decode F16 (D=64/128/256/48, aligned + odd, GQA, Eager & L0) ---
+void test_sdpa_decode_f16(Context& ctx) {
+    std::printf("[Test 5] FP16 SDPA Decode (GQA, D=64/128/256/48, aligned + odd, Eager & L0)...\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    struct Cfg { int B, Hq, Hkv, S, maxS, D; bool use_l0; };
+    const Cfg cfgs[] = {
+        {2, 16, 8, 512, 512, 128, true},
+        {1,  8, 2,  97, 128, 128, false},
+        {1, 24, 2, 192, 256, 256, true},
+        {1, 12, 2, 137, 256, 256, true},
+        {2,  8, 2,  64,  64,  64, true},
+        {2,  8, 2,  37,  64,  64, false},
+        {1,  4, 2,  29,  29,  48, true},
+    };
+    for (const auto& c : cfgs) {
+        arena.reset();
+        const int bh = c.B * c.Hq;
+        const int kv_bh = c.B * c.Hkv;
+        std::vector<f16> hQ(bh * c.D), hK(kv_bh * c.maxS * c.D), hV(kv_bh * c.maxS * c.D), hO(bh * c.D);
+        fill_f16(hQ, 901 + c.D + c.S);
+        fill_f16(hK, 902 + c.S);
+        fill_f16(hV, 903 + c.Hq);
+
+        auto dQ = TensorView::make_3d(arena.allocate(hQ.size() * 2), c.B, c.Hq, c.D, DType::F16);
+        auto dK = TensorView::make_4d(arena.allocate(hK.size() * 2), c.B, c.Hkv, c.maxS, c.D, DType::F16);
+        auto dV = TensorView::make_4d(arena.allocate(hV.size() * 2), c.B, c.Hkv, c.maxS, c.D, DType::F16);
+        auto dO = TensorView::make_3d(arena.allocate(hO.size() * 2), c.B, c.Hq, c.D, DType::F16);
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+
+        if (c.use_l0) {
+            L0CmdList cl(ctx);
+            detail::append_sdpa_decode_f16_l0(ctx, cl.handle, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
+            cl.close_and_run();
+        } else {
+            sdpa_decode_f16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
+            ctx.sync_compute();
+        }
+        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+
+        const double scale = 1.0 / std::sqrt(static_cast<double>(c.D));
+        int errs = 0;
+        for (int idx = 0; idx < bh; ++idx) {
+            const int b = idx / c.Hq;
+            const int h = idx % c.Hq;
+            const int kvh = b * c.Hkv + h / (c.Hq / c.Hkv);
+            std::vector<double> scores(c.S);
+            double mx = -1e30;
+            for (int t = 0; t < c.S; ++t) {
+                double dot = 0.0;
+                for (int d = 0; d < c.D; ++d) {
+                    dot += static_cast<double>(static_cast<float>(hQ[idx * c.D + d])) *
+                           static_cast<double>(static_cast<float>(hK[(static_cast<size_t>(kvh) * c.maxS + t) * c.D + d]));
+                }
+                scores[t] = dot * scale;
+                mx = std::max(mx, scores[t]);
+            }
+            double denom = 0.0;
+            for (int t = 0; t < c.S; ++t) { scores[t] = std::exp(scores[t] - mx); denom += scores[t]; }
+            for (int d = 0; d < c.D; ++d) {
+                double acc = 0.0;
+                for (int t = 0; t < c.S; ++t) {
+                    acc += (scores[t] / denom) *
+                           static_cast<double>(static_cast<float>(hV[(static_cast<size_t>(kvh) * c.maxS + t) * c.D + d]));
+                }
+                const float ref = static_cast<float>(static_cast<f16>(static_cast<float>(acc)));
+                const float got = static_cast<float>(hO[idx * c.D + d]);
+                if (!(std::abs(got - ref) <= 1e-2f + 1e-2f * std::abs(ref)) || std::isnan(got)) ++errs;
+            }
+        }
+        check_true(errs == 0, "sdpa_decode_f16 0 errors");
+    }
+    std::printf("  [PASS] Test 5 (FP16 SDPA Decode 7 configs D=64/128/256/48 aligned/odd Eager/L0: 0 errors)\n");
+}
+
+// --- Test 6: FP16 Eltwise (residual_add, mul, bias_add, silu, gelu, Eager & L0) ---
+void test_eltwise_f16(Context& ctx) {
+    std::printf("[Test 6] FP16 Eltwise (residual_add, mul, bias_add, silu, gelu, Eager & L0)...\n");
+    DeviceArena arena(ctx, 16 * 1024 * 1024);
+
+    const int rows = 37, cols = 211;
+    const size_t n = static_cast<size_t>(rows) * cols;
+    std::vector<f16> ha(n), hb(n), hbi(cols), ho(n);
+    fill_f16(ha, 1101, -2.0f, 2.0f);
+    fill_f16(hb, 1102, -2.0f, 2.0f);
+    fill_f16(hbi, 1103, -1.0f, 1.0f);
+
+    auto da = TensorView::make_2d(arena.allocate(n * 2), rows, cols, DType::F16);
+    auto db = TensorView::make_2d(arena.allocate(n * 2), rows, cols, DType::F16);
+    auto dbi = TensorView::make_1d(arena.allocate(cols * 2), cols, DType::F16);
+    auto dout = TensorView::make_2d(arena.allocate(n * 2), rows, cols, DType::F16);
+    ctx.copy_sync(da.data, ha.data(), da.nbytes());
+    ctx.copy_sync(db.data, hb.data(), db.nbytes());
+    ctx.copy_sync(dbi.data, hbi.data(), dbi.nbytes());
+
+    auto verify = [&](const char* name, auto ref_fn) {
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        int errs = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const float ref = static_cast<float>(static_cast<f16>(static_cast<float>(ref_fn(i))));
+            const float got = static_cast<float>(ho[i]);
+            if (!(std::abs(got - ref) <= 1e-2f + 1e-2f * std::abs(ref)) || std::isnan(got)) ++errs;
+        }
+        check_true(errs == 0, name);
+    };
+
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode == 0) { residual_add_f16(ctx, da, db, dout); ctx.sync_compute(); }
+        else { L0CmdList cl(ctx); detail::append_residual_add_f16_l0(ctx, cl.handle, da, db, dout); cl.close_and_run(); }
+        verify("residual_add_f16", [&](size_t i) { return static_cast<float>(ha[i]) + static_cast<float>(hb[i]); });
+
+        if (mode == 0) { mul_f16(ctx, da, db, dout); ctx.sync_compute(); }
+        else { L0CmdList cl(ctx); detail::append_mul_f16_l0(ctx, cl.handle, da, db, dout); cl.close_and_run(); }
+        verify("mul_f16", [&](size_t i) { return static_cast<float>(ha[i]) * static_cast<float>(hb[i]); });
+
+        if (mode == 0) { bias_add_f16(ctx, da, dbi, dout); ctx.sync_compute(); }
+        else { L0CmdList cl(ctx); detail::append_bias_add_f16_l0(ctx, cl.handle, da, dbi, dout); cl.close_and_run(); }
+        verify("bias_add_f16", [&](size_t i) { return static_cast<float>(ha[i]) + static_cast<float>(hbi[i % cols]); });
+
+        if (mode == 0) { silu_f16(ctx, da, dout); ctx.sync_compute(); }
+        else { L0CmdList cl(ctx); detail::append_silu_f16_l0(ctx, cl.handle, da, dout); cl.close_and_run(); }
+        verify("silu_f16", [&](size_t i) { double v = static_cast<float>(ha[i]); return v / (1.0 + std::exp(-v)); });
+
+        if (mode == 0) { gelu_f16(ctx, da, dout); ctx.sync_compute(); }
+        else { L0CmdList cl(ctx); detail::append_gelu_f16_l0(ctx, cl.handle, da, dout); cl.close_and_run(); }
+        verify("gelu_f16", [&](size_t i) {
+            double v = static_cast<float>(ha[i]);
+            return 0.5 * v * (1.0 + std::tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
+        });
+    }
+    std::printf("  [PASS] Test 6 (All 5 FP16 Eltwise ops Eager/L0: 0 errors)\n");
+}
+
+} // namespace
+
+int main() {
+    try {
+        Context ctx;
+        const auto& info = ctx.device_info();
+        std::printf("========================================================================\n");
+        std::printf("  Aurex FP16 Operator Line Verification Suite\n");
+        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u\n",
+                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal);
+        std::printf("========================================================================\n");
+
+        test_gemm_f16(ctx);
+        test_gemv_f16(ctx);
+        test_norms_and_softmax_f16(ctx);
+        test_rope_f16(ctx);
+        test_sdpa_decode_f16(ctx);
+        test_eltwise_f16(ctx);
+
+        std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / privateMemSize / localMemSize) ===\n");
+        ctx.dump_kernel_diagnostics();
+
+        std::printf("\n========================================================================\n");
+        std::printf("  ALL FP16 VERIFICATION TESTS PASSED (0 errors)\n");
+        std::printf("========================================================================\n");
+        return 0;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
+        return 1;
+    }
+}

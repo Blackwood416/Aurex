@@ -24,7 +24,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($RunTests) {
-    $TestCmd = "call `"$Setvars`" --force >nul 2>&1 && `"$BuildDir\test_aurex_mvp.exe`" && `"$BuildDir\test_aurex_v02.exe`""
+    $TestCmd = "call `"$Setvars`" --force >nul 2>&1 && `"$BuildDir\test_aurex_mvp.exe`" && `"$BuildDir\test_aurex_v02.exe`" && `"$BuildDir\test_gemm_ext.exe`" && `"$BuildDir\test_norm_tensor.exe`" && `"$BuildDir\test_conv_pool.exe`" && `"$BuildDir\test_fp16.exe`" && `"$BuildDir\test_moe_quant.exe`" && `"$BuildDir\test_tier3_eltwise.exe`""
     cmd.exe /c $TestCmd
     if ($LASTEXITCODE -ne 0) {
         throw "Aurex tests failed with exit code $LASTEXITCODE"

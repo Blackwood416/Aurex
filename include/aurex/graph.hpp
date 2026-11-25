@@ -3,6 +3,7 @@
 #include "aurex/context.hpp"
 #include "aurex/fusion.hpp"
 #include "aurex/memory.hpp"
+#include "aurex/ops_conv_pool.hpp"
 #include "aurex/types.hpp"
 
 #include <level_zero/ze_api.h>
@@ -83,13 +84,29 @@ public:
     TensorId bind_external(const TensorView& view);
 
     // Declares a virtual intermediate tensor allocated from the arena during compile().
-    TensorId alloc_virtual_2d(int64_t rows, int64_t cols, DType dt);
     TensorId alloc_virtual_1d(int64_t n, DType dt);
+    TensorId alloc_virtual_2d(int64_t rows, int64_t cols, DType dt);
+    TensorId alloc_virtual_3d(int64_t d0, int64_t d1, int64_t d2, DType dt);
+    TensorId alloc_virtual_4d(int64_t d0, int64_t d1, int64_t d2, int64_t d3, DType dt);
 
     // --- Domain-II Matrix Ops ---
     TensorId gemm_bf16(TensorId a, TensorId b, TensorId out = {},
                        EpilogueKind epi = EpilogueKind::None,
                        TensorId bias = {}, TensorId residual = {});
+
+    TensorId gemm_bf16_nt(TensorId a, TensorId b_nk, TensorId out = {},
+                          EpilogueKind epi = EpilogueKind::None,
+                          TensorId bias = {}, TensorId residual = {},
+                          float alpha = 1.0f);
+
+    TensorId gemm_bf16_ext(TensorId a, TensorId b, TensorId out = {},
+                           EpilogueKind epi = EpilogueKind::None,
+                           TensorId bias = {}, TensorId residual = {},
+                           float alpha = 1.0f, bool trans_b = false);
+
+    TensorId bmm_bf16(TensorId a, TensorId b, TensorId out = {},
+                      bool trans_b = false, float alpha = 1.0f,
+                      bool broadcast_b = false);
 
     TensorId swiglu_gemm_bf16(TensorId a, TensorId w_gate, TensorId w_up,
                               TensorId out = {}, TensorId bias_gate = {},
@@ -141,17 +158,134 @@ public:
     TensorId mul_bf16(TensorId a, TensorId b, TensorId out = {});
     TensorId residual_add_bf16(TensorId x, TensorId residual, TensorId out = {});
 
+    TensorId gelu_bf16(TensorId x, TensorId out = {});
+    TensorId gelu_erf_bf16(TensorId x, TensorId out = {});
+    TensorId relu_bf16(TensorId x, TensorId out = {});
+    TensorId sigmoid_bf16(TensorId x, TensorId out = {});
+    TensorId tanh_bf16(TensorId x, TensorId out = {});
+    TensorId exp_bf16(TensorId x, TensorId out = {});
+    TensorId log_bf16(TensorId x, TensorId out = {});
+    TensorId sqrt_bf16(TensorId x, TensorId out = {});
+    TensorId rsqrt_bf16(TensorId x, TensorId out = {});
+    TensorId abs_bf16(TensorId x, TensorId out = {});
+    TensorId neg_bf16(TensorId x, TensorId out = {});
+    TensorId clamp_bf16(TensorId x, float lo, float hi, TensorId out = {});
+    TensorId scale_bf16(TensorId x, float alpha, float beta = 0.0f, TensorId out = {});
+    TensorId sub_bf16(TensorId a, TensorId b, TensorId out = {});
+    TensorId div_bf16(TensorId a, TensorId b, TensorId out = {});
+    TensorId max_bf16(TensorId a, TensorId b, TensorId out = {});
+    TensorId min_bf16(TensorId a, TensorId b, TensorId out = {});
+
     TensorId residual_add_f32(TensorId x, TensorId residual, TensorId out = {});
     TensorId mul_f32(TensorId a, TensorId b, TensorId out = {});
     TensorId bias_add_f32(TensorId x, TensorId bias, TensorId out = {});
     TensorId silu_f32(TensorId x, TensorId out = {});
     TensorId gelu_f32(TensorId x, TensorId out = {});
+    TensorId gelu_erf_f32(TensorId x, TensorId out = {});
+    TensorId relu_f32(TensorId x, TensorId out = {});
+    TensorId sigmoid_f32(TensorId x, TensorId out = {});
+    TensorId tanh_f32(TensorId x, TensorId out = {});
+    TensorId exp_f32(TensorId x, TensorId out = {});
+    TensorId log_f32(TensorId x, TensorId out = {});
+    TensorId sqrt_f32(TensorId x, TensorId out = {});
+    TensorId rsqrt_f32(TensorId x, TensorId out = {});
+    TensorId abs_f32(TensorId x, TensorId out = {});
+    TensorId neg_f32(TensorId x, TensorId out = {});
+    TensorId clamp_f32(TensorId x, float lo, float hi, TensorId out = {});
     TensorId scale_f32(TensorId x, float alpha, float beta = 0.0f, TensorId out = {});
+    TensorId sub_f32(TensorId a, TensorId b, TensorId out = {});
+    TensorId div_f32(TensorId a, TensorId b, TensorId out = {});
+    TensorId max_f32(TensorId a, TensorId b, TensorId out = {});
+    TensorId min_f32(TensorId a, TensorId b, TensorId out = {});
 
     TensorId rmsnorm_f32(TensorId x, TensorId weight, float eps = 1e-5f,
                          TensorId out = {});
     TensorId softmax_f32(TensorId x, TensorId out = {});
     TensorId gemv_f32(TensorId a, TensorId x, TensorId out = {});
+
+    // --- Normalization / Reduction / Tensor Glue Ops ---
+    TensorId layernorm_bf16(TensorId x, TensorId weight = {}, TensorId bias = {},
+                            float eps = 1e-5f, TensorId out = {});
+    TensorId layernorm_f32(TensorId x, TensorId weight = {}, TensorId bias = {},
+                           float eps = 1e-5f, TensorId out = {});
+    TensorId groupnorm_bf16(TensorId x, int num_groups, TensorId weight = {},
+                            TensorId bias = {}, float eps = 1e-5f, TensorId out = {});
+    TensorId groupnorm_f32(TensorId x, int num_groups, TensorId weight = {},
+                           TensorId bias = {}, float eps = 1e-5f, TensorId out = {});
+    TensorId softmax_bf16(TensorId x, TensorId out = {});
+    TensorId reduce_bf16(TensorId in, int axis, ReduceOp op, bool keepdim = false,
+                         TensorId out = {});
+    TensorId reduce_f32(TensorId in, int axis, ReduceOp op, bool keepdim = false,
+                        TensorId out = {});
+    TensorId transpose_2d(TensorId in, TensorId out = {});
+    TensorId permute(TensorId in, const std::vector<int>& perm, TensorId out = {});
+    TensorId cast_tensor(TensorId in, DType target_dtype, TensorId out = {});
+    TensorId concat(const std::vector<TensorId>& inputs, int axis, TensorId out = {});
+
+    // --- Vision / Audio Convolution, Pooling & Resampling Ops ---
+    TensorId conv2d_bf16(TensorId input, TensorId weight, TensorId bias = {},
+                         const Conv2dParams& params = {}, TensorId out = {});
+    TensorId conv2d_f32(TensorId input, TensorId weight, TensorId bias = {},
+                        const Conv2dParams& params = {}, TensorId out = {});
+    TensorId conv1d_bf16(TensorId input, TensorId weight, TensorId bias = {},
+                         const Conv1dParams& params = {}, TensorId out = {});
+    TensorId conv1d_f32(TensorId input, TensorId weight, TensorId bias = {},
+                        const Conv1dParams& params = {}, TensorId out = {});
+    TensorId conv_transpose1d_bf16(TensorId input, TensorId weight, TensorId bias = {},
+                                   const ConvTranspose1dParams& params = {}, TensorId out = {});
+    TensorId conv_transpose1d_f32(TensorId input, TensorId weight, TensorId bias = {},
+                                  const ConvTranspose1dParams& params = {}, TensorId out = {});
+    TensorId conv_transpose2d_bf16(TensorId input, TensorId weight, TensorId bias = {},
+                                   const ConvTranspose2dParams& params = {}, TensorId out = {});
+    TensorId conv_transpose2d_f32(TensorId input, TensorId weight, TensorId bias = {},
+                                  const ConvTranspose2dParams& params = {}, TensorId out = {});
+    TensorId pool2d_bf16(TensorId input, const Pool2dParams& params, TensorId out = {});
+    TensorId pool2d_f32(TensorId input, const Pool2dParams& params, TensorId out = {});
+    TensorId resample2d_bf16(TensorId input, int out_h, int out_w,
+                             ResampleMode mode, bool align_corners = false,
+                             TensorId out = {});
+    TensorId resample2d_f32(TensorId input, int out_h, int out_w,
+                            ResampleMode mode, bool align_corners = false,
+                            TensorId out = {});
+
+    // --- FP16 (DType::F16) Operator Line ---
+    TensorId gemm_f16(TensorId a, TensorId b, TensorId out = {},
+                      EpilogueKind epi = EpilogueKind::None,
+                      TensorId bias = {}, TensorId residual = {},
+                      DType out_dtype = DType::F16);
+    TensorId gemv_f16(TensorId w_nk, TensorId x, TensorId out = {});
+    TensorId rmsnorm_f16(TensorId x, TensorId weight, float eps = 1e-6f, TensorId out = {});
+    TensorId layernorm_f16(TensorId x, TensorId weight = {}, TensorId bias = {},
+                           float eps = 1e-5f, TensorId out = {});
+    TensorId softmax_f16(TensorId x, TensorId out = {});
+    void rope_f16(TensorId q, TensorId k, int num_heads_q, int num_heads_kv,
+                  int head_dim, int rotary_dim, int start_pos,
+                  float theta = 1000000.0f);
+    TensorId sdpa_decode_f16(TensorId q, TensorId k_cache, TensorId v_cache,
+                             int num_heads, int num_kv_heads, int seq_len,
+                             int max_seq_len = 0, float scale = 0.0f,
+                             TensorId out = {});
+    TensorId residual_add_f16(TensorId x, TensorId residual, TensorId out = {});
+    TensorId mul_f16(TensorId a, TensorId b, TensorId out = {});
+    TensorId bias_add_f16(TensorId x, TensorId bias, TensorId out = {});
+    TensorId silu_f16(TensorId x, TensorId out = {});
+    TensorId gelu_f16(TensorId x, TensorId out = {});
+
+    // --- MoE Grouped GEMM & W8A16 / W8A8 Quantized Ops ---
+    TensorId grouped_gemm_bf16(TensorId a, TensorId w, TensorId offsets,
+                               TensorId out = {}, bool trans_b = true,
+                               TensorId bias = {}, DType out_dtype = DType::BF16);
+    TensorId gemv_w8a16_bf16(TensorId w_q, TensorId scales, TensorId x,
+                             int group_size = 64, TensorId zero_points = {},
+                             TensorId bias = {}, TensorId out = {},
+                             DType out_dtype = DType::BF16);
+    TensorId gemm_w8a16_bf16(TensorId a, TensorId w_q, TensorId scales,
+                             int group_size = 64, TensorId zero_points = {},
+                             TensorId bias = {}, TensorId out = {},
+                             DType out_dtype = DType::BF16);
+    TensorId gemm_w8a8_bf16(TensorId a_q, TensorId a_scales, TensorId w_q, TensorId w_scales,
+                            TensorId bias = {}, TensorId out = {},
+                            DType out_dtype = DType::BF16);
 
     // Dynamic control-block-driven vector step (zero-rebuild dynamic replay).
     TensorId dynamic_scale_step_f32(TensorId x, TensorId out = {});
@@ -163,8 +297,11 @@ public:
     TensorView resolved_tensor(TensorId id) const;
 
 private:
-    enum class OpKind : uint8_t {
+    enum class OpKind : uint16_t {
         GemmBF16,
+        GemmBF16NT,
+        GemmBF16Ext,
+        BmmBF16,
         SwiGLUGemmBF16,
         GemmINT8,
         SdpaDecodeBF16,
@@ -181,16 +318,88 @@ private:
         SiLUBF16,
         MulBF16,
         ResidualAddBF16,
+        GeluBF16,
+        GeluErfBF16,
+        ReLUBF16,
+        SigmoidBF16,
+        TanhBF16,
+        ExpBF16,
+        LogBF16,
+        SqrtBF16,
+        RsqrtBF16,
+        AbsBF16,
+        NegBF16,
+        ClampBF16,
+        ScaleBF16,
+        SubBF16,
+        DivBF16,
+        MaxBF16,
+        MinBF16,
         ResidualAddF32,
         MulF32,
         BiasAddF32,
         SiLUF32,
         GELUF32,
+        GeluErfF32,
+        ReLUF32,
+        SigmoidF32,
+        TanhF32,
+        ExpF32,
+        LogF32,
+        SqrtF32,
+        RsqrtF32,
+        AbsF32,
+        NegF32,
+        ClampF32,
         ScaleF32,
+        SubF32,
+        DivF32,
+        MaxF32,
+        MinF32,
         RmsNormF32,
         FusedAddRmsNormF32,
         SoftmaxF32,
         GemvF32,
+        LayerNormBF16,
+        LayerNormF32,
+        GroupNormBF16,
+        GroupNormF32,
+        SoftmaxBF16,
+        ReduceBF16,
+        ReduceF32,
+        Transpose2D,
+        Permute,
+        CastTensor,
+        Concat,
+        Conv2dBF16,
+        Conv2dF32,
+        Conv1dBF16,
+        Conv1dF32,
+        ConvTranspose1dBF16,
+        ConvTranspose1dF32,
+        ConvTranspose2dBF16,
+        ConvTranspose2dF32,
+        Pool2dBF16,
+        Pool2dF32,
+        Resample2dBF16,
+        Resample2dF32,
+        GemmF16,
+        GemvF16,
+        RmsNormF16,
+        FusedAddRmsNormF16,
+        LayerNormF16,
+        SoftmaxF16,
+        RoPEF16,
+        SdpaDecodeF16,
+        ResidualAddF16,
+        MulF16,
+        BiasAddF16,
+        SiLUF16,
+        GELUF16,
+        GroupedGemmBF16,
+        GemvW8A16BF16,
+        GemmW8A16BF16,
+        GemmW8A8BF16,
         DynamicScaleStepF32,
         Tier3FusedCluster,
     };
@@ -219,6 +428,12 @@ private:
         TensorId in4;
         TensorId out;
         EpilogueKind epilogue = EpilogueKind::None;
+        ReduceOp reduce_op = ReduceOp::Sum;
+        PoolKind pool_kind = PoolKind::Max;
+        ResampleMode resample_mode = ResampleMode::Nearest;
+        ActKind act_kind = ActKind::None;
+        bool bflag0 = false;
+        bool bflag1 = false;
         float eps = 1e-5f;
         float param0 = 0.0f;
         float param1 = 0.0f;
@@ -229,11 +444,16 @@ private:
         int32_t iarg4 = 0;
         int32_t step_idx = 0;
         bool alive = true;
+        std::vector<TensorId> extra_ins;
+        std::vector<int32_t> iparams;
         std::shared_ptr<Tier3NodePayload> tier3;
     };
 
-    TensorId ensure_out_2d(TensorId out, int64_t rows, int64_t cols, DType dt);
     TensorId ensure_out_1d(TensorId out, int64_t n, DType dt);
+    TensorId ensure_out_2d(TensorId out, int64_t rows, int64_t cols, DType dt);
+    TensorId ensure_out_3d(TensorId out, int64_t d0, int64_t d1, int64_t d2, DType dt);
+    TensorId ensure_out_4d(TensorId out, int64_t d0, int64_t d1, int64_t d2, int64_t d3, DType dt);
+    TensorId ensure_out_like(TensorId out, const TensorView& like, DType dt);
 
     Context& ctx_;
     DeviceArena& arena_;

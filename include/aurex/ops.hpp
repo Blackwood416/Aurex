@@ -185,3 +185,10 @@ sycl::event launch_doorbell_pingpong(Context& ctx, DoorbellBlock* doorbell,
                                      uint32_t rounds, uint32_t max_spins);
 
 } // namespace aurex
+
+#include "aurex/ops_gemm_ext.hpp"
+#include "aurex/ops_norm_tensor.hpp"
+#include "aurex/ops_conv_pool.hpp"
+#include "aurex/ops_fp16.hpp"
+#include "aurex/ops_moe_quant.hpp"
+#include "aurex/ops_eltwise_ext.hpp"
