@@ -20,3 +20,4 @@ compile_commands.json
 HANDOFF.md
 __pycache__/
 *.pyc
+ops/out/

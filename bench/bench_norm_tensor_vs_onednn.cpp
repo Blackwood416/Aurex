@@ -1,41 +1,10 @@
-#include "aurex/aurex.hpp"
+#include "bench_audit_common.hpp"
 #include "aurex/ops_norm_tensor.hpp"
 
-#include <dnnl.hpp>
-#include <dnnl_sycl.hpp>
-
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <random>
-#include <string>
-#include <unordered_map>
-#include <vector>
-
 using namespace aurex;
+using namespace aurex::bench_audit;
 
 namespace {
-
-double now_us() {
-    using clock = std::chrono::steady_clock;
-    return std::chrono::duration<double, std::micro>(clock::now().time_since_epoch()).count();
-}
-
-template <typename Fn>
-double median_us(Fn&& fn, int warmup, int samples) {
-    for (int w = 0; w < warmup; ++w) fn();
-    std::vector<double> t;
-    t.reserve(samples);
-    for (int s = 0; s < samples; ++s) {
-        const double t0 = now_us();
-        fn();
-        t.push_back(now_us() - t0);
-    }
-    std::sort(t.begin(), t.end());
-    return t[t.size() / 2];
-}
 
 void fill_bf16(std::vector<bf16>& v, uint32_t seed, float lo = -1.0f, float hi = 1.0f) {
     std::mt19937 rng(seed);
@@ -63,114 +32,10 @@ void tile_copy_f32(Context& ctx, void* dst, const std::vector<float>& src, size_
     }
 }
 
-struct L0Batch {
-    ze_command_list_handle_t cl = nullptr;
-    std::string kernel_key;
-
-    ~L0Batch() {
-        if (cl) (void)zeCommandListDestroy(cl);
-    }
-
-    template <typename EmitterFn>
-    void record(Context& ctx, int reps, EmitterFn&& emitter) {
-        if (cl) {
-            (void)zeCommandListDestroy(cl);
-            cl = nullptr;
-        }
-        ze_command_list_desc_t desc{
-            ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
-        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &cl),
-                 "zeCommandListCreate(bench)");
-        for (int r = 0; r < reps; ++r) {
-            std::string k = emitter(cl);
-            if (r == 0) kernel_key = std::move(k);
-        }
-        ze_check(zeCommandListClose(cl), "zeCommandListClose(bench)");
-    }
-};
-
-struct RowSummary {
-    std::string category;
-    std::string name;
-    double onednn_us;
-    double aurex_us;
-    double gbs_onednn;
-    double gbs_aurex;
-    std::string aurex_path;
-    int verify_errs;
-};
-
-std::vector<RowSummary> g_results;
-const char* g_filter = nullptr;
-
-bool match_filter(const char* label) {
-    return !g_filter || std::strstr(label, g_filter) != nullptr;
-}
-
-void record_row(const std::string& cat, const std::string& name,
-                double onednn_us, double aurex_us, double bytes,
-                const std::string& path, int errs) {
-    const double gbs_dnn = bytes / (onednn_us * 1e3);
-    const double gbs_aur = bytes / (aurex_us * 1e3);
-    const double ratio = onednn_us / aurex_us;
-    const char* tag = (ratio >= 1.03) ? "WIN " : (ratio <= 0.97 ? "LOSE" : "TIE ");
-    std::printf("  %-28s | oneDNN %8.2f us (%6.1f GB/s) | Aurex %8.2f us (%6.1f GB/s) | %5.2fx [%s] err=%d | %s\n",
-                name.c_str(), onednn_us, gbs_dnn, aurex_us, gbs_aur,
-                ratio, tag, errs, path.c_str());
-    g_results.push_back({cat, name, onednn_us, aurex_us, gbs_dnn, gbs_aur, path, errs});
-}
-
-int verify_bf16_pair(Context& ctx, const void* dA, const void* dB, size_t n,
-                     float abs_tol = 3e-2f, float rel_tol = 3e-2f) {
-    const size_t chk = std::min<size_t>(n, 65536);
-    std::vector<bf16> ha(chk), hb(chk);
-    ctx.copy_sync(ha.data(), dA, chk * 2);
-    ctx.copy_sync(hb.data(), dB, chk * 2);
-    int errs = 0;
-    for (size_t i = 0; i < chk; ++i) {
-        const float a = static_cast<float>(ha[i]);
-        const float b = static_cast<float>(hb[i]);
-        if (!(std::abs(a - b) <= abs_tol + rel_tol * std::max(std::abs(a), std::abs(b))) ||
-            std::isnan(a) || std::isnan(b)) {
-            ++errs;
-        }
-    }
-    return errs;
-}
-
-int verify_f32_pair(Context& ctx, const void* dA, const void* dB, size_t n,
-                    float abs_tol = 2e-4f, float rel_tol = 2e-4f) {
-    const size_t chk = std::min<size_t>(n, 65536);
-    std::vector<float> ha(chk), hb(chk);
-    ctx.copy_sync(ha.data(), dA, chk * 4);
-    ctx.copy_sync(hb.data(), dB, chk * 4);
-    int errs = 0;
-    for (size_t i = 0; i < chk; ++i) {
-        const float a = ha[i], b = hb[i];
-        if (!(std::abs(a - b) <= abs_tol + rel_tol * std::max(std::abs(a), std::abs(b))) ||
-            std::isnan(a) || std::isnan(b)) {
-            ++errs;
-        }
-    }
-    return errs;
-}
-
-int verify_bytes_exact(Context& ctx, const void* dA, const void* dB, size_t nbytes) {
-    const size_t chk = std::min<size_t>(nbytes, 262144);
-    std::vector<uint8_t> ha(chk), hb(chk);
-    ctx.copy_sync(ha.data(), dA, chk);
-    ctx.copy_sync(hb.data(), dB, chk);
-    int errs = 0;
-    for (size_t i = 0; i < chk; ++i) {
-        if (ha[i] != hb[i]) ++errs;
-    }
-    return errs;
-}
-
 // =========================================================================
 // 1. LayerNorm (BF16 & F32) vs oneDNN layer_normalization_forward
 // =========================================================================
-void bench_layernorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, DeviceArena& arena) {
+void bench_layernorm(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [1] LayerNorm (BF16 & F32 vs oneDNN layer_normalization_forward) ===\n");
     struct Case { const char* label; int rows, cols, reps; bool is_bf16; };
     const Case cases[] = {
@@ -185,9 +50,11 @@ void bench_layernorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
     };
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t n = static_cast<size_t>(c.rows) * c.cols;
         const float eps = 1e-5f;
@@ -242,20 +109,14 @@ void bench_layernorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
                 {DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m},
                 {DNNL_ARG_SCALE, w_m}, {DNNL_ARG_SHIFT, b_m}, {DNNL_ARG_SCRATCHPAD, sp_m}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-                strm.wait();
-            }, 3, 10) / c.reps;
-
-            L0Batch batch;
-            batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+            auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+            std::string path;
+            auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_layernorm_bf16_l0(ctx, cl, dx, &dw, &db, do_aur, eps);
-            });
-            const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-
-            const int errs = verify_bf16_pair(ctx, do_aur.data, do_dnn.data, n);
+            }, path, false);
+            auto acc = verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 3e-2);
             const double bytes = (2.0 * n + 2.0 * c.cols) * 2.0;
-            record_row("LAYERNORM", c.label, t_dnn, t_aur, bytes, batch.kernel_key, errs);
+            rt.record("LAYERNORM", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
         } else {
             std::vector<float> hx(std::min<size_t>(n, 1 << 20)), hw(c.cols), hb(c.cols);
             fill_f32(hx, 21 + c.cols);
@@ -289,20 +150,14 @@ void bench_layernorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
                 {DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m},
                 {DNNL_ARG_SCALE, w_m}, {DNNL_ARG_SHIFT, b_m}, {DNNL_ARG_SCRATCHPAD, sp_m}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-                strm.wait();
-            }, 3, 10) / c.reps;
-
-            L0Batch batch;
-            batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+            auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+            std::string path;
+            auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_layernorm_f32_l0(ctx, cl, dx, &dw, &db, do_aur, eps);
-            });
-            const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-
-            const int errs = verify_f32_pair(ctx, do_aur.data, do_dnn.data, n);
+            }, path, false);
+            auto acc = verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 2e-4, 2e-4);
             const double bytes = (2.0 * n + 2.0 * c.cols) * 4.0;
-            record_row("LAYERNORM", c.label, t_dnn, t_aur, bytes, batch.kernel_key, errs);
+            rt.record("LAYERNORM", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
         }
     }
 }
@@ -310,7 +165,7 @@ void bench_layernorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
 // =========================================================================
 // 2. GroupNorm (BF16 & F32) vs oneDNN group_normalization_forward
 // =========================================================================
-void bench_groupnorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, DeviceArena& arena) {
+void bench_groupnorm(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [2] GroupNorm (BF16 & F32 vs oneDNN group_normalization_forward) ===\n");
     struct Case { const char* label; int N, C, H, W, G, reps; bool is_bf16; };
     const Case cases[] = {
@@ -323,9 +178,11 @@ void bench_groupnorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
     };
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t n = static_cast<size_t>(c.N) * c.C * c.H * c.W;
         const float eps = 1e-5f;
@@ -373,20 +230,14 @@ void bench_groupnorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
                 {DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m},
                 {DNNL_ARG_SCALE, w_m}, {DNNL_ARG_SHIFT, b_m}, {DNNL_ARG_SCRATCHPAD, sp_m}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-                strm.wait();
-            }, 3, 10) / c.reps;
-
-            L0Batch batch;
-            batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+            auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+            std::string path;
+            auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_groupnorm_bf16_l0(ctx, cl, dx, c.G, &dw, &db, do_aur, eps);
-            });
-            const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-
-            const int errs = verify_bf16_pair(ctx, do_aur.data, do_dnn.data, n);
+            }, path, false);
+            auto acc = verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 3e-2);
             const double bytes = 2.0 * n * 2.0;
-            record_row("GROUPNORM", c.label, t_dnn, t_aur, bytes, batch.kernel_key, errs);
+            rt.record("GROUPNORM", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
         } else {
             std::vector<float> hx(std::min<size_t>(n, 1 << 20)), hw(c.C), hb(c.C);
             fill_f32(hx, 41 + c.C);
@@ -420,20 +271,116 @@ void bench_groupnorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
                 {DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m},
                 {DNNL_ARG_SCALE, w_m}, {DNNL_ARG_SHIFT, b_m}, {DNNL_ARG_SCRATCHPAD, sp_m}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-                strm.wait();
-            }, 3, 10) / c.reps;
-
-            L0Batch batch;
-            batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+            auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+            std::string path;
+            auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_groupnorm_f32_l0(ctx, cl, dx, c.G, &dw, &db, do_aur, eps);
-            });
-            const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-
-            const int errs = verify_f32_pair(ctx, do_aur.data, do_dnn.data, n);
+            }, path, false);
+            auto acc = verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 2e-4, 2e-4);
             const double bytes = 2.0 * n * 4.0;
-            record_row("GROUPNORM", c.label, t_dnn, t_aur, bytes, batch.kernel_key, errs);
+            rt.record("GROUPNORM", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
+        }
+    }
+}
+
+// =========================================================================
+// 2b. GroupNorm Layout Control Experiment (nchw vs nhwc vs blocked vs any)
+// =========================================================================
+void bench_groupnorm_layout_control(AuditRuntime& rt, DeviceArena& arena) {
+    std::printf("\n=== [2b] GroupNorm Layout Control Experiment (4x256x56x56 G32: nchw vs nhwc vs blocked vs any) ===\n");
+    constexpr int N = 4, C = 256, H = 56, W = 56, G = 32, reps = 10;
+    constexpr size_t n = static_cast<size_t>(N) * C * H * W;
+    const float eps = 1e-5f;
+    const auto flags = dnnl::normalization_flags::use_scale | dnnl::normalization_flags::use_shift;
+    using dt = dnnl::memory::data_type;
+    using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
+
+    struct LayoutSpec { const char* name; tag src_tag; tag dst_tag; };
+    const LayoutSpec layouts[] = {
+        {"tag::nchw + dst::nchw",    tag::nchw,    tag::nchw},
+        {"tag::nhwc + dst::nhwc",    tag::nhwc,    tag::nhwc},
+        {"tag::any  + dst::any ",    tag::any,     tag::any},
+        {"tag::nchw + dst::any ",    tag::nchw,    tag::any},
+        {"tag::nhwc + dst::any ",    tag::nhwc,    tag::any},
+        {"tag::nChw16c + dst::any",  tag::aBcd16b, tag::any},
+        {"tag::nChw8c  + dst::any",  tag::aBcd8b,  tag::any},
+    };
+
+    for (bool is_bf16 : {true, false}) {
+        arena.reset();
+        const char* dt_str = is_bf16 ? "BF16" : "F32 ";
+        const size_t eb = is_bf16 ? 2 : 4;
+        void* d_x = arena.allocate(n * eb);
+        void* d_o_aur = arena.allocate(n * eb);
+        void* d_o_dnn = arena.allocate(n * eb);
+        void* d_w = arena.allocate(static_cast<size_t>(C) * 4);
+        void* d_b = arena.allocate(static_cast<size_t>(C) * 4);
+
+        auto dx_tv = TensorView::make_4d(d_x, N, C, H, W, is_bf16 ? DType::BF16 : DType::F32);
+        auto do_tv = TensorView::make_4d(d_o_aur, N, C, H, W, is_bf16 ? DType::BF16 : DType::F32);
+        TensorView dw_tv = TensorView::make_1d(arena.allocate(static_cast<size_t>(C) * eb), C, dx_tv.dtype);
+        TensorView db_tv = TensorView::make_1d(arena.allocate(static_cast<size_t>(C) * eb), C, dx_tv.dtype);
+
+        std::vector<float> hwf(C, 1.0f), hbf(C, 0.0f);
+        ctx.copy_sync(d_w, hwf.data(), C * 4);
+        ctx.copy_sync(d_b, hbf.data(), C * 4);
+
+        if (is_bf16) {
+            std::vector<bf16> hx(std::min<size_t>(n, 1 << 20));
+            fill_bf16(hx, 31 + C);
+            tile_copy_bf16(ctx, d_x, hx, n);
+            std::vector<bf16> hwb(C, bf16(1.0f)), hbb(C, bf16(0.0f));
+            ctx.copy_sync(dw_tv.data, hwb.data(), dw_tv.nbytes());
+            ctx.copy_sync(db_tv.data, hbb.data(), db_tv.nbytes());
+        } else {
+            std::vector<float> hx(std::min<size_t>(n, 1 << 20));
+            fill_f32(hx, 41 + C);
+            tile_copy_f32(ctx, d_x, hx, n);
+            ctx.copy_sync(dw_tv.data, hwf.data(), dw_tv.nbytes());
+            ctx.copy_sync(db_tv.data, hbf.data(), db_tv.nbytes());
+        }
+
+        std::string aur_path;
+        auto t_aur = rt.measure_aur_l0(reps, [&](ze_command_list_handle_t cl) {
+            return is_bf16 ? detail::append_groupnorm_bf16_l0(ctx, cl, dx_tv, G, &dw_tv, &db_tv, do_tv, eps)
+                           : detail::append_groupnorm_f32_l0(ctx, cl, dx_tv, G, &dw_tv, &db_tv, do_tv, eps);
+        }, aur_path, false);
+        std::printf("  [GN_CTRL %s Aurex %s] A=%7.2f us | B=%7.2f us | C=%7.2f us | path=%s\n",
+                    dt_str, "nchw", t_aur.a_us, t_aur.b_us, t_aur.c_us, aur_path.c_str());
+
+        for (const auto& ls : layouts) {
+            try {
+                auto src_md = dnnl::memory::desc({N, C, H, W}, is_bf16 ? dt::bf16 : dt::f32, ls.src_tag);
+                auto dst_md = dnnl::memory::desc({N, C, H, W}, is_bf16 ? dt::bf16 : dt::f32, ls.dst_tag);
+                auto ss_md = dnnl::memory::desc({C}, dt::f32, tag::a);
+                dnnl::primitive_attr attr;
+                attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+                dnnl::group_normalization_forward::primitive_desc pd(
+                    eng, dnnl::prop_kind::forward_inference, src_md, dst_md, G, eps, flags, attr);
+                dnnl::group_normalization_forward prim(pd);
+                auto sp_md = pd.scratchpad_desc();
+                void* sp_ptr = sp_md.get_size() > 0 ? arena.allocate(sp_md.get_size(), 256) : nullptr;
+                auto src_m = dnnl::sycl_interop::make_memory(pd.src_desc(), eng, dnnl::sycl_interop::memory_kind::usm, d_x);
+                auto dst_m = dnnl::sycl_interop::make_memory(pd.dst_desc(), eng, dnnl::sycl_interop::memory_kind::usm, d_o_dnn);
+                auto w_m = dnnl::sycl_interop::make_memory(ss_md, eng, dnnl::sycl_interop::memory_kind::usm, d_w);
+                auto b_m = dnnl::sycl_interop::make_memory(ss_md, eng, dnnl::sycl_interop::memory_kind::usm, d_b);
+                auto sp_m = dnnl::sycl_interop::make_memory(sp_md, eng, dnnl::sycl_interop::memory_kind::usm, sp_ptr);
+                std::unordered_map<int, dnnl::memory> args = {
+                    {DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m},
+                    {DNNL_ARG_SCALE, w_m}, {DNNL_ARG_SHIFT, b_m}, {DNNL_ARG_SCRATCHPAD, sp_m}};
+                auto t_dnn = rt.measure_dnn_prim(reps, prim, args);
+                const std::string impl = pd.impl_info_str();
+                std::printf("  [GN_CTRL %s %-24s] A: dnn %8.2f (aur ratio %6.2fx) | B: dnn %8.2f (%6.2fx) | C: dnn %8.2f (%6.2fx) | impl=%s%s\n",
+                            dt_str, ls.name,
+                            t_dnn.a_us, t_dnn.a_us / t_aur.a_us,
+                            t_dnn.b_us, t_dnn.b_us / t_aur.b_us,
+                            t_dnn.c_us, t_dnn.c_us / t_aur.c_us,
+                            impl.c_str(), is_ref_impl(impl) ? " [REF]" : "");
+            } catch (const std::exception& ex) {
+                std::printf("  [GN_CTRL %s %-24s] UNSUPPORTED (%s)\n", dt_str, ls.name, ex.what());
+            }
         }
     }
 }
@@ -441,7 +388,7 @@ void bench_groupnorm(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
 // =========================================================================
 // 3. BF16 Softmax vs oneDNN softmax_forward (BF16)
 // =========================================================================
-void bench_softmax_bf16(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, DeviceArena& arena) {
+void bench_softmax_bf16(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [3] BF16 Softmax (vs oneDNN softmax_forward BF16) ===\n");
     struct Case { const char* label; int rows, cols, reps; };
     const Case cases[] = {
@@ -454,9 +401,11 @@ void bench_softmax_bf16(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
     };
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t n = static_cast<size_t>(c.rows) * c.cols;
         std::vector<bf16> hx(std::min<size_t>(n, 1 << 20));
@@ -473,28 +422,23 @@ void bench_softmax_bf16(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
         dnnl::softmax_forward prim(pd);
         auto src_m = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, dx.data);
         auto dst_m = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
+        std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m}};
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, {{DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m}});
-            strm.wait();
-        }, 3, 10) / c.reps;
-
-        L0Batch batch;
-        batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_softmax_bf16_l0(ctx, cl, dx, do_aur);
-        });
-        const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-
-        const int errs = verify_bf16_pair(ctx, do_aur.data, do_dnn.data, n, 2e-2f, 2e-2f);
+        }, path, false);
+        auto acc = verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 2e-2, 2e-2);
         const double bytes = 2.0 * n * 2.0;
-        record_row("SOFTMAX_BF16", c.label, t_dnn, t_aur, bytes, batch.kernel_key, errs);
+        rt.record("SOFTMAX_BF16", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
     }
 }
 
 // =========================================================================
 // 4. Generic Reduction vs oneDNN reduction
 // =========================================================================
-void bench_reduction(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, DeviceArena& arena) {
+void bench_reduction(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [4] Reduction (Sum/Mean/Max vs oneDNN reduction) ===\n");
     struct Case {
         const char* label;
@@ -515,9 +459,11 @@ void bench_reduction(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
     };
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const int ndim = static_cast<int>(c.shape.size());
         size_t n_in = 1;
@@ -567,34 +513,31 @@ void bench_reduction(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Device
         auto src_m = dnnl::sycl_interop::make_memory(src_md, eng, dnnl::sycl_interop::memory_kind::usm, din.data);
         auto dst_m = dnnl::sycl_interop::make_memory(dst_md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
         auto sp_m = dnnl::sycl_interop::make_memory(sp_md, eng, dnnl::sycl_interop::memory_kind::usm, sp_ptr);
+        std::unordered_map<int, dnnl::memory> args = {
+            {DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m}, {DNNL_ARG_SCRATCHPAD, sp_m}};
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r)
-                prim.execute(strm, {{DNNL_ARG_SRC, src_m}, {DNNL_ARG_DST, dst_m}, {DNNL_ARG_SCRATCHPAD, sp_m}});
-            strm.wait();
-        }, 3, 10) / c.reps;
-
-        L0Batch batch;
-        batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return c.is_bf16 ? detail::append_reduce_bf16_l0(ctx, cl, din, do_aur, c.axis, c.op)
                              : detail::append_reduce_f32_l0(ctx, cl, din, do_aur, c.axis, c.op);
-        });
-        const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-
-        const int errs = c.is_bf16 ? verify_bf16_pair(ctx, do_aur.data, do_dnn.data, n_out, 5e-2f, 3e-2f)
-                                   : verify_f32_pair(ctx, do_aur.data, do_dnn.data, n_out, 1e-3f, 5e-4f);
+        }, path, false);
+        auto acc = c.is_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n_out, 5e-2, 3e-2)
+                             : verify_full_f32(ctx, do_aur.data, do_dnn.data, n_out, 1e-3, 5e-4);
         const double bytes = static_cast<double>(n_in + n_out) * static_cast<double>(eb);
-        record_row("REDUCTION", c.label, t_dnn, t_aur, bytes, batch.kernel_key, errs);
+        rt.record("REDUCTION", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
     }
 }
 
 // =========================================================================
 // 5. Transpose / Permute / Cast vs oneDNN reorder
 // =========================================================================
-void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, DeviceArena& arena) {
+void bench_reorder_glue(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [5] Transpose 2D / Permute / Cast (vs oneDNN reorder) ===\n");
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     // 5a. 2D Transpose
     {
@@ -604,7 +547,7 @@ void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
             {"TR2D_F32  4096x4096",    4096, 4096, 10, false},
         };
         for (const auto& c : cases) {
-            if (!match_filter(c.label)) continue;
+            if (!rt.cfg.match_filter(c.label)) continue;
             arena.reset();
             const size_t n = static_cast<size_t>(c.M) * c.N;
             const size_t eb = c.is_bf16 ? 2 : 4;
@@ -622,19 +565,15 @@ void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
             dnnl::reorder prim(pd);
             auto src_m = dnnl::sycl_interop::make_memory(src_md, eng, dnnl::sycl_interop::memory_kind::usm, din.data);
             auto dst_m = dnnl::sycl_interop::make_memory(dst_md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
+            std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_FROM, src_m}, {DNNL_ARG_TO, dst_m}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < c.reps; ++r) prim.execute(strm, src_m, dst_m);
-                strm.wait();
-            }, 3, 10) / c.reps;
-
-            L0Batch batch;
-            batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+            auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+            std::string path;
+            auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_transpose_2d_l0(ctx, cl, din, do_aur);
-            });
-            const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-            const int errs = verify_bytes_exact(ctx, do_aur.data, do_dnn.data, n * eb);
-            record_row("TRANSPOSE_2D", c.label, t_dnn, t_aur, 2.0 * n * eb, batch.kernel_key, errs);
+            }, path, false);
+            auto acc = verify_full_bytes(ctx, do_aur.data, do_dnn.data, n * eb);
+            rt.record("TRANSPOSE_2D", c.label, t_dnn, t_aur, 2.0 * n * eb, "GB/s", pd.impl_info_str(), path, acc);
         }
     }
 
@@ -656,7 +595,7 @@ void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
             {"BSHD->BHSD 8x1024x32x128 B16", {8, 1024, 32, 128},{0, 2, 1, 3}, tag::abcd, tag::acbd, 10, true},
         };
         for (const auto& c : cases) {
-            if (!match_filter(c.label)) continue;
+            if (!rt.cfg.match_filter(c.label)) continue;
             arena.reset();
             const size_t n = static_cast<size_t>(c.in_sh[0] * c.in_sh[1] * c.in_sh[2] * c.in_sh[3]);
             const size_t eb = c.is_bf16 ? 2 : 4;
@@ -671,7 +610,6 @@ void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
             if (c.is_bf16) { std::vector<bf16> h(1 << 20); fill_bf16(h, 73); tile_copy_bf16(ctx, din.data, h, n); }
             else { std::vector<float> h(1 << 20); fill_f32(h, 74); tile_copy_f32(ctx, din.data, h, n); }
 
-            // Logical dims for oneDNN (nchw logical order = {N, C, H, W})
             dnnl::memory::dims logical_dims = (c.src_tag == tag::nhwc)
                 ? dnnl::memory::dims{c.in_sh[0], c.in_sh[3], c.in_sh[1], c.in_sh[2]}
                 : dnnl::memory::dims{c.in_sh[0], c.in_sh[1], c.in_sh[2], c.in_sh[3]};
@@ -681,19 +619,15 @@ void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
             dnnl::reorder prim(pd);
             auto src_m = dnnl::sycl_interop::make_memory(src_md, eng, dnnl::sycl_interop::memory_kind::usm, din.data);
             auto dst_m = dnnl::sycl_interop::make_memory(dst_md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
+            std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_FROM, src_m}, {DNNL_ARG_TO, dst_m}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < c.reps; ++r) prim.execute(strm, src_m, dst_m);
-                strm.wait();
-            }, 3, 10) / c.reps;
-
-            L0Batch batch;
-            batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+            auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+            std::string path;
+            auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_permute_l0(ctx, cl, din, do_aur, c.perm);
-            });
-            const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-            const int errs = verify_bytes_exact(ctx, do_aur.data, do_dnn.data, n * eb);
-            record_row("PERMUTE", c.label, t_dnn, t_aur, 2.0 * n * eb, batch.kernel_key, errs);
+            }, path, false);
+            auto acc = verify_full_bytes(ctx, do_aur.data, do_dnn.data, n * eb);
+            rt.record("PERMUTE", c.label, t_dnn, t_aur, 2.0 * n * eb, "GB/s", pd.impl_info_str(), path, acc);
         }
     }
 
@@ -705,7 +639,7 @@ void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
             {"CAST BF16->F32 (16M)",  16LL * 1024 * 1024, 15, false},
         };
         for (const auto& c : cases) {
-            if (!match_filter(c.label)) continue;
+            if (!rt.cfg.match_filter(c.label)) continue;
             arena.reset();
             const size_t n = static_cast<size_t>(c.n);
             const DType src_adt = c.f32_to_bf16 ? DType::F32 : DType::BF16;
@@ -724,22 +658,17 @@ void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
             dnnl::reorder prim(pd);
             auto src_m = dnnl::sycl_interop::make_memory(src_md, eng, dnnl::sycl_interop::memory_kind::usm, din.data);
             auto dst_m = dnnl::sycl_interop::make_memory(dst_md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
+            std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_FROM, src_m}, {DNNL_ARG_TO, dst_m}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < c.reps; ++r) prim.execute(strm, src_m, dst_m);
-                strm.wait();
-            }, 3, 10) / c.reps;
-
-            L0Batch batch;
-            batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+            auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+            std::string path;
+            auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_cast_tensor_l0(ctx, cl, din, do_aur);
-            });
-            const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-
-            const int errs = c.f32_to_bf16 ? verify_bf16_pair(ctx, do_aur.data, do_dnn.data, n, 1e-3f, 1e-2f)
-                                           : verify_f32_pair(ctx, do_aur.data, do_dnn.data, n, 1e-6f, 1e-6f);
+            }, path, false);
+            auto acc = c.f32_to_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 1e-3, 1e-2)
+                                     : verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 1e-6, 1e-6);
             const double bytes = static_cast<double>(n) * (dtype_size(src_adt) + dtype_size(dst_adt));
-            record_row("CAST", c.label, t_dnn, t_aur, bytes, batch.kernel_key, errs);
+            rt.record("CAST", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
         }
     }
 }
@@ -747,7 +676,7 @@ void bench_reorder_glue(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, Dev
 // =========================================================================
 // 6. Concat vs oneDNN concat
 // =========================================================================
-void bench_concat(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, DeviceArena& arena) {
+void bench_concat(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [6] Concat (vs oneDNN concat) ===\n");
     struct Case {
         const char* label;
@@ -765,9 +694,11 @@ void bench_concat(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, DeviceAre
     };
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const int ndim = static_cast<int>(c.base_shape.size());
         const size_t eb = c.is_bf16 ? 2 : 4;
@@ -823,77 +754,51 @@ void bench_concat(Context& ctx, dnnl::engine& eng, dnnl::stream& strm, DeviceAre
             args[DNNL_ARG_MULTIPLE_SRC + k] = src_mems[k];
         }
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-            strm.wait();
-        }, 3, 10) / c.reps;
-
-        L0Batch batch;
-        batch.record(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_concat_l0(ctx, cl, ins, do_aur, c.axis);
-        });
-        const double t_aur = median_us([&]() { ctx.execute_command_list(batch.cl, true); }, 3, 10) / c.reps;
-
-        const int errs = verify_bytes_exact(ctx, do_aur.data, do_dnn.data, out_num * eb);
-        record_row("CONCAT", c.label, t_dnn, t_aur, 2.0 * out_num * eb, batch.kernel_key, errs);
+        }, path, false);
+        auto acc = verify_full_bytes(ctx, do_aur.data, do_dnn.data, out_num * eb);
+        rt.record("CONCAT", c.label, t_dnn, t_aur, 2.0 * out_num * eb, "GB/s", pd.impl_info_str(), path, acc);
     }
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
-            g_filter = argv[++i];
-        }
-    }
+    AuditConfig cfg;
+    cfg.parse_cli(argc, argv);
     try {
         Context ctx;
         const auto& info = ctx.device_info();
         const auto* ver = dnnl_version();
+        AuditRuntime rt(ctx, cfg);
+
         std::printf("====================================================================================================\n");
         std::printf("  Aurex Module-2 (Norm/Softmax/Reduce/TensorGlue) vs Intel oneDNN %d.%d.%d (Intel Arc A770)\n",
                     ver->major, ver->minor, ver->patch);
-        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u\n",
-                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal);
+        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u | TimerHz=%llu\n",
+                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal,
+                    static_cast<unsigned long long>(info.timer_resolution_hz));
         std::printf("====================================================================================================\n");
 
-        dnnl::engine eng = dnnl::sycl_interop::make_engine(ctx.sycl_device(), ctx.sycl_context());
-        dnnl::stream strm = dnnl::sycl_interop::make_stream(eng, ctx.sycl_queue());
         DeviceArena arena(ctx, 512 * 1024 * 1024);
 
-        bench_layernorm(ctx, eng, strm, arena);
-        bench_groupnorm(ctx, eng, strm, arena);
-        bench_softmax_bf16(ctx, eng, strm, arena);
-        bench_reduction(ctx, eng, strm, arena);
-        bench_reorder_glue(ctx, eng, strm, arena);
-        bench_concat(ctx, eng, strm, arena);
+        bench_layernorm(rt, arena);
+        bench_groupnorm(rt, arena);
+        if (!cfg.filter || std::strstr("GN_CTRL", cfg.filter)) {
+            bench_groupnorm_layout_control(rt, arena);
+        }
+        bench_softmax_bf16(rt, arena);
+        bench_reduction(rt, arena);
+        bench_reorder_glue(rt, arena);
+        bench_concat(rt, arena);
 
-        int wins = 0, ties = 0, losses = 0, total_errs = 0;
-        for (const auto& r : g_results) {
-            const double ratio = r.onednn_us / r.aurex_us;
-            if (ratio >= 1.03) ++wins;
-            else if (ratio <= 0.97) ++losses;
-            else ++ties;
-            total_errs += r.verify_errs;
-        }
-        std::printf("\n====================================================================================================\n");
-        std::printf("  SCOREBOARD: %d WIN | %d TIE | %d LOSE (total=%zu cases, cross-check errors=%d)\n",
-                    wins, ties, losses, g_results.size(), total_errs);
-        if (losses > 0) {
-            std::printf("  GAPS TO CLOSE:\n");
-            for (const auto& r : g_results) {
-                if (r.onednn_us / r.aurex_us <= 0.97) {
-                    std::printf("    - [%s] %-28s : oneDNN %.2f us vs Aurex %.2f us (%.2fx) via %s\n",
-                                r.category.c_str(), r.name.c_str(), r.onednn_us, r.aurex_us,
-                                r.onednn_us / r.aurex_us, r.aurex_path.c_str());
-                }
-            }
-        }
-        std::printf("====================================================================================================\n");
+        const int rc = rt.print_scoreboard();
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();
-        return total_errs == 0 ? 0 : 1;
+        return rc;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
         return 1;

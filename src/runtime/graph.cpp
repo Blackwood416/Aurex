@@ -1425,7 +1425,8 @@ TensorView GraphBuilder::resolved_tensor(TensorId id) const {
     return tensors_.at(id.id).view;
 }
 
-ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit) {
+ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
+                                        uint64_t* dev_ts_pair) {
     const double t0 = steady_now_us();
 
     GraphStats stats;
@@ -2113,6 +2114,15 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
     ze_check(zeCommandListCreate(ctx_.ze_context(), ctx_.ze_device(),
                                  &cl_desc, &exec.cmd_list_),
              "zeCommandListCreate(GraphBuilder)");
+    if (dev_ts_pair) {
+        ze_check(zeCommandListAppendBarrier(exec.cmd_list_, nullptr, 0, nullptr),
+                 "zeCommandListAppendBarrier(ts0)");
+        ze_check(zeCommandListAppendWriteGlobalTimestamp(
+                     exec.cmd_list_, dev_ts_pair, nullptr, 0, nullptr),
+                 "zeCommandListAppendWriteGlobalTimestamp(start)");
+        ze_check(zeCommandListAppendBarrier(exec.cmd_list_, nullptr, 0, nullptr),
+                 "zeCommandListAppendBarrier(ts1)");
+    }
 
     for (size_t k = 0; k < alive_indices.size(); ++k) {
         const auto& op = ops_[alive_indices[k]];
@@ -2612,6 +2622,13 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit)
         }
     }
 
+    if (dev_ts_pair) {
+        ze_check(zeCommandListAppendBarrier(exec.cmd_list_, nullptr, 0, nullptr),
+                 "zeCommandListAppendBarrier(ts2)");
+        ze_check(zeCommandListAppendWriteGlobalTimestamp(
+                     exec.cmd_list_, dev_ts_pair + 1, nullptr, 0, nullptr),
+                 "zeCommandListAppendWriteGlobalTimestamp(end)");
+    }
     ze_check(zeCommandListClose(exec.cmd_list_), "zeCommandListClose");
     stats.lowered_kernels = alive_indices.size();
     stats.compile_us = steady_now_us() - t0;

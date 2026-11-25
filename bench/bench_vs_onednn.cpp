@@ -1,40 +1,9 @@
-#include "aurex/aurex.hpp"
-
-#include <dnnl.hpp>
-#include <dnnl_sycl.hpp>
-
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <iomanip>
-#include <random>
-#include <string>
-#include <vector>
+#include "bench_audit_common.hpp"
 
 using namespace aurex;
+using namespace aurex::bench_audit;
 
 namespace {
-
-double now_us() {
-    using clock = std::chrono::steady_clock;
-    return std::chrono::duration<double, std::micro>(clock::now().time_since_epoch()).count();
-}
-
-template <typename Fn>
-double median_us(Fn&& fn, int warmup, int samples) {
-    for (int w = 0; w < warmup; ++w) fn();
-    std::vector<double> t;
-    t.reserve(samples);
-    for (int s = 0; s < samples; ++s) {
-        const double t0 = now_us();
-        fn();
-        t.push_back(now_us() - t0);
-    }
-    std::sort(t.begin(), t.end());
-    return t[t.size() / 2];
-}
 
 void fill_bf16(std::vector<bf16>& v, uint32_t seed) {
     std::mt19937 rng(seed);
@@ -54,121 +23,36 @@ void fill_i8(std::vector<int8_t>& v, uint32_t seed) {
     for (auto& x : v) x = static_cast<int8_t>(d(rng));
 }
 
-struct RowSummary {
-    std::string category;
-    std::string name;
-    double onednn_us;
-    double aurex_us;
-    double metric_onednn;
-    double metric_aurex;
-    std::string unit;
-    std::string aurex_path;
-    int verify_errs;
-};
-
-std::vector<RowSummary> g_results;
-const char* g_case_filter = nullptr;
-int g_sample_mult = 1;
-
-bool match_filter(const char* label) {
-    return !g_case_filter || std::strstr(label, g_case_filter) != nullptr;
-}
-
-void record_row(const std::string& cat, const std::string& name,
-                double onednn_us, double aurex_us,
-                double work_units, const std::string& unit,
-                const std::string& aurex_path, int errs) {
-    const double m_dnn = (unit == "TFLOPS" || unit == "TOPS")
-                             ? (work_units / (onednn_us * 1e6))
-                             : (work_units / (onednn_us * 1e3));
-    const double m_aur = (unit == "TFLOPS" || unit == "TOPS")
-                             ? (work_units / (aurex_us * 1e6))
-                             : (work_units / (aurex_us * 1e3));
-    const double ratio = onednn_us / aurex_us;
-    const char* tag = (ratio >= 1.03) ? "WIN " : (ratio <= 0.97 ? "LOSE" : "TIE ");
-    std::printf("  %-26s | oneDNN %8.2f us (%6.2f %s) | Aurex %8.2f us (%6.2f %s) | %5.2fx [%s] err=%d | %s\n",
-                name.c_str(), onednn_us, m_dnn, unit.c_str(),
-                aurex_us, m_aur, unit.c_str(), ratio, tag, errs, aurex_path.c_str());
-    g_results.push_back({cat, name, onednn_us, aurex_us, m_dnn, m_aur, unit, aurex_path, errs});
-}
-
-// Verify bf16 GPU outputs match each other within bf16 dot tolerance.
-int verify_bf16_pair(Context& ctx, const TensorView& dA, const TensorView& dB, size_t n) {
-    const size_t check_n = std::min<size_t>(n, 65536);
-    std::vector<bf16> ha(check_n), hb(check_n);
-    ctx.copy_sync(ha.data(), dA.data, check_n * sizeof(bf16));
-    ctx.copy_sync(hb.data(), dB.data, check_n * sizeof(bf16));
-    int errs = 0;
-    for (size_t i = 0; i < check_n; ++i) {
-        const float a = static_cast<float>(ha[i]);
-        const float b = static_cast<float>(hb[i]);
-        const float diff = std::abs(a - b);
-        const float tol = 4e-2f + 3e-2f * std::max(std::abs(a), std::abs(b));
-        if (!(diff <= tol) || std::isnan(a) || std::isnan(b)) ++errs;
-    }
-    return errs;
-}
-
-int verify_i32_pair(Context& ctx, const TensorView& dA, const TensorView& dB, size_t n) {
-    const size_t check_n = std::min<size_t>(n, 65536);
-    std::vector<int32_t> ha(check_n), hb(check_n);
-    ctx.copy_sync(ha.data(), dA.data, check_n * sizeof(int32_t));
-    ctx.copy_sync(hb.data(), dB.data, check_n * sizeof(int32_t));
-    int errs = 0;
-    for (size_t i = 0; i < check_n; ++i) {
-        if (ha[i] != hb[i]) ++errs;
-    }
-    return errs;
-}
-
-int verify_f32_pair(Context& ctx, const TensorView& dA, const TensorView& dB, size_t n) {
-    const size_t check_n = std::min<size_t>(n, 65536);
-    std::vector<float> ha(check_n), hb(check_n);
-    ctx.copy_sync(ha.data(), dA.data, check_n * sizeof(float));
-    ctx.copy_sync(hb.data(), dB.data, check_n * sizeof(float));
-    int errs = 0;
-    for (size_t i = 0; i < check_n; ++i) {
-        const float a = ha[i], b = hb[i];
-        if (!(std::abs(a - b) <= 2e-4f + 2e-4f * std::abs(b)) || std::isnan(a)) ++errs;
-    }
-    return errs;
-}
-
 // =========================================================================
 // 1. BF16 GEMM Sweep (RowMajor zero-prepack + Epilogues)
 // =========================================================================
-void bench_bf16_gemm_sweep(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                           DeviceArena& arena, DeviceArena& work) {
-    std::printf("\n=== [1] BF16 GEMM (RowMajor Zero-Prepack, Steady-State Batched) ===\n");
+void bench_bf16_gemm_sweep(AuditRuntime& rt, DeviceArena& arena, DeviceArena& work) {
+    std::printf("\n=== [1] BF16 GEMM (RowMajor Zero-Prepack, Mode A/B/C) ===\n");
     struct Case { const char* label; int M, N, K; int reps; EpilogueKind epi; };
     const Case cases[] = {
-        // Narrow M (LLM short prefill)
         {"32x2560x2560 (narrow)",   32,  2560, 2560, 10, EpilogueKind::None},
         {"64x4096x4096 (narrow)",   64,  4096, 4096, 10, EpilogueKind::None},
         {"128x2560x2560 (narrow)", 128,  2560, 2560, 10, EpilogueKind::None},
-        // Mainstream LLM non-192-aligned
         {"512x2560x2560 (Qwen4)",  512,  2560, 2560, 10, EpilogueKind::None},
         {"512x4096x4096 (Llama)",  512,  4096, 4096,  6, EpilogueKind::None},
         {"1024x4096x4096 (LLM)",  1024,  4096, 4096,  5, EpilogueKind::None},
-        // S1 & 192-aligned
         {"1024x1536x512 (S1)",    1024,  1536,  512, 20, EpilogueKind::None},
         {"1024x3072x1024 (FFN)",  1024,  3072, 1024, 10, EpilogueKind::None},
-        // S2 & Wide grids
         {"2048x2304x512 (S2)",    2048,  2304,  512, 10, EpilogueKind::None},
         {"2048x4096x2048 (wide)", 2048,  4096, 2048,  5, EpilogueKind::None},
         {"4096x4096x4096 (XL)",   4096,  4096, 4096,  3, EpilogueKind::None},
-        // Wide vocab LM head & odd shapes
         {"128x32768x2560 (LMHd)",  128, 32768, 2560,  5, EpilogueKind::None},
         {"137x1024x1024 (oddM)",   137,  1024, 1024, 10, EpilogueKind::None},
         {"300x2560x1024 (oddM2)",  300,  2560, 1024, 10, EpilogueKind::None},
-        // Epilogues vs oneDNN post_ops
         {"1024x1536x512+BiSiLU",  1024,  1536,  512, 20, EpilogueKind::BiasSiLU},
         {"512x4096x4096+BiSiLU",   512,  4096, 4096,  6, EpilogueKind::BiasSiLU},
         {"2048x2304x512+BiRes",   2048,  2304,  512, 10, EpilogueKind::BiasResidualAdd},
     };
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t nA = static_cast<size_t>(c.M) * c.K;
         const size_t nB = static_cast<size_t>(c.K) * c.N;
@@ -185,7 +69,6 @@ void bench_bf16_gemm_sweep(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
         auto dBias = TensorView::make_1d(arena.allocate(static_cast<size_t>(c.N) * 2), c.N, DType::BF16);
         auto dRes = TensorView::make_2d(arena.allocate(nC * 2), c.M, c.N, DType::BF16);
 
-        // Tile-fill device buffers quickly so values are valid non-zero bf16 (no NaN/denorms).
         for (size_t off = 0; off < nA; off += hA.size()) {
             const size_t chunk = std::min(hA.size(), nA - off);
             ctx.copy_sync(static_cast<bf16*>(dA.data) + off, hA.data(), chunk * 2);
@@ -206,7 +89,6 @@ void bench_bf16_gemm_sweep(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             }
         }
 
-        // --- oneDNN matmul (format_tag::ab = RowMajor zero-prepack) ---
         using dt = dnnl::memory::data_type;
         using tag = dnnl::memory::format_tag;
         auto a_md = dnnl::memory::desc({c.M, c.K}, dt::bf16, tag::ab);
@@ -249,36 +131,26 @@ void bench_bf16_gemm_sweep(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             args[DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1] = res_mem;
         }
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-            strm.wait();
-        }, 3, 10 * g_sample_mult) / c.reps;
-
-        // --- Aurex (Native L0 Regular Command List, batched c.reps) ---
-        work.reset();
-        GraphBuilder gb(ctx, work);
-        auto tA = gb.bind_external(dA), tB = gb.bind_external(dB), tC = gb.bind_external(dC_aur);
-        auto tBi = gb.bind_external(dBias), tRe = gb.bind_external(dRes);
-        for (int r = 0; r < c.reps; ++r) {
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_graph(work, c.reps, [&](GraphBuilder& gb) {
+            auto tA = gb.bind_external(dA), tB = gb.bind_external(dB), tC = gb.bind_external(dC_aur);
+            auto tBi = gb.bind_external(dBias), tRe = gb.bind_external(dRes);
             gb.gemm_bf16(tA, tB, tC, c.epi,
                          (c.epi != EpilogueKind::None) ? tBi : TensorId{},
                          (c.epi == EpilogueKind::BiasResidualAdd) ? tRe : TensorId{});
-        }
-        ExecutableGraph ex = gb.compile(true);
-        const double t_aur = median_us([&]() { ex.replay(true); }, 3, 10 * g_sample_mult) / c.reps;
+        }, path);
 
-        const int errs = verify_bf16_pair(ctx, dC_aur, dC_dnn, nC);
+        auto acc = verify_full_bf16(ctx, dC_aur.data, dC_dnn.data, nC);
         const double flops = 2.0 * c.M * c.N * c.K;
-        record_row("BF16_GEMM", c.label, t_dnn, t_aur, flops, "TFLOPS",
-                   ex.stats().lowered_plan.empty() ? "" : ex.stats().lowered_plan[0], errs);
+        rt.record("BF16_GEMM", c.label, t_dnn, t_aur, flops, "TFLOPS", pd.impl_info_str(), path, acc);
     }
 }
 
 // =========================================================================
 // 2. BF16 Prepacked GEMM (Btile192 vs oneDNN format_tag::any prepacked)
 // =========================================================================
-void bench_bf16_prepacked(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                          DeviceArena& arena, DeviceArena& work) {
+void bench_bf16_prepacked(AuditRuntime& rt, DeviceArena& arena, DeviceArena& work) {
     std::printf("\n=== [2] BF16 Prepacked GEMM (Aurex Btile192 vs oneDNN format_tag::any) ===\n");
     struct Case { const char* label; int M, N, K; int reps; };
     const Case cases[] = {
@@ -287,8 +159,12 @@ void bench_bf16_prepacked(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
         {"2048x2304x512 (S2 pack)",  2048, 2304,  512, 10},
         {"2048x3072x2048 (W pack)",  2048, 3072, 2048,  5},
     };
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
+    auto& strm = rt.strm;
+
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t nA = static_cast<size_t>(c.M) * c.K;
         const size_t nB = static_cast<size_t>(c.K) * c.N;
@@ -335,29 +211,23 @@ void bench_bf16_prepacked(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             {DNNL_ARG_SRC, a_mem}, {DNNL_ARG_WEIGHTS, b_opt_mem},
             {DNNL_ARG_DST, c_mem}, {DNNL_ARG_SCRATCHPAD, sp_mem}};
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-            strm.wait();
-        }, 3, 10) / c.reps;
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_graph(work, c.reps, [&](GraphBuilder& gb) {
+            auto tA = gb.bind_external(dA), tBp = gb.bind_external(dBp), tC = gb.bind_external(dC_aur);
+            gb.gemm_bf16(tA, tBp, tC);
+        }, path);
 
-        work.reset();
-        GraphBuilder gb(ctx, work);
-        auto tA = gb.bind_external(dA), tBp = gb.bind_external(dBp), tC = gb.bind_external(dC_aur);
-        for (int r = 0; r < c.reps; ++r) gb.gemm_bf16(tA, tBp, tC);
-        ExecutableGraph ex = gb.compile(true);
-        const double t_aur = median_us([&]() { ex.replay(true); }, 3, 10 * g_sample_mult) / c.reps;
-
-        const int errs = verify_bf16_pair(ctx, dC_aur, dC_dnn, nC);
-        record_row("BF16_PACK", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TFLOPS",
-                   ex.stats().lowered_plan[0], errs);
+        auto acc = verify_full_bf16(ctx, dC_aur.data, dC_dnn.data, nC);
+        rt.record("BF16_PACK", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TFLOPS",
+                  pd.impl_info_str(), path, acc);
     }
 }
 
 // =========================================================================
 // 3. SwiGLU MLP (Aurex Dual-Tile Single Kernel vs oneDNN 2x matmul + swish + binary_mul)
 // =========================================================================
-void bench_swiglu_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                            DeviceArena& arena, DeviceArena& work) {
+void bench_swiglu_vs_onednn(AuditRuntime& rt, DeviceArena& arena, DeviceArena& work) {
     std::printf("\n=== [3] SwiGLU MLP (Aurex Single-Kernel vs oneDNN Matmul[Swish] + Matmul[Mul]) ===\n");
     struct Case { const char* label; int M, N, K; int reps; };
     const Case cases[] = {
@@ -366,8 +236,11 @@ void bench_swiglu_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
         {"512x4096x2560 (Qwen4)",    512, 4096, 2560,  5},
         {"128x9216x2560 (Q35-4B)",   128, 9216, 2560,  5},
     };
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
+
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t nA = static_cast<size_t>(c.M) * c.K;
         const size_t nW = static_cast<size_t>(c.K) * c.N;
@@ -389,9 +262,6 @@ void bench_swiglu_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             ctx.copy_sync(static_cast<bf16*>(dWu.data) + off, hWu.data(), ch * 2);
         }
 
-        // Best possible oneDNN 2-kernel SwiGLU:
-        //   1) gate_silu = matmul(A, Wg) with fused eltwise_swish post-op
-        //   2) out       = matmul(A, Wu) with fused binary_mul(gate_silu) post-op!
         using dt = dnnl::memory::data_type;
         using tag = dnnl::memory::format_tag;
         auto a_md = dnnl::memory::desc({c.M, c.K}, dt::bf16, tag::ab);
@@ -427,32 +297,32 @@ void bench_swiglu_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             {DNNL_ARG_SRC, a_mem}, {DNNL_ARG_WEIGHTS, wu_mem}, {DNNL_ARG_DST, o_mem},
             {DNNL_ARG_SCRATCHPAD, sp2}, {DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1, tmp_mem}};
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) {
-                m1.execute(strm, args1);
-                m2.execute(strm, args2);
+        auto t_dnn = rt.measure_dnn_multi(c.reps, [&](dnnl::stream& s, std::vector<sycl::event>* evs) {
+            if (evs) {
+                evs->push_back(dnnl::sycl_interop::execute(m1, s, args1));
+                evs->push_back(dnnl::sycl_interop::execute(m2, s, args2));
+            } else {
+                m1.execute(s, args1);
+                m2.execute(s, args2);
             }
-            strm.wait();
-        }, 3, 10) / c.reps;
+        });
 
-        work.reset();
-        GraphBuilder gb(ctx, work);
-        auto tA = gb.bind_external(dA), tWg = gb.bind_external(dWg), tWu = gb.bind_external(dWu), tO = gb.bind_external(dO_aur);
-        for (int r = 0; r < c.reps; ++r) gb.swiglu_gemm_bf16(tA, tWg, tWu, tO);
-        ExecutableGraph ex = gb.compile(true);
-        const double t_aur = median_us([&]() { ex.replay(true); }, 3, 10) / c.reps;
+        std::string path;
+        auto t_aur = rt.measure_aur_graph(work, c.reps, [&](GraphBuilder& gb) {
+            auto tA = gb.bind_external(dA), tWg = gb.bind_external(dWg), tWu = gb.bind_external(dWu), tO = gb.bind_external(dO_aur);
+            gb.swiglu_gemm_bf16(tA, tWg, tWu, tO);
+        }, path);
 
-        const int errs = verify_bf16_pair(ctx, dO_aur, dO_dnn, nO);
-        record_row("SWIGLU", c.label, t_dnn, t_aur, 4.0 * c.M * c.N * c.K, "TFLOPS",
-                   ex.stats().lowered_plan[0], errs);
+        auto acc = verify_full_bf16(ctx, dO_aur.data, dO_dnn.data, nO);
+        const std::string impl = std::string(pd1.impl_info_str()) + " + " + pd2.impl_info_str();
+        rt.record("SWIGLU", c.label, t_dnn, t_aur, 4.0 * c.M * c.N * c.K, "TFLOPS", impl, path, acc);
     }
 }
 
 // =========================================================================
 // 4. INT8 GEMM (s8 x s8 -> s32)
 // =========================================================================
-void bench_int8_gemm_sweep(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                           DeviceArena& arena, DeviceArena& work) {
+void bench_int8_gemm_sweep(AuditRuntime& rt, DeviceArena& arena, DeviceArena& work) {
     std::printf("\n=== [4] INT8 GEMM (I8 x I8 -> I32, RowMajor & Btile192) ===\n");
     struct Case { const char* label; int M, N, K; int reps; bool prepack; };
     const Case cases[] = {
@@ -463,8 +333,12 @@ void bench_int8_gemm_sweep(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
         {"512x4096x4096 (non192)",   512, 4096, 4096,  6, false},
         {"128x2560x2560 (narrow)",   128, 2560, 2560, 10, false},
     };
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
+    auto& strm = rt.strm;
+
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t nA = static_cast<size_t>(c.M) * c.K;
         const size_t nB = static_cast<size_t>(c.K) * c.N;
@@ -520,29 +394,23 @@ void bench_int8_gemm_sweep(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             {DNNL_ARG_SRC, a_mem}, {DNNL_ARG_WEIGHTS, b_mem},
             {DNNL_ARG_DST, c_mem}, {DNNL_ARG_SCRATCHPAD, sp_mem}};
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-            strm.wait();
-        }, 3, 10) / c.reps;
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_graph(work, c.reps, [&](GraphBuilder& gb) {
+            auto tA = gb.bind_external(dA), tB = gb.bind_external(B_aur), tC = gb.bind_external(dC_aur);
+            gb.gemm_int8(tA, tB, tC);
+        }, path);
 
-        work.reset();
-        GraphBuilder gb(ctx, work);
-        auto tA = gb.bind_external(dA), tB = gb.bind_external(B_aur), tC = gb.bind_external(dC_aur);
-        for (int r = 0; r < c.reps; ++r) gb.gemm_int8(tA, tB, tC);
-        ExecutableGraph ex = gb.compile(true);
-        const double t_aur = median_us([&]() { ex.replay(true); }, 3, 10) / c.reps;
-
-        const int errs = verify_i32_pair(ctx, dC_aur, dC_dnn, nC);
-        record_row("INT8_GEMM", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TOPS",
-                   ex.stats().lowered_plan[0], errs);
+        auto acc = verify_full_i32(ctx, dC_aur.data, dC_dnn.data, nC);
+        rt.record("INT8_GEMM", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TOPS",
+                  pd.impl_info_str(), path, acc);
     }
 }
 
 // =========================================================================
 // 5. BF16 Decode GEMV (M=1, M=4 vs oneDNN matmul with transposed ba weights)
 // =========================================================================
-void bench_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                          DeviceArena& arena, DeviceArena& work) {
+void bench_gemv_vs_onednn(AuditRuntime& rt, DeviceArena& arena, DeviceArena& work) {
     std::printf("\n=== [5] BF16 Decode GEMV (M=1 & M=4, W[N, K] RowMajor vs oneDNN matmul ba) ===\n");
     struct Case { const char* label; int rows, N, K; int reps; };
     const Case cases[] = {
@@ -551,8 +419,11 @@ void bench_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
         {"1x9216x2560 (Q35 FFN)",   1,  9216, 2560, 20},
         {"1x32768x2560 (LMHd r1)",  1, 32768, 2560, 10},
     };
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
+
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t nW = static_cast<size_t>(c.N) * c.K;
         const size_t nX = static_cast<size_t>(c.rows) * c.K;
@@ -570,7 +441,6 @@ void bench_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             ctx.copy_sync(static_cast<bf16*>(dW.data) + off, hW.data(), std::min(hW.size(), nW - off) * 2);
         ctx.copy_sync(dX.data, hX.data(), nX * 2);
 
-        // oneDNN matmul: X[rows, K] @ W[K, N] where W is stored in ba format (i.e. [N, K] row-major!)
         using dt = dnnl::memory::data_type;
         using tag = dnnl::memory::format_tag;
         auto x_md = dnnl::memory::desc({c.rows, c.K}, dt::bf16, tag::ab);
@@ -590,30 +460,23 @@ void bench_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             {DNNL_ARG_SRC, x_mem}, {DNNL_ARG_WEIGHTS, w_mem},
             {DNNL_ARG_DST, y_mem}, {DNNL_ARG_SCRATCHPAD, sp_mem}};
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-            strm.wait();
-        }, 3, 10) / c.reps;
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_graph(work, c.reps, [&](GraphBuilder& gb) {
+            auto tW = gb.bind_external(dW), tX = gb.bind_external(dX), tY = gb.bind_external(dY_aur);
+            gb.gemv_bf16(tW, tX, tY);
+        }, path);
 
-        work.reset();
-        GraphBuilder gb(ctx, work);
-        auto tW = gb.bind_external(dW), tX = gb.bind_external(dX), tY = gb.bind_external(dY_aur);
-        for (int r = 0; r < c.reps; ++r) gb.gemv_bf16(tW, tX, tY);
-        ExecutableGraph ex = gb.compile(true);
-        const double t_aur = median_us([&]() { ex.replay(true); }, 3, 10) / c.reps;
-
-        const int errs = verify_bf16_pair(ctx, dY_aur, dY_dnn, nY);
+        auto acc = verify_full_bf16(ctx, dY_aur.data, dY_dnn.data, nY);
         const double bytes = static_cast<double>(nW + nX + nY) * 2.0;
-        record_row("BF16_GEMV", c.label, t_dnn, t_aur, bytes, "GB/s",
-                   ex.stats().lowered_plan[0], errs);
+        rt.record("BF16_GEMV", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
     }
 }
 
 // =========================================================================
 // 6. Softmax F32 (vs oneDNN softmax_forward)
 // =========================================================================
-void bench_softmax_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                             DeviceArena& arena, DeviceArena& work) {
+void bench_softmax_vs_onednn(AuditRuntime& rt, DeviceArena& arena, DeviceArena& work) {
     std::printf("\n=== [6] Softmax F32 (vs oneDNN softmax_forward) ===\n");
     struct Case { const char* label; int rows, cols; int reps; };
     const Case cases[] = {
@@ -622,8 +485,11 @@ void bench_softmax_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm
         {"32x32768 (vocab)",      32, 32768, 20},
         {"16x151936 (Qwen3V)",    16, 151936, 10},
     };
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
+
     for (const auto& c : cases) {
-        if (!match_filter(c.label)) continue;
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t n = static_cast<size_t>(c.rows) * c.cols;
         std::vector<float> hx(n);
@@ -641,85 +507,54 @@ void bench_softmax_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm
         dnnl::softmax_forward prim(pd);
         auto src_mem = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, dx.data);
         auto dst_mem = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
+        std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_SRC, src_mem}, {DNNL_ARG_DST, dst_mem}};
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, {{DNNL_ARG_SRC, src_mem}, {DNNL_ARG_DST, dst_mem}});
-            strm.wait();
-        }, 3, 10) / c.reps;
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_graph(work, c.reps, [&](GraphBuilder& gb) {
+            auto tx = gb.bind_external(dx), to = gb.bind_external(do_aur);
+            gb.softmax_f32(tx, to);
+        }, path);
 
-        work.reset();
-        GraphBuilder gb(ctx, work);
-        auto tx = gb.bind_external(dx), to = gb.bind_external(do_aur);
-        for (int r = 0; r < c.reps; ++r) gb.softmax_f32(tx, to);
-        ExecutableGraph ex = gb.compile(true);
-        const double t_aur = median_us([&]() { ex.replay(true); }, 3, 10) / c.reps;
-
-        const int errs = verify_f32_pair(ctx, do_aur, do_dnn, n);
+        auto acc = verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 2e-4, 2e-4);
         const double bytes = 2.0 * n * 4.0;
-        record_row("SOFTMAX_F32", c.label, t_dnn, t_aur, bytes, "GB/s",
-                   ex.stats().lowered_plan[0], errs);
+        rt.record("SOFTMAX_F32", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
     }
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
-            g_case_filter = argv[++i];
-        } else if (std::strcmp(argv[i], "--mult") == 0 && i + 1 < argc) {
-            g_sample_mult = std::max(1, std::atoi(argv[++i]));
-        }
-    }
+    AuditConfig cfg;
+    cfg.parse_cli(argc, argv);
     try {
         Context ctx;
         const auto& info = ctx.device_info();
         const auto* ver = dnnl_version();
+        AuditRuntime rt(ctx, cfg);
+
         std::printf("====================================================================================================\n");
         std::printf("  Aurex v0.2 vs Intel oneDNN %d.%d.%d Head-to-Head Benchmark (Intel Arc A770)\n",
                     ver->major, ver->minor, ver->patch);
-        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u\n",
-                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal);
+        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u | TimerHz=%llu\n",
+                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal,
+                    static_cast<unsigned long long>(info.timer_resolution_hz));
         std::printf("====================================================================================================\n");
-
-        dnnl::engine eng = dnnl::sycl_interop::make_engine(ctx.sycl_device(), ctx.sycl_context());
-        dnnl::stream strm = dnnl::sycl_interop::make_stream(eng, ctx.sycl_queue());
 
         DeviceArena arena(ctx, 512 * 1024 * 1024);
         DeviceArena work(ctx, 64 * 1024 * 1024);
 
-        bench_bf16_gemm_sweep(ctx, eng, strm, arena, work);
-        bench_bf16_prepacked(ctx, eng, strm, arena, work);
-        bench_swiglu_vs_onednn(ctx, eng, strm, arena, work);
-        bench_int8_gemm_sweep(ctx, eng, strm, arena, work);
-        bench_gemv_vs_onednn(ctx, eng, strm, arena, work);
-        bench_softmax_vs_onednn(ctx, eng, strm, arena, work);
+        bench_bf16_gemm_sweep(rt, arena, work);
+        bench_bf16_prepacked(rt, arena, work);
+        bench_swiglu_vs_onednn(rt, arena, work);
+        bench_int8_gemm_sweep(rt, arena, work);
+        bench_gemv_vs_onednn(rt, arena, work);
+        bench_softmax_vs_onednn(rt, arena, work);
 
-        int wins = 0, ties = 0, losses = 0, total_errs = 0;
-        for (const auto& r : g_results) {
-            const double ratio = r.onednn_us / r.aurex_us;
-            if (ratio >= 1.03) ++wins;
-            else if (ratio <= 0.97) ++losses;
-            else ++ties;
-            total_errs += r.verify_errs;
-        }
-        std::printf("\n====================================================================================================\n");
-        std::printf("  SCOREBOARD: %d WIN | %d TIE | %d LOSE (total=%zu cases, cross-check errors=%d)\n",
-                    wins, ties, losses, g_results.size(), total_errs);
-        if (losses > 0) {
-            std::printf("  GAPS TO CLOSE:\n");
-            for (const auto& r : g_results) {
-                if (r.onednn_us / r.aurex_us <= 0.97) {
-                    std::printf("    - [%s] %-26s : oneDNN %.2f us vs Aurex %.2f us (%.2fx) via %s\n",
-                                r.category.c_str(), r.name.c_str(), r.onednn_us, r.aurex_us,
-                                r.onednn_us / r.aurex_us, r.aurex_path.c_str());
-                }
-            }
-        }
-        std::printf("====================================================================================================\n");
+        const int rc = rt.print_scoreboard();
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();
-        return total_errs == 0 ? 0 : 1;
+        return rc;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
         return 1;

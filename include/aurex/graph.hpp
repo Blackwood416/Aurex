@@ -291,7 +291,9 @@ public:
     TensorId dynamic_scale_step_f32(TensorId x, TensorId out = {});
 
     // Compiles, fuses, assigns arena memory, and closes the native L0 Regular Command List.
-    ExecutableGraph compile(bool enable_fusion = true, bool enable_tier3_jit = true);
+    // Optional `dev_ts_pair` (2x uint64_t USM pointers) brackets lowered kernels with L0 global timestamps.
+    ExecutableGraph compile(bool enable_fusion = true, bool enable_tier3_jit = true,
+                            uint64_t* dev_ts_pair = nullptr);
 
     // Queries the resolved device pointer of a virtual tensor after compile().
     TensorView resolved_tensor(TensorId id) const;

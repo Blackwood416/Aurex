@@ -1,42 +1,13 @@
-#include "aurex/aurex.hpp"
+#include "bench_audit_common.hpp"
 #include "aurex/ops_moe_quant.hpp"
 
-#include <dnnl.hpp>
-#include <dnnl_sycl.hpp>
-
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstring>
 #include <numeric>
-#include <random>
-#include <string>
-#include <unordered_map>
-#include <vector>
+#include <set>
 
 using namespace aurex;
+using namespace aurex::bench_audit;
 
 namespace {
-
-double now_us() {
-    using clock = std::chrono::steady_clock;
-    return std::chrono::duration<double, std::micro>(clock::now().time_since_epoch()).count();
-}
-
-template <typename Fn>
-double median_us(Fn&& fn, int warmup, int samples) {
-    for (int w = 0; w < warmup; ++w) fn();
-    std::vector<double> t;
-    t.reserve(samples);
-    for (int s = 0; s < samples; ++s) {
-        const double t0 = now_us();
-        fn();
-        t.push_back(now_us() - t0);
-    }
-    std::sort(t.begin(), t.end());
-    return t[t.size() / 2];
-}
 
 void fill_bf16(std::vector<bf16>& v, uint32_t seed) {
     std::mt19937 rng(seed);
@@ -56,86 +27,10 @@ void fill_i8(std::vector<int8_t>& v, uint32_t seed, int lo = -24, int hi = 24) {
     for (auto& x : v) x = static_cast<int8_t>(d(rng));
 }
 
-struct RowSummary {
-    std::string category;
-    std::string name;
-    double onednn_us;
-    double aurex_us;
-    double metric_onednn;
-    double metric_aurex;
-    std::string unit;
-    std::string aurex_path;
-    int verify_errs;
-};
-
-std::vector<RowSummary> g_results;
-
-void record_row(const std::string& cat, const std::string& name,
-                double onednn_us, double aurex_us,
-                double work_units, const std::string& unit,
-                const std::string& aurex_path, int errs) {
-    const double m_dnn = (unit == "TFLOPS" || unit == "TOPS")
-                             ? (work_units / (onednn_us * 1e6))
-                             : (work_units / (onednn_us * 1e3));
-    const double m_aur = (unit == "TFLOPS" || unit == "TOPS")
-                             ? (work_units / (aurex_us * 1e6))
-                             : (work_units / (aurex_us * 1e3));
-    const double ratio = onednn_us / aurex_us;
-    const char* tag = (ratio >= 1.03) ? "WIN " : (ratio <= 0.97 ? "LOSE" : "TIE ");
-    std::printf("  %-28s | oneDNN %8.2f us (%6.2f %s) | Aurex %8.2f us (%6.2f %s) | %5.2fx [%s] err=%d | %s\n",
-                name.c_str(), onednn_us, m_dnn, unit.c_str(),
-                aurex_us, m_aur, unit.c_str(), ratio, tag, errs, aurex_path.c_str());
-    g_results.push_back({cat, name, onednn_us, aurex_us, m_dnn, m_aur, unit, aurex_path, errs});
-}
-
-int verify_bf16_pair(Context& ctx, const TensorView& dA, const TensorView& dB, size_t n) {
-    const size_t check_n = std::min<size_t>(n, 65536);
-    std::vector<bf16> ha(check_n), hb(check_n);
-    ctx.copy_sync(ha.data(), dA.data, check_n * sizeof(bf16));
-    ctx.copy_sync(hb.data(), dB.data, check_n * sizeof(bf16));
-    int errs = 0;
-    for (size_t i = 0; i < check_n; ++i) {
-        const float a = static_cast<float>(ha[i]);
-        const float b = static_cast<float>(hb[i]);
-        const float diff = std::abs(a - b);
-        const float tol = 5e-2f + 3.5e-2f * std::max(std::abs(a), std::abs(b));
-        if (!(diff <= tol) || std::isnan(a) || std::isnan(b)) ++errs;
-    }
-    return errs;
-}
-
-// Helper for batched native L0 Regular Command List benchmarking.
-struct L0BenchCmdList {
-    Context& ctx;
-    ze_command_list_handle_t cl = nullptr;
-    std::string kernel_name;
-
-    template <typename RecordFn>
-    L0BenchCmdList(Context& c, int reps, RecordFn&& fn) : ctx(c) {
-        ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-        desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
-        desc.flags = 0;
-        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &cl),
-                 "zeCommandListCreate(bench)");
-        for (int r = 0; r < reps; ++r) {
-            std::string k = fn(cl);
-            if (r == 0) kernel_name = std::move(k);
-        }
-        ze_check(zeCommandListClose(cl), "zeCommandListClose(bench)");
-    }
-
-    ~L0BenchCmdList() {
-        if (cl) (void)zeCommandListDestroy(cl);
-    }
-
-    void replay() { ctx.execute_command_list(cl, true); }
-};
-
 // =========================================================================
 // 1. MoE Grouped GEMM BF16 vs oneDNN Per-Expert Matmul
 // =========================================================================
-void bench_grouped_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                                  DeviceArena& arena) {
+void bench_grouped_gemm_vs_onednn(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [1] MoE Grouped GEMM BF16 (Aurex Single-Launch Dynamic Tile vs oneDNN Per-Expert Matmul) ===\n");
     struct Case {
         const char* label;
@@ -155,8 +50,11 @@ void bench_grouped_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream&
 
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const int E = static_cast<int>(c.counts.size());
         std::vector<int32_t> h_off(E + 1, 0);
@@ -186,7 +84,6 @@ void bench_grouped_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream&
             ctx.copy_sync(static_cast<bf16*>(dW.data) + off, hW.data(), std::min(hW.size(), nW - off) * 2);
         ctx.copy_sync(dOff.data, h_off.data(), dOff.nbytes());
 
-        // oneDNN per-expert matmul primitives (only active count > 0 experts)
         struct ExpertPrim {
             dnnl::matmul prim;
             std::unordered_map<int, dnnl::memory> args;
@@ -195,6 +92,7 @@ void bench_grouped_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream&
         size_t max_sp = 0;
         std::vector<dnnl::matmul::primitive_desc> pds;
         std::vector<int> active_e;
+        std::set<std::string> uniq_impls;
         for (int e = 0; e < E; ++e) {
             if (c.counts[e] <= 0) continue;
             auto a_md = dnnl::memory::desc({c.counts[e], c.K}, dt::bf16, tag::ab);
@@ -204,6 +102,7 @@ void bench_grouped_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream&
             attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
             dnnl::matmul::primitive_desc pd(eng, a_md, w_md, c_md, attr);
             max_sp = std::max(max_sp, pd.scratchpad_desc().get_size());
+            uniq_impls.insert(pd.impl_info_str());
             pds.push_back(pd);
             active_e.push_back(e);
         }
@@ -227,30 +126,34 @@ void bench_grouped_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream&
                 {DNNL_ARG_SRC, a_mem}, {DNNL_ARG_WEIGHTS, w_mem},
                 {DNNL_ARG_DST, c_mem}, {DNNL_ARG_SCRATCHPAD, sp_mem}}});
         }
+        std::string impl_str;
+        for (const auto& s : uniq_impls) {
+            if (!impl_str.empty()) impl_str += " + ";
+            impl_str += s;
+        }
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) {
-                for (auto& ep : expert_prims) ep.prim.execute(strm, ep.args);
+        auto t_dnn = rt.measure_dnn_multi(c.reps, [&](dnnl::stream& s, std::vector<sycl::event>* evs) {
+            for (auto& ep : expert_prims) {
+                if (evs) evs->push_back(dnnl::sycl_interop::execute(ep.prim, s, ep.args));
+                else ep.prim.execute(s, ep.args);
             }
-            strm.wait();
-        }, 3, 10) / c.reps;
-
-        L0BenchCmdList l0(ctx, c.reps, [&](ze_command_list_handle_t cl) {
-            return detail::append_grouped_gemm_bf16_l0(ctx, cl, dA, dW, dOff, dC_aur, c.trans_b, nullptr);
         });
-        const double t_aur = median_us([&]() { l0.replay(); }, 3, 10) / c.reps;
 
-        const int errs = verify_bf16_pair(ctx, dC_aur, dC_dnn, nC);
-        record_row("MOE_GROUPED", c.label, t_dnn, t_aur, 2.0 * T * c.N * c.K, "TFLOPS",
-                   l0.kernel_name, errs);
+        std::string path;
+        auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
+            return detail::append_grouped_gemm_bf16_l0(ctx, cl, dA, dW, dOff, dC_aur, c.trans_b, nullptr);
+        }, path, false);
+
+        auto acc = verify_full_bf16(ctx, dC_aur.data, dC_dnn.data, nC, 5e-2, 3.5e-2);
+        rt.record("MOE_GROUPED", c.label, t_dnn, t_aur, 2.0 * T * c.N * c.K, "TFLOPS",
+                  impl_str, path, acc);
     }
 }
 
 // =========================================================================
 // 2. W8A16 Grouped Weight-Only GEMV vs oneDNN Weight-Only s8/u8 Matmul
 // =========================================================================
-void bench_w8a16_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                                DeviceArena& arena) {
+void bench_w8a16_gemv_vs_onednn(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [2] W8A16 Grouped GEMV (lm_head_q8 & 4096x4096 vs oneDNN Weight-Only s8/u8 Matmul) ===\n");
     struct Case {
         const char* label;
@@ -269,8 +172,11 @@ void bench_w8a16_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& s
 
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const int num_groups = c.K / c.gs;
         const size_t nW = static_cast<size_t>(c.N) * c.K;
@@ -278,7 +184,6 @@ void bench_w8a16_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& s
         const size_t nX = static_cast<size_t>(c.rows) * c.K;
         const size_t nY = static_cast<size_t>(c.rows) * c.N;
 
-        // Tile-generate realistic quantized weights quickly for huge lm_head shapes.
         const int tile_n = std::min(c.N, 1024);
         std::vector<float> hWf_tile(static_cast<size_t>(tile_n) * c.K);
         fill_f32(hWf_tile, 301 + c.N, -0.5f, 0.5f);
@@ -294,7 +199,6 @@ void bench_w8a16_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& s
 
         auto dW = TensorView::make_2d(arena.allocate(nW), c.N, c.K, c.is_u8 ? DType::U8 : DType::I8);
         auto dSc = TensorView::make_2d(arena.allocate(nSc * 4), c.N, num_groups, DType::F32);
-        // oneDNN expects grouped scales/zp in plain [num_groups, N] row-major (tag::ab) layout!
         void* dSc_dnn = arena.allocate(nSc * 4);
         TensorView dZp;
         void* dZp_dnn = nullptr;
@@ -342,7 +246,6 @@ void bench_w8a16_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& s
         auto dY_dnn = TensorView::make_2d(arena.allocate(nY * 2), c.rows, c.N, DType::BF16);
         ctx.copy_sync(dX.data, hX.data(), nX * 2);
 
-        // oneDNN weight-only matmul: X[rows, K] bf16 @ W[K, N] (s8/u8, ba) with grouped scales/zp (ab)
         auto x_md = dnnl::memory::desc({c.rows, c.K}, dt::bf16, tag::ab);
         auto w_md = dnnl::memory::desc({c.K, c.N}, c.is_u8 ? dt::u8 : dt::s8, tag::ba);
         auto y_md = dnnl::memory::desc({c.rows, c.N}, dt::bf16, tag::ab);
@@ -375,28 +278,23 @@ void bench_w8a16_gemv_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& s
             args[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS] = zp_mem;
         }
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-            strm.wait();
-        }, 3, 10) / c.reps;
-
-        L0BenchCmdList l0(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_gemv_w8a16_bf16_l0(ctx, cl, dW, dSc, dX, dY_aur, c.gs, zp_ptr, nullptr);
-        });
-        const double t_aur = median_us([&]() { l0.replay(); }, 3, 10) / c.reps;
+        }, path, false);
 
-        const int errs = verify_bf16_pair(ctx, dY_aur, dY_dnn, nY);
+        auto acc = verify_full_bf16(ctx, dY_aur.data, dY_dnn.data, nY, 5e-2, 3.5e-2);
         const double bytes = static_cast<double>(nW) + static_cast<double>(nSc) * (c.is_u8 ? 5.0 : 4.0) +
                              static_cast<double>(nX + nY) * 2.0;
-        record_row("W8A16_GEMV", c.label, t_dnn, t_aur, bytes, "GB/s", l0.kernel_name, errs);
+        rt.record("W8A16_GEMV", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
     }
 }
 
 // =========================================================================
 // 3. W8A16 Grouped Weight-Only GEMM vs oneDNN Weight-Only s8/u8 Matmul
 // =========================================================================
-void bench_w8a16_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                                DeviceArena& arena) {
+void bench_w8a16_gemm_vs_onednn(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [3] W8A16 Grouped GEMM (Aurex ESIMD XMX On-The-Fly Dequant vs oneDNN Weight-Only Matmul) ===\n");
     struct Case {
         const char* label;
@@ -413,8 +311,11 @@ void bench_w8a16_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& s
 
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const int num_groups = c.K / c.gs;
         const size_t nA = static_cast<size_t>(c.M) * c.K;
@@ -508,27 +409,22 @@ void bench_w8a16_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& s
             args[DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS] = zp_mem;
         }
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-            strm.wait();
-        }, 3, 10) / c.reps;
-
-        L0BenchCmdList l0(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
+        std::string path;
+        auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_gemm_w8a16_bf16_l0(ctx, cl, dA, dW, dSc, dC_aur, c.gs, zp_ptr, nullptr);
-        });
-        const double t_aur = median_us([&]() { l0.replay(); }, 3, 10) / c.reps;
+        }, path, false);
 
-        const int errs = verify_bf16_pair(ctx, dC_aur, dC_dnn, nC);
-        record_row("W8A16_GEMM", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TFLOPS",
-                   l0.kernel_name, errs);
+        auto acc = verify_full_bf16(ctx, dC_aur.data, dC_dnn.data, nC, 5e-2, 3.5e-2);
+        rt.record("W8A16_GEMM", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TFLOPS",
+                  pd.impl_info_str(), path, acc);
     }
 }
 
 // =========================================================================
 // 4. W8A8 Dynamic Quantized GEMM vs oneDNN s8 x s8 + per-row/per-col scales
 // =========================================================================
-void bench_w8a8_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                               DeviceArena& arena) {
+void bench_w8a8_gemm_vs_onednn(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [4] W8A8 Dynamic Quantized GEMM (Aurex INT8 XMX Fused Epilogue vs oneDNN s8s8+scales) ===\n");
     struct Case {
         const char* label;
@@ -545,8 +441,11 @@ void bench_w8a8_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& st
 
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     for (const auto& c : cases) {
+        if (!rt.cfg.match_filter(c.label)) continue;
         arena.reset();
         const size_t nA = static_cast<size_t>(c.M) * c.K;
         const size_t nW = static_cast<size_t>(c.N) * c.K;
@@ -611,62 +510,49 @@ void bench_w8a8_gemm_vs_onednn(Context& ctx, dnnl::engine& eng, dnnl::stream& st
             {DNNL_ARG_SCRATCHPAD, sp_mem}};
         if (c.with_bias) args[DNNL_ARG_BIAS] = bi_mem;
 
-        const double t_dnn = median_us([&]() {
-            for (int r = 0; r < c.reps; ++r) prim.execute(strm, args);
-            strm.wait();
-        }, 3, 10) / c.reps;
-
+        auto t_dnn = rt.measure_dnn_prim(c.reps, prim, args);
         const TensorView* bp = c.with_bias ? &dBias : nullptr;
-        L0BenchCmdList l0(ctx, c.reps, [&](ze_command_list_handle_t cl) {
+        std::string path;
+        auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_gemm_w8a8_bf16_l0(ctx, cl, dA, dAs, dW, dWs, dC_aur, bp);
-        });
-        const double t_aur = median_us([&]() { l0.replay(); }, 3, 10) / c.reps;
+        }, path, false);
 
-        const int errs = verify_bf16_pair(ctx, dC_aur, dC_dnn, nC);
-        record_row("W8A8_GEMM", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TOPS",
-                   l0.kernel_name, errs);
+        auto acc = verify_full_bf16(ctx, dC_aur.data, dC_dnn.data, nC, 5e-2, 3.5e-2);
+        rt.record("W8A8_GEMM", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TOPS",
+                  pd.impl_info_str(), path, acc);
     }
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    AuditConfig cfg;
+    cfg.parse_cli(argc, argv);
     try {
         Context ctx;
         const auto& info = ctx.device_info();
         const auto* ver = dnnl_version();
+        AuditRuntime rt(ctx, cfg);
+
         std::printf("========================================================================================================\n");
         std::printf("  Aurex Module 5 (MoE Grouped GEMM + W8A16/W8A8 Q8) vs Intel oneDNN %d.%d.%d (Intel Arc A770)\n",
                     ver->major, ver->minor, ver->patch);
-        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u\n",
-                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal);
+        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u | TimerHz=%llu\n",
+                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal,
+                    static_cast<unsigned long long>(info.timer_resolution_hz));
         std::printf("========================================================================================================\n");
-
-        dnnl::engine eng = dnnl::sycl_interop::make_engine(ctx.sycl_device(), ctx.sycl_context());
-        dnnl::stream strm = dnnl::sycl_interop::make_stream(eng, ctx.sycl_queue());
 
         DeviceArena arena(ctx, 1024ULL * 1024 * 1024);
 
-        bench_grouped_gemm_vs_onednn(ctx, eng, strm, arena);
-        bench_w8a16_gemv_vs_onednn(ctx, eng, strm, arena);
-        bench_w8a16_gemm_vs_onednn(ctx, eng, strm, arena);
-        bench_w8a8_gemm_vs_onednn(ctx, eng, strm, arena);
+        bench_grouped_gemm_vs_onednn(rt, arena);
+        bench_w8a16_gemv_vs_onednn(rt, arena);
+        bench_w8a16_gemm_vs_onednn(rt, arena);
+        bench_w8a8_gemm_vs_onednn(rt, arena);
 
-        int wins = 0, ties = 0, losses = 0, total_errs = 0;
-        for (const auto& r : g_results) {
-            const double ratio = r.onednn_us / r.aurex_us;
-            if (ratio >= 1.03) ++wins;
-            else if (ratio <= 0.97) ++losses;
-            else ++ties;
-            total_errs += r.verify_errs;
-        }
-        std::printf("\n========================================================================================================\n");
-        std::printf("  SCOREBOARD: %d WIN | %d TIE | %d LOSE (total=%zu cases, cross-check errors=%d)\n",
-                    wins, ties, losses, g_results.size(), total_errs);
-        std::printf("========================================================================================================\n");
-        std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / privateMemSize / localMemSize) ===\n");
+        const int rc = rt.print_scoreboard();
+        std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();
-        return total_errs == 0 ? 0 : 1;
+        return rc;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
         return 1;

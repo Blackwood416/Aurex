@@ -1,43 +1,13 @@
-#include "aurex/aurex.hpp"
+#include "bench_audit_common.hpp"
 #include "aurex/ops_eltwise_ext.hpp"
 #include "internal/kernel_registry.hpp"
 
-#include <dnnl.hpp>
-#include <dnnl_sycl.hpp>
-
-#include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstring>
 #include <functional>
-#include <random>
-#include <string>
-#include <unordered_map>
-#include <vector>
 
 using namespace aurex;
+using namespace aurex::bench_audit;
 
 namespace {
-
-double now_us() {
-    using clock = std::chrono::steady_clock;
-    return std::chrono::duration<double, std::micro>(clock::now().time_since_epoch()).count();
-}
-
-template <typename Fn>
-double median_us(Fn&& fn, int warmup, int samples) {
-    for (int w = 0; w < warmup; ++w) fn();
-    std::vector<double> t;
-    t.reserve(samples);
-    for (int s = 0; s < samples; ++s) {
-        const double t0 = now_us();
-        fn();
-        t.push_back(now_us() - t0);
-    }
-    std::sort(t.begin(), t.end());
-    return t[t.size() / 2];
-}
 
 void fill_bf16(std::vector<bf16>& v, uint32_t seed, float lo = -1.5f, float hi = 1.5f) {
     std::mt19937 rng(seed);
@@ -51,87 +21,10 @@ void fill_f32(std::vector<float>& v, uint32_t seed, float lo = -1.5f, float hi =
     for (auto& x : v) x = d(rng);
 }
 
-struct RowSummary {
-    std::string category;
-    std::string name;
-    double onednn_us;
-    double aurex_us;
-    double gbs_onednn;
-    double gbs_aurex;
-    std::string aurex_path;
-    int verify_errs;
-};
-
-std::vector<RowSummary> g_results;
-
-void record_row(const std::string& cat, const std::string& name,
-                double onednn_us, double aurex_us,
-                double bytes, const std::string& aurex_path, int errs) {
-    const double gbs_dnn = bytes / (onednn_us * 1e3);
-    const double gbs_aur = bytes / (aurex_us * 1e3);
-    const double ratio = onednn_us / aurex_us;
-    const char* tag = (ratio >= 1.03) ? "WIN " : (ratio <= 0.97 ? "LOSE" : "TIE ");
-    std::printf("  %-28s | oneDNN %7.2f us (%6.1f GB/s) | Aurex %7.2f us (%6.1f GB/s) | %5.2fx [%s] err=%d | %s\n",
-                name.c_str(), onednn_us, gbs_dnn, aurex_us, gbs_aur,
-                ratio, tag, errs, aurex_path.c_str());
-    g_results.push_back({cat, name, onednn_us, aurex_us, gbs_dnn, gbs_aur, aurex_path, errs});
-}
-
-int verify_bf16_pair(Context& ctx, const TensorView& dA, const TensorView& dB, size_t n) {
-    const size_t check_n = std::min<size_t>(n, 65536);
-    std::vector<bf16> ha(check_n), hb(check_n);
-    ctx.copy_sync(ha.data(), dA.data, check_n * sizeof(bf16));
-    ctx.copy_sync(hb.data(), dB.data, check_n * sizeof(bf16));
-    int errs = 0;
-    for (size_t i = 0; i < check_n; ++i) {
-        const float a = static_cast<float>(ha[i]);
-        const float b = static_cast<float>(hb[i]);
-        const float tol = 3e-2f + 2.5e-2f * std::max(std::abs(a), std::abs(b));
-        if (!(std::abs(a - b) <= tol) || std::isnan(a) || std::isnan(b)) ++errs;
-    }
-    return errs;
-}
-
-int verify_f32_pair(Context& ctx, const TensorView& dA, const TensorView& dB, size_t n) {
-    const size_t check_n = std::min<size_t>(n, 65536);
-    std::vector<float> ha(check_n), hb(check_n);
-    ctx.copy_sync(ha.data(), dA.data, check_n * sizeof(float));
-    ctx.copy_sync(hb.data(), dB.data, check_n * sizeof(float));
-    int errs = 0;
-    for (size_t i = 0; i < check_n; ++i) {
-        const float a = ha[i], b = hb[i];
-        const float tol = 5e-4f + 5e-4f * std::max(std::abs(a), std::abs(b));
-        if (!(std::abs(a - b) <= tol) || std::isnan(a) || std::isnan(b)) ++errs;
-    }
-    return errs;
-}
-
-// Helper: build a closed L0 Regular Command List with `reps` launches and benchmark steady-state replay.
-template <typename AppendFn>
-double bench_l0_batched(Context& ctx, int reps, AppendFn&& append_fn, std::string& out_label) {
-    ze_command_list_desc_t cl_desc{
-        ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
-    ze_command_list_handle_t cl = nullptr;
-    ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl),
-             "zeCommandListCreate(bench)");
-    for (int r = 0; r < reps; ++r) {
-        std::string lbl = append_fn(cl);
-        if (r == 0) out_label = lbl;
-        if (r + 1 < reps) {
-            ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "barrier");
-        }
-    }
-    ze_check(zeCommandListClose(cl), "zeCommandListClose(bench)");
-    const double us = median_us([&]() { ctx.execute_command_list(cl, true); }, 3, 15) / reps;
-    ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(bench)");
-    return us;
-}
-
 // =========================================================================
 // 1. Standalone Eltwise (Unary) vs oneDNN eltwise_forward (BF16 & F32)
 // =========================================================================
-void bench_eltwise_unary(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                         DeviceArena& arena) {
+void bench_eltwise_unary(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [1] Standalone Eltwise (Unary) vs oneDNN eltwise_forward (2048x4096 = 8.39M elems) ===\n");
     constexpr int rows = 2048, cols = 4096;
     constexpr size_t n = static_cast<size_t>(rows) * cols;
@@ -140,6 +33,8 @@ void bench_eltwise_unary(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
     using alg = dnnl::algorithm;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     struct UnaryCase {
         const char* name;
@@ -184,6 +79,8 @@ void bench_eltwise_unary(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
         const double bytes = 2.0 * static_cast<double>(n) * static_cast<double>(elem_sz);
 
         for (const auto& c : cases) {
+            const std::string row_name = std::string(c.name) + (is_bf16 ? " (bf16)" : " (f32)");
+            if (!rt.cfg.match_filter(row_name.c_str())) continue;
             arena.reset();
             auto dx = TensorView::make_2d(arena.allocate(n * elem_sz), rows, cols, a_dt);
             auto do_aur = TensorView::make_2d(arena.allocate(n * elem_sz), rows, cols, a_dt);
@@ -211,23 +108,17 @@ void bench_eltwise_unary(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             dnnl::eltwise_forward prim(pd);
             auto src_mem = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, dx.data);
             auto dst_mem = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
+            std::unordered_map<int, dnnl::memory> args = {{DNNL_ARG_SRC, src_mem}, {DNNL_ARG_DST, dst_mem}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < reps; ++r) {
-                    prim.execute(strm, {{DNNL_ARG_SRC, src_mem}, {DNNL_ARG_DST, dst_mem}});
-                }
-                strm.wait();
-            }, 3, 15) / reps;
-
+            auto t_dnn = rt.measure_dnn_prim(reps, prim, args, 3, 15);
             std::string label;
-            const double t_aur = bench_l0_batched(ctx, reps, [&](ze_command_list_handle_t cl) {
+            auto t_aur = rt.measure_aur_l0(reps, [&](ze_command_list_handle_t cl) {
                 return is_bf16 ? c.aur_bf16(cl, dx, do_aur) : c.aur_f32(cl, dx, do_aur);
-            }, label);
+            }, label, true, 3, 15);
 
-            const int errs = is_bf16 ? verify_bf16_pair(ctx, do_aur, do_dnn, n)
-                                     : verify_f32_pair(ctx, do_aur, do_dnn, n);
-            const std::string row_name = std::string(c.name) + (is_bf16 ? " (bf16)" : " (f32)");
-            record_row("ELTWISE", row_name, t_dnn, t_aur, bytes, label, errs);
+            auto acc = is_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 2.5e-2)
+                               : verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 5e-4, 5e-4);
+            rt.record("ELTWISE", row_name, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), label, acc);
         }
     }
 }
@@ -235,8 +126,7 @@ void bench_eltwise_unary(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
 // =========================================================================
 // 2. Standalone Binary vs oneDNN binary (Sub/Div/Max/Min, BF16 & F32, Elem & 1D Bcast)
 // =========================================================================
-void bench_binary_ops(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                      DeviceArena& arena) {
+void bench_binary_ops(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [2] Standalone Binary vs oneDNN binary (2048x4096 Same-Shape & 1D Broadcast) ===\n");
     constexpr int rows = 2048, cols = 4096;
     constexpr size_t n = static_cast<size_t>(rows) * cols;
@@ -245,6 +135,8 @@ void bench_binary_ops(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
     using alg = dnnl::algorithm;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
 
     struct BinCase {
         const char* name;
@@ -282,6 +174,8 @@ void bench_binary_ops(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
         const size_t elem_sz = is_bf16 ? 2 : 4;
 
         for (const auto& c : cases) {
+            const std::string row_name = std::string(c.name) + (is_bf16 ? " (bf16)" : " (f32)");
+            if (!rt.cfg.match_filter(row_name.c_str())) continue;
             arena.reset();
             const size_t nb = c.bcast_1d ? static_cast<size_t>(cols) : n;
             auto da = TensorView::make_2d(arena.allocate(n * elem_sz), rows, cols, a_dt);
@@ -315,24 +209,19 @@ void bench_binary_ops(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             auto m_a = dnnl::sycl_interop::make_memory(md_a, eng, dnnl::sycl_interop::memory_kind::usm, da.data);
             auto m_b = dnnl::sycl_interop::make_memory(md_b, eng, dnnl::sycl_interop::memory_kind::usm, db.data);
             auto m_o = dnnl::sycl_interop::make_memory(md_a, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
+            std::unordered_map<int, dnnl::memory> args = {
+                {DNNL_ARG_SRC_0, m_a}, {DNNL_ARG_SRC_1, m_b}, {DNNL_ARG_DST, m_o}};
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < reps; ++r) {
-                    prim.execute(strm, {{DNNL_ARG_SRC_0, m_a}, {DNNL_ARG_SRC_1, m_b}, {DNNL_ARG_DST, m_o}});
-                }
-                strm.wait();
-            }, 3, 15) / reps;
-
+            auto t_dnn = rt.measure_dnn_prim(reps, prim, args, 3, 15);
             std::string label;
-            const double t_aur = bench_l0_batched(ctx, reps, [&](ze_command_list_handle_t cl) {
+            auto t_aur = rt.measure_aur_l0(reps, [&](ze_command_list_handle_t cl) {
                 return is_bf16 ? c.aur_bf16(cl, da, db, do_aur) : c.aur_f32(cl, da, db, do_aur);
-            }, label);
+            }, label, true, 3, 15);
 
-            const int errs = is_bf16 ? verify_bf16_pair(ctx, do_aur, do_dnn, n)
-                                     : verify_f32_pair(ctx, do_aur, do_dnn, n);
+            auto acc = is_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 2.5e-2)
+                               : verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 5e-4, 5e-4);
             const double bytes = static_cast<double>(n + nb + n) * static_cast<double>(elem_sz);
-            const std::string row_name = std::string(c.name) + (is_bf16 ? " (bf16)" : " (f32)");
-            record_row("BINARY", row_name, t_dnn, t_aur, bytes, label, errs);
+            rt.record("BINARY", row_name, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), label, acc);
         }
     }
 }
@@ -340,8 +229,7 @@ void bench_binary_ops(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
 // =========================================================================
 // 3. Tier-3 Fused DAGs vs oneDNN Multi-Step Unfused Execution
 // =========================================================================
-void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
-                            DeviceArena& arena) {
+void bench_tier3_fused_dags(AuditRuntime& rt, DeviceArena& arena) {
     std::printf("\n=== [3] Tier-3 Fused DAGs vs oneDNN Multi-Step Execution (2048x4096) ===\n");
     constexpr int rows = 2048, cols = 4096;
     constexpr size_t n = static_cast<size_t>(rows) * cols;
@@ -351,6 +239,8 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
     using dt = dnnl::memory::data_type;
     using tag = dnnl::memory::format_tag;
     using alg = dnnl::algorithm;
+    auto& ctx = rt.ctx;
+    auto& eng = rt.eng;
     auto& compiler = ctx.tier3_compiler();
 
     for (bool is_bf16 : {true, false}) {
@@ -359,8 +249,8 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
         const size_t elem_sz = is_bf16 ? 2 : 4;
         const char* dt_tag = is_bf16 ? "bf16" : "f32";
 
-        // --- DAG 1: ResidualAdd + LayerNorm (with F32 gamma/beta) ---
-        {
+        // --- DAG 1: ResidualAdd + LayerNorm ---
+        if (rt.cfg.match_filter((std::string("Add+LayerNorm (") + dt_tag + ")").c_str())) {
             arena.reset();
             auto dx = TensorView::make_2d(arena.allocate(n * elem_sz), rows, cols, a_dt);
             auto dr = TensorView::make_2d(arena.allocate(n * elem_sz), rows, cols, a_dt);
@@ -393,7 +283,6 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             ctx.copy_sync(dw.data, hw.data(), cols * 4);
             ctx.copy_sync(db.data, hb.data(), cols * 4);
 
-            // oneDNN 2-step: binary_add(x, r -> tmp) + layer_normalization(tmp, w, b -> dst)
             auto md = dnnl::memory::desc({rows, cols}, d_dt, tag::ab);
             auto w_md = dnnl::memory::desc({cols}, dt::f32, tag::a);
             dnnl::binary::primitive_desc add_pd(eng, alg::binary_add, md, md, md);
@@ -410,28 +299,31 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             auto mb = dnnl::sycl_interop::make_memory(w_md, eng, dnnl::sycl_interop::memory_kind::usm, db.data);
             auto mo = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < reps; ++r) {
-                    add_prim.execute(strm, {{DNNL_ARG_SRC_0, mx}, {DNNL_ARG_SRC_1, mr}, {DNNL_ARG_DST, mtmp}});
-                    ln_prim.execute(strm, {{DNNL_ARG_SRC, mtmp}, {DNNL_ARG_SCALE, mw},
-                                           {DNNL_ARG_SHIFT, mb}, {DNNL_ARG_DST, mo}});
-                }
-                strm.wait();
-            }, 3, 12) / reps;
+            std::unordered_map<int, dnnl::memory> a1 = {{DNNL_ARG_SRC_0, mx}, {DNNL_ARG_SRC_1, mr}, {DNNL_ARG_DST, mtmp}};
+            std::unordered_map<int, dnnl::memory> a2 = {{DNNL_ARG_SRC, mtmp}, {DNNL_ARG_SCALE, mw}, {DNNL_ARG_SHIFT, mb}, {DNNL_ARG_DST, mo}};
 
-            // Aurex Tier-3 single fused kernel (Add + LayerNorm)
+            auto t_dnn = rt.measure_dnn_multi(reps, [&](dnnl::stream& s, std::vector<sycl::event>* evs) {
+                if (evs) {
+                    evs->push_back(dnnl::sycl_interop::execute(add_prim, s, a1));
+                    evs->push_back(dnnl::sycl_interop::execute(ln_prim, s, a2));
+                } else {
+                    add_prim.execute(s, a1);
+                    ln_prim.execute(s, a2);
+                }
+            }, 3, 12);
+
             Tier3ClusterSpec spec;
             spec.rows = rows;
             spec.cols = cols;
             spec.has_row_reduction = true;
             spec.reduction_kind = Tier3OpKind::LayerNorm;
             spec.values = {
-                {a_dt,       true,  false, false}, // 0: x
-                {a_dt,       true,  false, false}, // 1: r
-                {a_dt,       false, false, false}, // 2: sum
-                {DType::F32, true,  false, true},  // 3: w
-                {DType::F32, true,  false, true},  // 4: b
-                {a_dt,       false, true,  false}, // 5: out
+                {a_dt,       true,  false, false},
+                {a_dt,       true,  false, false},
+                {a_dt,       false, false, false},
+                {DType::F32, true,  false, true},
+                {DType::F32, true,  false, true},
+                {a_dt,       false, true,  false},
             };
             spec.nodes = {
                 {Tier3OpKind::Add,       0, 1, 2, 0.0f, 0.0f, -1},
@@ -439,22 +331,22 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             };
             const auto& compiled = compiler.compile_or_load(spec);
             std::string label;
-            const double t_aur = bench_l0_batched(ctx, reps, [&](ze_command_list_handle_t cl) {
+            auto t_aur = rt.measure_aur_l0(reps, [&](ze_command_list_handle_t cl) {
                 compiler.append_to_command_list(cl, compiled, {dx.data, dr.data, dw.data, db.data},
                                                 {do_aur.data}, rows, cols);
                 return "tier3_add_ln_" + std::string(dt_tag);
-            }, label);
+            }, label, true, 3, 12);
 
-            const int errs = is_bf16 ? verify_bf16_pair(ctx, do_aur, do_dnn, n)
-                                     : verify_f32_pair(ctx, do_aur, do_dnn, n);
-            // Effective external DRAM traffic of fused op: read x, r, w, b; write out
+            auto acc = is_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 2.5e-2)
+                               : verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 5e-4, 5e-4);
             const double bytes = static_cast<double>(3 * n * elem_sz + 2 * cols * 4);
-            record_row("TIER3_DAG", std::string("Add+LayerNorm (") + dt_tag + ")",
-                       t_dnn, t_aur, bytes, label, errs);
+            const std::string impl = std::string(add_pd.impl_info_str()) + " + " + ln_pd.impl_info_str();
+            rt.record("TIER3_DAG", std::string("Add+LayerNorm (") + dt_tag + ")",
+                      t_dnn, t_aur, bytes, "GB/s", impl, label, acc);
         }
 
-        // --- DAG 2: BiasAdd + GELU_tanh + Mul (Pointwise 3-op fused vs oneDNN 3-step) ---
-        {
+        // --- DAG 2: BiasAdd + GELU_tanh + Mul ---
+        if (rt.cfg.match_filter((std::string("Bias+GELU+Mul (") + dt_tag + ")").c_str())) {
             arena.reset();
             auto dx = TensorView::make_2d(arena.allocate(n * elem_sz), rows, cols, a_dt);
             auto db = TensorView::make_1d(arena.allocate(cols * elem_sz), cols, a_dt);
@@ -484,13 +376,15 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
                 ctx.copy_sync(db.data, hb.data(), cols * 4);
             }
 
-            // oneDNN 3-step: binary_add(x, bias) -> eltwise_gelu_tanh -> binary_mul(gate)
             auto md = dnnl::memory::desc({rows, cols}, d_dt, tag::ab);
             auto b_md = dnnl::memory::desc({1, cols}, d_dt, tag::ab);
-            dnnl::binary badd_prim(dnnl::binary::primitive_desc(eng, alg::binary_add, md, b_md, md));
-            dnnl::eltwise_forward gelu_prim(dnnl::eltwise_forward::primitive_desc(
-                eng, dnnl::prop_kind::forward_inference, alg::eltwise_gelu_tanh, md, md));
-            dnnl::binary mul_prim(dnnl::binary::primitive_desc(eng, alg::binary_mul, md, md, md));
+            auto badd_pd = dnnl::binary::primitive_desc(eng, alg::binary_add, md, b_md, md);
+            auto gelu_pd = dnnl::eltwise_forward::primitive_desc(
+                eng, dnnl::prop_kind::forward_inference, alg::eltwise_gelu_tanh, md, md);
+            auto mul_pd = dnnl::binary::primitive_desc(eng, alg::binary_mul, md, md, md);
+            dnnl::binary badd_prim(badd_pd);
+            dnnl::eltwise_forward gelu_prim(gelu_pd);
+            dnnl::binary mul_prim(mul_pd);
 
             auto mx = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, dx.data);
             auto mb = dnnl::sycl_interop::make_memory(b_md, eng, dnnl::sycl_interop::memory_kind::usm, db.data);
@@ -499,27 +393,33 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             auto mt2 = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, dt2.data);
             auto mo = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < reps; ++r) {
-                    badd_prim.execute(strm, {{DNNL_ARG_SRC_0, mx}, {DNNL_ARG_SRC_1, mb}, {DNNL_ARG_DST, mt1}});
-                    gelu_prim.execute(strm, {{DNNL_ARG_SRC, mt1}, {DNNL_ARG_DST, mt2}});
-                    mul_prim.execute(strm, {{DNNL_ARG_SRC_0, mt2}, {DNNL_ARG_SRC_1, mg}, {DNNL_ARG_DST, mo}});
-                }
-                strm.wait();
-            }, 3, 12) / reps;
+            std::unordered_map<int, dnnl::memory> a1 = {{DNNL_ARG_SRC_0, mx}, {DNNL_ARG_SRC_1, mb}, {DNNL_ARG_DST, mt1}};
+            std::unordered_map<int, dnnl::memory> a2 = {{DNNL_ARG_SRC, mt1}, {DNNL_ARG_DST, mt2}};
+            std::unordered_map<int, dnnl::memory> a3 = {{DNNL_ARG_SRC_0, mt2}, {DNNL_ARG_SRC_1, mg}, {DNNL_ARG_DST, mo}};
 
-            // Aurex Tier-3 single fused kernel
+            auto t_dnn = rt.measure_dnn_multi(reps, [&](dnnl::stream& s, std::vector<sycl::event>* evs) {
+                if (evs) {
+                    evs->push_back(dnnl::sycl_interop::execute(badd_prim, s, a1));
+                    evs->push_back(dnnl::sycl_interop::execute(gelu_prim, s, a2));
+                    evs->push_back(dnnl::sycl_interop::execute(mul_prim, s, a3));
+                } else {
+                    badd_prim.execute(s, a1);
+                    gelu_prim.execute(s, a2);
+                    mul_prim.execute(s, a3);
+                }
+            }, 3, 12);
+
             Tier3ClusterSpec spec;
             spec.rows = rows;
             spec.cols = cols;
             spec.has_row_reduction = false;
             spec.values = {
-                {a_dt, true,  false, false}, // 0: x
-                {a_dt, true,  false, true},  // 1: bias (1D)
-                {a_dt, true,  false, false}, // 2: gate
-                {a_dt, false, false, false}, // 3: x+bias
-                {a_dt, false, false, false}, // 4: gelu
-                {a_dt, false, true,  false}, // 5: out
+                {a_dt, true,  false, false},
+                {a_dt, true,  false, true},
+                {a_dt, true,  false, false},
+                {a_dt, false, false, false},
+                {a_dt, false, false, false},
+                {a_dt, false, true,  false},
             };
             spec.nodes = {
                 {Tier3OpKind::BiasAdd, 0,  1, 3, 0.0f, 0.0f, -1},
@@ -528,21 +428,23 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             };
             const auto& compiled = compiler.compile_or_load(spec);
             std::string label;
-            const double t_aur = bench_l0_batched(ctx, reps, [&](ze_command_list_handle_t cl) {
+            auto t_aur = rt.measure_aur_l0(reps, [&](ze_command_list_handle_t cl) {
                 compiler.append_to_command_list(cl, compiled, {dx.data, db.data, dg.data},
                                                 {do_aur.data}, rows, cols);
                 return "tier3_bias_gelu_mul_" + std::string(dt_tag);
-            }, label);
+            }, label, true, 3, 12);
 
-            const int errs = is_bf16 ? verify_bf16_pair(ctx, do_aur, do_dnn, n)
-                                     : verify_f32_pair(ctx, do_aur, do_dnn, n);
+            auto acc = is_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 2.5e-2)
+                               : verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 5e-4, 5e-4);
             const double bytes = static_cast<double>(3 * n + cols) * static_cast<double>(elem_sz);
-            record_row("TIER3_DAG", std::string("Bias+GELU+Mul (") + dt_tag + ")",
-                       t_dnn, t_aur, bytes, label, errs);
+            const std::string impl = std::string(badd_pd.impl_info_str()) + " + " +
+                                     gelu_pd.impl_info_str() + " + " + mul_pd.impl_info_str();
+            rt.record("TIER3_DAG", std::string("Bias+GELU+Mul (") + dt_tag + ")",
+                      t_dnn, t_aur, bytes, "GB/s", impl, label, acc);
         }
 
-        // --- DAG 3: Add + GELU_erf + LayerNorm (3-op fused vs oneDNN 3-step) ---
-        {
+        // --- DAG 3: Add + GELU_erf + LayerNorm ---
+        if (rt.cfg.match_filter((std::string("Add+GeluErf+LN (") + dt_tag + ")").c_str())) {
             arena.reset();
             auto dx = TensorView::make_2d(arena.allocate(n * elem_sz), rows, cols, a_dt);
             auto dr = TensorView::make_2d(arena.allocate(n * elem_sz), rows, cols, a_dt);
@@ -578,12 +480,15 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
 
             auto md = dnnl::memory::desc({rows, cols}, d_dt, tag::ab);
             auto w_md = dnnl::memory::desc({cols}, dt::f32, tag::a);
-            dnnl::binary add_prim(dnnl::binary::primitive_desc(eng, alg::binary_add, md, md, md));
-            dnnl::eltwise_forward gelu_prim(dnnl::eltwise_forward::primitive_desc(
-                eng, dnnl::prop_kind::forward_inference, alg::eltwise_gelu_erf, md, md));
-            dnnl::layer_normalization_forward ln_prim(dnnl::layer_normalization_forward::primitive_desc(
+            auto add_pd = dnnl::binary::primitive_desc(eng, alg::binary_add, md, md, md);
+            auto gelu_pd = dnnl::eltwise_forward::primitive_desc(
+                eng, dnnl::prop_kind::forward_inference, alg::eltwise_gelu_erf, md, md);
+            auto ln_pd = dnnl::layer_normalization_forward::primitive_desc(
                 eng, dnnl::prop_kind::forward_inference, md, md, dt::f32, eps,
-                dnnl::normalization_flags::use_scale | dnnl::normalization_flags::use_shift));
+                dnnl::normalization_flags::use_scale | dnnl::normalization_flags::use_shift);
+            dnnl::binary add_prim(add_pd);
+            dnnl::eltwise_forward gelu_prim(gelu_pd);
+            dnnl::layer_normalization_forward ln_prim(ln_pd);
 
             auto mx = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, dx.data);
             auto mr = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, dr.data);
@@ -593,15 +498,21 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             auto mb = dnnl::sycl_interop::make_memory(w_md, eng, dnnl::sycl_interop::memory_kind::usm, db.data);
             auto mo = dnnl::sycl_interop::make_memory(md, eng, dnnl::sycl_interop::memory_kind::usm, do_dnn.data);
 
-            const double t_dnn = median_us([&]() {
-                for (int r = 0; r < reps; ++r) {
-                    add_prim.execute(strm, {{DNNL_ARG_SRC_0, mx}, {DNNL_ARG_SRC_1, mr}, {DNNL_ARG_DST, mt1}});
-                    gelu_prim.execute(strm, {{DNNL_ARG_SRC, mt1}, {DNNL_ARG_DST, mt2}});
-                    ln_prim.execute(strm, {{DNNL_ARG_SRC, mt2}, {DNNL_ARG_SCALE, mw},
-                                           {DNNL_ARG_SHIFT, mb}, {DNNL_ARG_DST, mo}});
+            std::unordered_map<int, dnnl::memory> a1 = {{DNNL_ARG_SRC_0, mx}, {DNNL_ARG_SRC_1, mr}, {DNNL_ARG_DST, mt1}};
+            std::unordered_map<int, dnnl::memory> a2 = {{DNNL_ARG_SRC, mt1}, {DNNL_ARG_DST, mt2}};
+            std::unordered_map<int, dnnl::memory> a3 = {{DNNL_ARG_SRC, mt2}, {DNNL_ARG_SCALE, mw}, {DNNL_ARG_SHIFT, mb}, {DNNL_ARG_DST, mo}};
+
+            auto t_dnn = rt.measure_dnn_multi(reps, [&](dnnl::stream& s, std::vector<sycl::event>* evs) {
+                if (evs) {
+                    evs->push_back(dnnl::sycl_interop::execute(add_prim, s, a1));
+                    evs->push_back(dnnl::sycl_interop::execute(gelu_prim, s, a2));
+                    evs->push_back(dnnl::sycl_interop::execute(ln_prim, s, a3));
+                } else {
+                    add_prim.execute(s, a1);
+                    gelu_prim.execute(s, a2);
+                    ln_prim.execute(s, a3);
                 }
-                strm.wait();
-            }, 3, 12) / reps;
+            }, 3, 12);
 
             Tier3ClusterSpec spec;
             spec.rows = rows;
@@ -609,13 +520,13 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             spec.has_row_reduction = true;
             spec.reduction_kind = Tier3OpKind::LayerNorm;
             spec.values = {
-                {a_dt,       true,  false, false}, // 0: x
-                {a_dt,       true,  false, false}, // 1: r
-                {a_dt,       false, false, false}, // 2: sum
-                {a_dt,       false, false, false}, // 3: gelu_erf
-                {DType::F32, true,  false, true},  // 4: w
-                {DType::F32, true,  false, true},  // 5: b
-                {a_dt,       false, true,  false}, // 6: out
+                {a_dt,       true,  false, false},
+                {a_dt,       true,  false, false},
+                {a_dt,       false, false, false},
+                {a_dt,       false, false, false},
+                {DType::F32, true,  false, true},
+                {DType::F32, true,  false, true},
+                {a_dt,       false, true,  false},
             };
             spec.nodes = {
                 {Tier3OpKind::Add,       0,  1, 2, 0.0f, 0.0f, -1},
@@ -624,69 +535,52 @@ void bench_tier3_fused_dags(Context& ctx, dnnl::engine& eng, dnnl::stream& strm,
             };
             const auto& compiled = compiler.compile_or_load(spec);
             std::string label;
-            const double t_aur = bench_l0_batched(ctx, reps, [&](ze_command_list_handle_t cl) {
+            auto t_aur = rt.measure_aur_l0(reps, [&](ze_command_list_handle_t cl) {
                 compiler.append_to_command_list(cl, compiled, {dx.data, dr.data, dw.data, db.data},
                                                 {do_aur.data}, rows, cols);
                 return "tier3_add_geluerf_ln_" + std::string(dt_tag);
-            }, label);
+            }, label, true, 3, 12);
 
-            const int errs = is_bf16 ? verify_bf16_pair(ctx, do_aur, do_dnn, n)
-                                     : verify_f32_pair(ctx, do_aur, do_dnn, n);
+            auto acc = is_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 2.5e-2)
+                               : verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 5e-4, 5e-4);
             const double bytes = static_cast<double>(3 * n * elem_sz + 2 * cols * 4);
-            record_row("TIER3_DAG", std::string("Add+GeluErf+LN (") + dt_tag + ")",
-                       t_dnn, t_aur, bytes, label, errs);
+            const std::string impl = std::string(add_pd.impl_info_str()) + " + " +
+                                     gelu_pd.impl_info_str() + " + " + ln_pd.impl_info_str();
+            rt.record("TIER3_DAG", std::string("Add+GeluErf+LN (") + dt_tag + ")",
+                      t_dnn, t_aur, bytes, "GB/s", impl, label, acc);
         }
     }
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    AuditConfig cfg;
+    cfg.parse_cli(argc, argv);
     try {
         Context ctx;
         const auto& info = ctx.device_info();
         const auto* ver = dnnl_version();
+        AuditRuntime rt(ctx, cfg);
+
         std::printf("========================================================================================================\n");
         std::printf("  Aurex Eltwise/Binary & Tier-3 Fusion vs Intel oneDNN %d.%d.%d (Intel Arc A770)\n",
                     ver->major, ver->minor, ver->patch);
-        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u\n",
-                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal);
+        std::printf("  Device: %s | EUs=%u | ComputeOrd=%u | CopyOrd=%u | TimerHz=%llu\n",
+                    info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal,
+                    static_cast<unsigned long long>(info.timer_resolution_hz));
         std::printf("========================================================================================================\n");
-
-        dnnl::engine eng = dnnl::sycl_interop::make_engine(ctx.sycl_device(), ctx.sycl_context());
-        dnnl::stream strm = dnnl::sycl_interop::make_stream(eng, ctx.sycl_queue());
 
         DeviceArena arena(ctx, 512 * 1024 * 1024);
 
-        bench_eltwise_unary(ctx, eng, strm, arena);
-        bench_binary_ops(ctx, eng, strm, arena);
-        bench_tier3_fused_dags(ctx, eng, strm, arena);
+        bench_eltwise_unary(rt, arena);
+        bench_binary_ops(rt, arena);
+        bench_tier3_fused_dags(rt, arena);
 
-        int wins = 0, ties = 0, losses = 0, total_errs = 0;
-        for (const auto& r : g_results) {
-            const double ratio = r.onednn_us / r.aurex_us;
-            if (ratio >= 1.03) ++wins;
-            else if (ratio <= 0.97) ++losses;
-            else ++ties;
-            total_errs += r.verify_errs;
-        }
-        std::printf("\n========================================================================================================\n");
-        std::printf("  SCOREBOARD: %d WIN | %d TIE | %d LOSE (total=%zu cases, cross-check errors=%d)\n",
-                    wins, ties, losses, g_results.size(), total_errs);
-        if (losses > 0) {
-            std::printf("  GAPS TO INSPECT:\n");
-            for (const auto& r : g_results) {
-                if (r.onednn_us / r.aurex_us <= 0.97) {
-                    std::printf("    - [%s] %-28s : oneDNN %.2f us vs Aurex %.2f us (%.2fx) via %s\n",
-                                r.category.c_str(), r.name.c_str(), r.onednn_us, r.aurex_us,
-                                r.onednn_us / r.aurex_us, r.aurex_path.c_str());
-                }
-            }
-        }
-        std::printf("========================================================================================================\n");
+        const int rc = rt.print_scoreboard();
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / privateMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();
-        return total_errs == 0 ? 0 : 1;
+        return rc;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
         return 1;
