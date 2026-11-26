@@ -95,11 +95,11 @@ LOCALES = {
             "inset_median": "中位数 Median = {med:.2f}× (#101/#102)",
             "max_callout": "Max {val:.2f}× ({name} [ocl:ref]) →",
             "nonref_max_callout": "Non-Ref Max {val:.2f}× ({name})",
-            "footer_left": "口径说明：主图采用 Mode A（严格单次执行等待）；Non-Ref 剔除 13 项 oneDNN ocl:ref:any（6 GroupNorm + 4 Pool2D + 3 Resample2D）；Mode C（GPU Timestamp）见审计报告与 Domain-I。",
+            "footer_left": "口径说明：Mode A 串行含预录制 L0 CL 提交/同步（不含初始化/录制耗时）；Non-Ref 剔除 13 项 ocl:ref:any；Mode B WAW 屏障、Mode C 设备计时边界差异及 IQR 离散度见 BENCHMARK_METHODOLOGY.md。",
             "footer_right": "Aurex v0.2 · Mode A/B/C Audited · 1.20B/1.20B Verified (0 Err) · Zero Spill",
         },
         "domain1": {
-            "kicker": "DOMAIN-I MEMORY BANDWIDTH · MODE A (PRIMARY) & MODE C (PURE GPU) · TIER-3 .ZEBIN FUSION",
+            "kicker": "DOMAIN-I MEMORY BANDWIDTH · MODE A (SERIALIZED) & MODE C (DEVICE TIMING) · TIER-3 .ZEBIN FUSION",
             "title_prefix": "Aurex ",
             "title_accent": "带宽分层与单核图融合",
             "title_vs": " vs ",
@@ -107,14 +107,14 @@ LOCALES = {
             "subtitle": (
                 'Intel Arc A770 (16 MB 共享 LLC) · 物理显存读 <tspan class="mono" fill="{amber}" font-weight="700">403.1 GB/s</tspan> / '
                 '写 <tspan class="mono" fill="{teal}" font-weight="700">464.6 GB/s</tspan> · '
-                '<tspan class="mono" fill="{sec}">实心条 = Mode A (串行含提交) ｜ 空心菱形 = Mode C (纯 GPU Timestamp)</tspan>'
+                '<tspan class="mono" fill="{sec}">实心条 = Mode A (串行含提交) ｜ 空心菱形 = Mode C (设备侧时间戳/事件)</tspan>'
             ),
             "sec1a_title": "1A. VRAM Streaming / 大工作集 (> 16 MB LLC · 0–500 GB/s)",
             "sec1b_title": "1B. 小工作集 / 缓存辅助场景 (≤ 16 MB LLC · 0–500 GB/s)",
             "ws_prefix": "工作集",
             "read_ref_lbl": "读屋顶 403.1",
             "write_ref_lbl": "写屋顶 464.6 GB/s",
-            "vram_note": "注：大工作集下 Mode A 与 Mode C 均贴近 320–410 GB/s 显存屋顶；小工作集 Mode A 含 ~70 μs 串行提交通路开销，Mode C 反映实际片上缓存吞吐。",
+            "vram_note": "注：大工作集下 Mode A 与 Mode C 均贴近 320–410 GB/s 显存屋顶；小工作集 Mode A 含 ~70 μs 串行提交通路开销，Mode C 削减 Host 调度延迟后反映片上缓存吞吐。",
             "vram_rows": [
                 ("BF16 GEMV 1×32768×2560",         "167.8 MB", "Aurex v0.2",     "1x32768x2560 (LMHd r1)"),
                 ("W8A16 GEMV lm_head r1 (I8)",     "413.3 MB", "Aurex Module 5", "lm_head_r1_151936x2560_i8"),
@@ -131,15 +131,15 @@ LOCALES = {
                 ("MaxPool2D 1×64×160² [REF]", "4.1 MB (≤16M)",  "Aurex Conv+Pool", "Max 1x64x160x160 2x2s2 bf16"),
             ],
             "notes_title": "GroupNorm 布局对照审计与口径边界：",
-            "notes_line1": "① 布局对照实测 (GN BF16 4×256×56²)：oneDNN nchw=2164μs / nhwc=4802μs / nChw16c=3714μs / nChw8c=2919μs 全部回退 ocl:ref:any；Aurex Mode A=102.6μs (20.8×) / Mode C=39.1μs (51.5×)。",
+            "notes_line1": "① 独立布局对照 [2b] (GN BF16 4×256×56²)：oneDNN nchw={nchw_d:.0f} / nhwc={nhwc_d:.0f} / nChw16c={c16_d:.0f} / nChw8c={c8_d:.0f}μs 均回退 ocl:ref:any；Aurex [2b] Mode A={a_b:.1f}μs ([2] 主表 {a_m:.1f}μs) / C={c_b:.1f}μs。",
             "notes_line2": '② Softmax F16 32×32768 (4.2 MB) 受 32 行低并发制约，Mode A={aval:.1f} vs {oval:.1f} GB/s ({ratio:.2f}×)，Mode C={c_aur:.1f} vs {c_dnn:.1f} GB/s ({c_rat:.2f}×)。',
             "sec2_title": "2. Tier-3 .zebin 单核图融合 (2048×4096 · Mode A + Mode C)",
-            "sec2_pillars": "Single-Kernel DAG Fusion · Eliminated DRAM Round-Trips · Mode A & Pure-GPU Mode C Verified",
+            "sec2_pillars": "Single-Kernel DAG Fusion · Eliminated Intermediate Global Memory Traffic · Mode A & Mode C Verified",
             "dag_dnn_lbl": "oneDNN (对照):",
             "dag_dnn_steps": ["多独立 Primitive", "中间张量全局读写", "多次 Dispatch", "Output"],
             "dag_aur_lbl": "Aurex Tier-3:",
             "dag_aur_steps": ["Fused DAG", "单一 .zebin Kernel (寄存器/SLM 内传递)", "Output"],
-            "dag_note": "注：对照路径按 2–3 个串联 oneDNN Primitive 执行；Mode C 剥离 SYCL 队列调度开销后仍领先 1.16×–2.46×，证实真实显存流量收益。",
+            "dag_note": "注：对照为 2–3 个串联 oneDNN Primitive；Mode C（L0 TS vs SYCL Event，边界有差异）仍领先 {t3_c_min:.2f}×–{t3_c_max:.2f}×，证实全局访存消除。",
             "t3_rows": [
                 ("Bias + GELU + Mul (F32)",   "oneDNN 3-step", "Bias+GELU+Mul (f32)"),
                 ("Bias + GELU + Mul (BF16)",  "oneDNN 3-step", "Bias+GELU+Mul (bf16)"),
@@ -151,7 +151,7 @@ LOCALES = {
             "t3_gain_sub": "Mode A -{pct:.1f}% · C {c_rat:.2f}×",
             "t3_ebw_tpl": "{us:.1f} μs <tspan font-size=\"19\" font-weight=\"500\" fill=\"{sec}\">(C: {c_us:.1f} μs · {c_bw:.1f} GB/s)</tspan>",
             "t3_dnn_tpl": "{us:.1f} μs <tspan font-size=\"19\" fill=\"{muted}\">(C: {c_us:.1f} μs)</tspan>",
-            "t3_row_desc": "消除中间张量往返：Mode A {d_us:.1f}→{a_us:.1f} μs，纯 GPU Mode C {dc_us:.1f}→{ac_us:.1f} μs",
+            "t3_row_desc": "消除中间张量全局访存：Mode A {d_us:.1f}→{a_us:.1f} μs，设备侧 Mode C {dc_us:.1f}→{ac_us:.1f} μs",
             "footer_left": "测试环境：Intel Arc A770 · Win11 25H2 · Driver 32.0.101.9150 · oneAPI 2026.2 · oneDNN 3.13.2 · 100% 全张量校验 Errors = 0 · 右侧条形按 Mode A oneDNN 耗时 = 100% 绘制。",
             "footer_right": "Aurex v0.2 · Domain-I & Tier-3 · Mode A+C Verified",
         },
@@ -246,11 +246,11 @@ LOCALES = {
             "inset_median": "Median = {med:.2f}× (#101/#102)",
             "max_callout": "Max {val:.2f}× ({name} [ocl:ref]) →",
             "nonref_max_callout": "Non-Ref Max {val:.2f}× ({name})",
-            "footer_left": "Scope: Primary metric is Mode A (strict serialized wait); Non-Ref excludes 13 ocl:ref:any baselines (6 GroupNorm + 4 Pool2D + 3 Resample2D). Mode B & C details in METHODOLOGY.md.",
+            "footer_left": "Scope: Mode A replays pre-recorded L0 CL with strict wait (excludes setup); Non-Ref excludes 13 ocl:ref:any cases. Mode B WAW barriers, Mode C timing boundary & IQR dispersion in METHODOLOGY.md.",
             "footer_right": "Aurex v0.2 · Mode A/B/C Audited · 1.20B/1.20B Verified (0 Err) · Zero Spill",
         },
         "domain1": {
-            "kicker": "DOMAIN-I MEMORY BANDWIDTH · MODE A (PRIMARY) & MODE C (PURE GPU) · TIER-3 .ZEBIN FUSION",
+            "kicker": "DOMAIN-I MEMORY BANDWIDTH · MODE A (SERIALIZED) & MODE C (DEVICE TIMING) · TIER-3 .ZEBIN FUSION",
             "title_prefix": "Aurex ",
             "title_accent": "Memory Bandwidth & Single-Kernel DAG Fusion",
             "title_vs": " vs ",
@@ -258,14 +258,14 @@ LOCALES = {
             "subtitle": (
                 'Intel Arc A770 (16 MB Shared LLC) · Measured VRAM Read <tspan class="mono" fill="{amber}" font-weight="700">403.1 GB/s</tspan> / '
                 'Write <tspan class="mono" fill="{teal}" font-weight="700">464.6 GB/s</tspan> · '
-                '<tspan class="mono" fill="{sec}">Solid Bar = Mode A (Serialized) | Diamond Marker = Mode C (GPU Timestamp)</tspan>'
+                '<tspan class="mono" fill="{sec}">Solid Bar = Mode A (Serialized) | Diamond Marker = Mode C (Device-Side Timing)</tspan>'
             ),
             "sec1a_title": "1A. VRAM Streaming / Large Working Sets (> 16 MB LLC · 0–500 GB/s)",
             "sec1b_title": "1B. Small Working Sets / Cache-Assisted (≤ 16 MB LLC · 0–500 GB/s)",
             "ws_prefix": "Working Set",
             "read_ref_lbl": "Read 403.1",
             "write_ref_lbl": "Write 464.6 GB/s",
-            "vram_note": "Note: Large-set ops saturate 320–410 GB/s in both Mode A & C; small-set Mode A includes ~70 μs serialized RTT while Mode C diamonds isolate GPU cache/kernel speed.",
+            "vram_note": "Note: Large-set ops saturate 320–410 GB/s in both Mode A & C; small-set Mode A includes ~70 μs serialized RTT while Mode C reduces host dispatch overhead.",
             "vram_rows": [
                 ("BF16 GEMV 1×32768×2560",         "167.8 MB", "Aurex v0.2",     "1x32768x2560 (LMHd r1)"),
                 ("W8A16 GEMV lm_head r1 (I8)",     "413.3 MB", "Aurex Module 5", "lm_head_r1_151936x2560_i8"),
@@ -282,15 +282,15 @@ LOCALES = {
                 ("MaxPool2D 1×64×160² [REF]", "4.1 MB (≤16M)",  "Aurex Conv+Pool", "Max 1x64x160x160 2x2s2 bf16"),
             ],
             "notes_title": "GroupNorm Layout Control & Methodology Notes:",
-            "notes_line1": "① GN Layout Control (BF16 4×256×56²): oneDNN nchw=2164μs / nhwc=4802μs / nChw16c=3714μs / nChw8c=2919μs all hit ocl:ref:any; Aurex Mode A=102.6μs (20.8×) / Mode C=39.1μs (51.5×).",
+            "notes_line1": "① Independent Layout Control [2b] (GN BF16 4×256×56²): oneDNN nchw={nchw_d:.0f}/nhwc={nhwc_d:.0f}/nChw16c={c16_d:.0f}/nChw8c={c8_d:.0f}μs all hit ocl:ref:any; Aurex [2b] Mode A={a_b:.1f}μs (main {a_m:.1f}μs) / C={c_b:.1f}μs.",
             "notes_line2": '② Softmax F16 32×32768 (4.2 MB, 32-row concurrency bound): Mode A={aval:.1f} vs {oval:.1f} GB/s ({ratio:.2f}×); Mode C={c_aur:.1f} vs {c_dnn:.1f} GB/s ({c_rat:.2f}×).',
             "sec2_title": "2. Tier-3 .zebin Single-Kernel DAG Fusion (2048×4096 · Mode A + C)",
-            "sec2_pillars": "Single-Kernel DAG Fusion · Eliminated DRAM Round-Trips · Mode A & Pure-GPU Mode C Verified",
+            "sec2_pillars": "Single-Kernel DAG Fusion · Eliminated Intermediate Global Memory Traffic · Mode A & Mode C Verified",
             "dag_dnn_lbl": "oneDNN (Path):",
             "dag_dnn_steps": ["Multiple Primitives", "Intermediate Tensor Traffic", "Multiple Dispatches", "Output"],
             "dag_aur_lbl": "Aurex Tier-3:",
             "dag_aur_steps": ["Fused DAG", "Single .zebin Kernel (In-Register / SLM)", "Output"],
-            "dag_note": "Note: Baseline runs 2–3 sequential primitives; Mode C (pure GPU) still achieves 1.16×–2.46× via DRAM savings.",
+            "dag_note": "Note: Baseline runs 2–3 primitives; Mode C (L0 TS vs SYCL Event) leads {t3_c_min:.2f}×–{t3_c_max:.2f}× via reduced global memory traffic.",
             "t3_rows": [
                 ("Bias + GELU + Mul (F32)",   "oneDNN 3-step", "Bias+GELU+Mul (f32)"),
                 ("Bias + GELU + Mul (BF16)",  "oneDNN 3-step", "Bias+GELU+Mul (bf16)"),
@@ -302,7 +302,7 @@ LOCALES = {
             "t3_gain_sub": "Mode A -{pct:.1f}% · C {c_rat:.2f}×",
             "t3_ebw_tpl": "{us:.1f} μs <tspan font-size=\"19\" font-weight=\"500\" fill=\"{sec}\">(C: {c_us:.1f} μs · {c_bw:.1f} GB/s)</tspan>",
             "t3_dnn_tpl": "{us:.1f} μs <tspan font-size=\"19\" fill=\"{muted}\">(C: {c_us:.1f} μs)</tspan>",
-            "t3_row_desc": "Eliminates intermediate DRAM hops: Mode A {d_us:.1f}→{a_us:.1f} μs; Pure GPU Mode C {dc_us:.1f}→{ac_us:.1f} μs",
+            "t3_row_desc": "Eliminates intermediate global memory traffic: Mode A {d_us:.1f}→{a_us:.1f} μs; Device Mode C {dc_us:.1f}→{ac_us:.1f} μs",
             "footer_left": "Env: Intel Arc A770 · Win11 25H2 · Driver 32.0.101.9150 · oneAPI 2026.2 · oneDNN 3.13.2 · 100% Tensor Verified (0 Err) · Right bars normalized to Mode A oneDNN latency = 100%.",
             "footer_right": "Aurex v0.2 · Domain-I & Tier-3 · Mode A+C Verified",
         },

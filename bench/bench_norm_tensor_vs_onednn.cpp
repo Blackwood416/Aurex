@@ -113,7 +113,7 @@ void bench_layernorm(AuditRuntime& rt, DeviceArena& arena) {
             std::string path;
             auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_layernorm_bf16_l0(ctx, cl, dx, &dw, &db, do_aur, eps);
-            }, path, false);
+            }, path, true);
             auto acc = verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 3e-2);
             const double bytes = (2.0 * n + 2.0 * c.cols) * 2.0;
             rt.record("LAYERNORM", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
@@ -154,7 +154,7 @@ void bench_layernorm(AuditRuntime& rt, DeviceArena& arena) {
             std::string path;
             auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_layernorm_f32_l0(ctx, cl, dx, &dw, &db, do_aur, eps);
-            }, path, false);
+            }, path, true);
             auto acc = verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 2e-4, 2e-4);
             const double bytes = (2.0 * n + 2.0 * c.cols) * 4.0;
             rt.record("LAYERNORM", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
@@ -234,7 +234,7 @@ void bench_groupnorm(AuditRuntime& rt, DeviceArena& arena) {
             std::string path;
             auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_groupnorm_bf16_l0(ctx, cl, dx, c.G, &dw, &db, do_aur, eps);
-            }, path, false);
+            }, path, true);
             auto acc = verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 3e-2, 3e-2);
             const double bytes = 2.0 * n * 2.0;
             rt.record("GROUPNORM", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
@@ -275,7 +275,7 @@ void bench_groupnorm(AuditRuntime& rt, DeviceArena& arena) {
             std::string path;
             auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_groupnorm_f32_l0(ctx, cl, dx, c.G, &dw, &db, do_aur, eps);
-            }, path, false);
+            }, path, true);
             auto acc = verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 2e-4, 2e-4);
             const double bytes = 2.0 * n * 4.0;
             rt.record("GROUPNORM", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
@@ -346,7 +346,7 @@ void bench_groupnorm_layout_control(AuditRuntime& rt, DeviceArena& arena) {
         auto t_aur = rt.measure_aur_l0(reps, [&](ze_command_list_handle_t cl) {
             return is_bf16 ? detail::append_groupnorm_bf16_l0(ctx, cl, dx_tv, G, &dw_tv, &db_tv, do_tv, eps)
                            : detail::append_groupnorm_f32_l0(ctx, cl, dx_tv, G, &dw_tv, &db_tv, do_tv, eps);
-        }, aur_path, false);
+        }, aur_path, true);
         std::printf("  [GN_CTRL %s Aurex %s] A=%7.2f us | B=%7.2f us | C=%7.2f us | path=%s\n",
                     dt_str, "nchw", t_aur.a_us, t_aur.b_us, t_aur.c_us, aur_path.c_str());
 
@@ -428,7 +428,7 @@ void bench_softmax_bf16(AuditRuntime& rt, DeviceArena& arena) {
         std::string path;
         auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_softmax_bf16_l0(ctx, cl, dx, do_aur);
-        }, path, false);
+        }, path, true);
         auto acc = verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 2e-2, 2e-2);
         const double bytes = 2.0 * n * 2.0;
         rt.record("SOFTMAX_BF16", c.label, t_dnn, t_aur, bytes, "GB/s", pd.impl_info_str(), path, acc);
@@ -521,7 +521,7 @@ void bench_reduction(AuditRuntime& rt, DeviceArena& arena) {
         auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return c.is_bf16 ? detail::append_reduce_bf16_l0(ctx, cl, din, do_aur, c.axis, c.op)
                              : detail::append_reduce_f32_l0(ctx, cl, din, do_aur, c.axis, c.op);
-        }, path, false);
+        }, path, true);
         auto acc = c.is_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n_out, 5e-2, 3e-2)
                              : verify_full_f32(ctx, do_aur.data, do_dnn.data, n_out, 1e-3, 5e-4);
         const double bytes = static_cast<double>(n_in + n_out) * static_cast<double>(eb);
@@ -571,7 +571,7 @@ void bench_reorder_glue(AuditRuntime& rt, DeviceArena& arena) {
             std::string path;
             auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_transpose_2d_l0(ctx, cl, din, do_aur);
-            }, path, false);
+            }, path, true);
             auto acc = verify_full_bytes(ctx, do_aur.data, do_dnn.data, n * eb);
             rt.record("TRANSPOSE_2D", c.label, t_dnn, t_aur, 2.0 * n * eb, "GB/s", pd.impl_info_str(), path, acc);
         }
@@ -625,7 +625,7 @@ void bench_reorder_glue(AuditRuntime& rt, DeviceArena& arena) {
             std::string path;
             auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_permute_l0(ctx, cl, din, do_aur, c.perm);
-            }, path, false);
+            }, path, true);
             auto acc = verify_full_bytes(ctx, do_aur.data, do_dnn.data, n * eb);
             rt.record("PERMUTE", c.label, t_dnn, t_aur, 2.0 * n * eb, "GB/s", pd.impl_info_str(), path, acc);
         }
@@ -664,7 +664,7 @@ void bench_reorder_glue(AuditRuntime& rt, DeviceArena& arena) {
             std::string path;
             auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
                 return detail::append_cast_tensor_l0(ctx, cl, din, do_aur);
-            }, path, false);
+            }, path, true);
             auto acc = c.f32_to_bf16 ? verify_full_bf16(ctx, do_aur.data, do_dnn.data, n, 1e-3, 1e-2)
                                      : verify_full_f32(ctx, do_aur.data, do_dnn.data, n, 1e-6, 1e-6);
             const double bytes = static_cast<double>(n) * (dtype_size(src_adt) + dtype_size(dst_adt));
@@ -758,7 +758,7 @@ void bench_concat(AuditRuntime& rt, DeviceArena& arena) {
         std::string path;
         auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_concat_l0(ctx, cl, ins, do_aur, c.axis);
-        }, path, false);
+        }, path, true);
         auto acc = verify_full_bytes(ctx, do_aur.data, do_dnn.data, out_num * eb);
         rt.record("CONCAT", c.label, t_dnn, t_aur, 2.0 * out_num * eb, "GB/s", pd.impl_info_str(), path, acc);
     }

@@ -33,6 +33,13 @@ ACC_RE = re.compile(
     r"max_abs=(\S+)\s+max_rel=(\S+)\s+rmse=(\S+)\s*$"
 )
 
+STAT_RE = re.compile(
+    r"^\s*\[STAT\]\s+w=(\d+)\s+n=(\d+)\s+reps=(\d+)\s*\|\s*"
+    r"A_iqr:\s*dnn=([\d.]+)%\s*\[([\d.]+)\.\.([\d.]+)\]\s+aur=([\d.]+)%\s*\[([\d.]+)\.\.([\d.]+)\]\s*\|\s*"
+    r"B_iqr:\s*dnn=([\d.]+)%\s+aur=([\d.]+)%\s*\|\s*"
+    r"C_iqr:\s*dnn=([\d.]+)%\s+aur=([\d.]+)%\s*$"
+)
+
 GN_AUR_RE = re.compile(
     r"^\s*\[GN_CTRL\s+(BF16|F32)\s+Aurex\s+(\S+)\]\s+A=\s*([\d.]+)\s+us\s*\|\s*B=\s*([\d.]+)\s+us\s*\|\s*C=\s*([\d.]+)\s+us\s*\|\s*path=(\S+)\s*$"
 )
@@ -239,10 +246,29 @@ def parse_suite(suite_tag: str, path: str):
                 "max_rel_err": float(m_acc.group(6)),
                 "rmse": float(m_acc.group(7)),
             }
+            continue
+
+        m_st = STAT_RE.match(line)
+        if m_st and pending_row is not None:
+            pending_row["stability"] = {
+                "warmup": int(m_st.group(1)),
+                "samples": int(m_st.group(2)),
+                "reps": int(m_st.group(3)),
+                "a_dnn_iqr_pct": float(m_st.group(4)),
+                "a_dnn_min_us": float(m_st.group(5)),
+                "a_dnn_max_us": float(m_st.group(6)),
+                "a_aur_iqr_pct": float(m_st.group(7)),
+                "a_aur_min_us": float(m_st.group(8)),
+                "a_aur_max_us": float(m_st.group(9)),
+                "b_dnn_iqr_pct": float(m_st.group(10)),
+                "b_aur_iqr_pct": float(m_st.group(11)),
+                "c_dnn_iqr_pct": float(m_st.group(12)),
+                "c_aur_iqr_pct": float(m_st.group(13)),
+            }
             rows.append(pending_row)
             pending_row = None
 
-    assert pending_row is None, f"Row without [ACC] in {path}: {pending_row}"
+    assert pending_row is None, f"Row without [ACC]+[STAT] in {path}: {pending_row}"
     return rows, gn_ctrl
 
 
@@ -334,6 +360,34 @@ def main():
         },
     }
 
+    def iqr_summary(key: str):
+        vals = sorted(c["stability"][key] for c in all_cases)
+        return {
+            "median_iqr_pct": round(pct(vals, 0.50), 2),
+            "p90_iqr_pct": round(pct(vals, 0.90), 2),
+            "max_iqr_pct": round(vals[-1], 2),
+        }
+
+    stability_summary = {
+        "warmup_iterations": sorted({c["stability"]["warmup"] for c in all_cases}),
+        "sample_counts": sorted({c["stability"]["samples"] for c in all_cases}),
+        "mode_b_reps_range": [
+            min(c["stability"]["reps"] for c in all_cases),
+            max(c["stability"]["reps"] for c in all_cases),
+        ],
+        "frequency_control": (
+            "Windows 11 25H2 (High Performance power scheme), Intel Graphics Driver 32.0.101.9150 "
+            "default WDDM DVFS (no external core-clock pinning), exclusive ops/gpu_lease.py lock "
+            "with >=0.5s cooldown between processes."
+        ),
+        "mode_a_dnn": iqr_summary("a_dnn_iqr_pct"),
+        "mode_a_aur": iqr_summary("a_aur_iqr_pct"),
+        "mode_b_dnn": iqr_summary("b_dnn_iqr_pct"),
+        "mode_b_aur": iqr_summary("b_aur_iqr_pct"),
+        "mode_c_dnn": iqr_summary("c_dnn_iqr_pct"),
+        "mode_c_aur": iqr_summary("c_aur_iqr_pct"),
+    }
+
     payload = {
         "metadata": {
             "project": "Aurex v0.2",
@@ -359,6 +413,7 @@ def main():
                 "max_rel_err": worst_rel,
                 "worst_rmse": worst_rmse,
             },
+            "stability_summary": stability_summary,
         },
         "summary": subsets["all_benchmarks"]["mode_a"],
         "subsets": subsets,

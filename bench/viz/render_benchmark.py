@@ -603,9 +603,20 @@ def build_domain1_svg(data: dict, lang: str) -> str:
 
     # Bottom technical note box (including GroupNorm Layout Control + Unclassified example)
     sm16 = find_case(cases, "Aurex FP16 Line", "32x32768 (vocab)")
+    gn_main = find_case(cases, "Aurex Module-2", "GN_BF16 4x256x56x56 G32")
+    gn_bf16 = {x["layout"]: x for x in data["gn_layout_control"] if x["dtype"] == "BF16"}
+    line1_markup = txt["notes_line1"].format(
+        nchw_d=gn_bf16["tag::nchw + dst::nchw"]["a_us"],
+        nhwc_d=gn_bf16["tag::nhwc + dst::nhwc"]["a_us"],
+        c16_d=gn_bf16["tag::nChw16c + dst::any"]["a_us"],
+        c8_d=gn_bf16["tag::nChw8c  + dst::any"]["a_us"],
+        a_b=gn_bf16["nchw"]["a_us"],
+        a_m=gn_main["aurex_a_us"],
+        c_b=gn_bf16["nchw"]["c_us"],
+    )
     parts.append(f'  <rect x="96" y="1848" width="2232" height="146" rx="8" fill="{BG_HIGHLIGHT}" stroke="{BORDER_SUBTLE}" stroke-width="1.5"/>')
     parts.append(f'  <text x="122" y="1888" class="sans" font-size="23" font-weight="700" fill="{TEXT_SECONDARY}">{esc(txt["notes_title"])}</text>')
-    parts.append(f'  <text x="122" y="1928" class="sans" font-size="20" fill="{TEXT_MUTED}">{esc(txt["notes_line1"])}</text>')
+    parts.append(f'  <text x="122" y="1928" class="sans" font-size="20" fill="{TEXT_MUTED}">{esc(line1_markup)}</text>')
     line2_markup = txt["notes_line2"].format(
         aval=sm16["aurex_a_val"], oval=sm16["onednn_a_val"], ratio=sm16["ratio_a"],
         c_aur=sm16["aurex_c_val"], c_dnn=sm16["onednn_c_val"], c_rat=sm16["ratio_c"],
@@ -642,7 +653,9 @@ def build_domain1_svg(data: dict, lang: str) -> str:
             parts.append(f'  <text x="{cx_cur + bw + 24:.1f}" y="495" text-anchor="middle" class="mono" font-size="22" font-weight="700" fill="{AUREX_CYAN}">→</text>')
         cx_cur += bw + 48
 
-    parts.append(f'  <text x="{rx0 + 22}" y="538" class="sans" font-size="19" fill="{TEXT_MUTED}">{esc(txt["dag_note"])}</text>')
+    t3_c_ratios = [find_case(cases, "Aurex Eltwise", n_sub)["ratio_c"] for _, _, n_sub in txt["t3_rows"]]
+    dag_note_markup = txt["dag_note"].format(t3_c_min=min(t3_c_ratios), t3_c_max=max(t3_c_ratios))
+    parts.append(f'  <text x="{rx0 + 22}" y="538" class="sans" font-size="19" fill="{TEXT_MUTED}">{esc(dag_note_markup)}</text>')
 
     tx0 = rx0
     tx_max = lay["t3_bar_xmax"]

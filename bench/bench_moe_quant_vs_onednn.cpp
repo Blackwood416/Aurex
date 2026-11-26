@@ -142,7 +142,7 @@ void bench_grouped_gemm_vs_onednn(AuditRuntime& rt, DeviceArena& arena) {
         std::string path;
         auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_grouped_gemm_bf16_l0(ctx, cl, dA, dW, dOff, dC_aur, c.trans_b, nullptr);
-        }, path, false);
+        }, path, true);
 
         auto acc = verify_full_bf16(ctx, dC_aur.data, dC_dnn.data, nC, 5e-2, 3.5e-2);
         rt.record("MOE_GROUPED", c.label, t_dnn, t_aur, 2.0 * T * c.N * c.K, "TFLOPS",
@@ -282,7 +282,7 @@ void bench_w8a16_gemv_vs_onednn(AuditRuntime& rt, DeviceArena& arena) {
         std::string path;
         auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_gemv_w8a16_bf16_l0(ctx, cl, dW, dSc, dX, dY_aur, c.gs, zp_ptr, nullptr);
-        }, path, false);
+        }, path, true);
 
         auto acc = verify_full_bf16(ctx, dY_aur.data, dY_dnn.data, nY, 5e-2, 3.5e-2);
         const double bytes = static_cast<double>(nW) + static_cast<double>(nSc) * (c.is_u8 ? 5.0 : 4.0) +
@@ -413,7 +413,7 @@ void bench_w8a16_gemm_vs_onednn(AuditRuntime& rt, DeviceArena& arena) {
         std::string path;
         auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_gemm_w8a16_bf16_l0(ctx, cl, dA, dW, dSc, dC_aur, c.gs, zp_ptr, nullptr);
-        }, path, false);
+        }, path, true);
 
         auto acc = verify_full_bf16(ctx, dC_aur.data, dC_dnn.data, nC, 5e-2, 3.5e-2);
         rt.record("W8A16_GEMM", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TFLOPS",
@@ -515,7 +515,7 @@ void bench_w8a8_gemm_vs_onednn(AuditRuntime& rt, DeviceArena& arena) {
         std::string path;
         auto t_aur = rt.measure_aur_l0(c.reps, [&](ze_command_list_handle_t cl) {
             return detail::append_gemm_w8a8_bf16_l0(ctx, cl, dA, dAs, dW, dWs, dC_aur, bp);
-        }, path, false);
+        }, path, true);
 
         auto acc = verify_full_bf16(ctx, dC_aur.data, dC_dnn.data, nC, 5e-2, 3.5e-2);
         rt.record("W8A8_GEMM", c.label, t_dnn, t_aur, 2.0 * c.M * c.N * c.K, "TOPS",

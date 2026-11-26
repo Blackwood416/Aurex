@@ -37,8 +37,45 @@ inline double steady_now_us() {
     return std::chrono::duration<double, std::micro>(clock::now().time_since_epoch()).count();
 }
 
+inline double percentile_sorted(const std::vector<double>& s, double p) {
+    if (s.empty()) return 0.0;
+    const double idx = p * static_cast<double>(s.size() - 1);
+    const size_t lo = static_cast<size_t>(idx);
+    const size_t hi = std::min(s.size() - 1, lo + 1);
+    const double frac = idx - static_cast<double>(lo);
+    return s[lo] * (1.0 - frac) + s[hi] * frac;
+}
+
+struct SampleStats {
+    double median = 0.0;
+    double min_v = 0.0;
+    double p25 = 0.0;
+    double p75 = 0.0;
+    double max_v = 0.0;
+
+    double iqr_pct() const noexcept {
+        return (median > 0.0) ? ((p75 - p25) / median * 100.0) : 0.0;
+    }
+    SampleStats scaled(double div) const noexcept {
+        if (div <= 0.0) return *this;
+        return {median / div, min_v / div, p25 / div, p75 / div, max_v / div};
+    }
+};
+
+inline SampleStats summarize_samples(std::vector<double>& t) {
+    if (t.empty()) return {};
+    std::sort(t.begin(), t.end());
+    SampleStats st;
+    st.median = t[t.size() / 2];
+    st.min_v = t.front();
+    st.p25 = percentile_sorted(t, 0.25);
+    st.p75 = percentile_sorted(t, 0.75);
+    st.max_v = t.back();
+    return st;
+}
+
 template <typename Fn>
-inline double median_wall_us(Fn&& fn, int warmup, int samples) {
+inline SampleStats measure_wall_stats(Fn&& fn, int warmup, int samples) {
     for (int w = 0; w < warmup; ++w) fn();
     std::vector<double> t;
     t.reserve(std::max(1, samples));
@@ -47,20 +84,28 @@ inline double median_wall_us(Fn&& fn, int warmup, int samples) {
         fn();
         t.push_back(steady_now_us() - t0);
     }
-    std::sort(t.begin(), t.end());
-    return t[t.size() / 2];
+    return summarize_samples(t);
 }
 
 template <typename Fn>
-inline double median_sample(Fn&& sample_fn, int warmup, int samples) {
+inline SampleStats measure_sample_stats(Fn&& sample_fn, int warmup, int samples) {
     for (int w = 0; w < warmup; ++w) (void)sample_fn();
     std::vector<double> t;
     t.reserve(std::max(1, samples));
     for (int s = 0; s < std::max(1, samples); ++s) {
         t.push_back(sample_fn());
     }
-    std::sort(t.begin(), t.end());
-    return t[t.size() / 2];
+    return summarize_samples(t);
+}
+
+template <typename Fn>
+inline double median_wall_us(Fn&& fn, int warmup, int samples) {
+    return measure_wall_stats(std::forward<Fn>(fn), warmup, samples).median;
+}
+
+template <typename Fn>
+inline double median_sample(Fn&& sample_fn, int warmup, int samples) {
+    return measure_sample_stats(std::forward<Fn>(sample_fn), warmup, samples).median;
 }
 
 inline bool is_ref_impl(const std::string& impl) {
@@ -74,6 +119,12 @@ struct ModeTimings {
     double a_us = 0.0;
     double b_us = 0.0;
     double c_us = 0.0;
+    SampleStats a_st{};
+    SampleStats b_st{};
+    SampleStats c_st{};
+    int warmup = 3;
+    int samples = 10;
+    int reps = 1;
 };
 
 struct AccuracyStats {
@@ -171,30 +222,36 @@ public:
                                  int warmup = 3, int samples = 10) {
         ModeTimings out;
         const int nsamples = samples * cfg.sample_mult;
+        out.warmup = warmup;
+        out.samples = nsamples;
+        out.reps = reps;
         for (int w = 0; w < warmup; ++w) {
             prim.execute(strm, args);
             strm.wait();
         }
         if (has_mode(cfg.modes, ModeMask::A)) {
-            out.a_us = median_wall_us([&]() {
+            out.a_st = measure_wall_stats([&]() {
                 prim.execute(strm, args);
                 strm.wait();
             }, 1, nsamples);
+            out.a_us = out.a_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::B)) {
-            out.b_us = median_wall_us([&]() {
+            out.b_st = measure_wall_stats([&]() {
                 for (int r = 0; r < reps; ++r) prim.execute(strm, args);
                 strm.wait();
-            }, 1, nsamples) / reps;
+            }, 1, nsamples).scaled(static_cast<double>(reps));
+            out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
-            out.c_us = median_sample([&]() {
+            out.c_st = measure_sample_stats([&]() {
                 auto ev = dnnl::sycl_interop::execute(prim, prof_strm, args);
                 prof_q.wait();
                 const auto s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
                 const auto e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
                 return static_cast<double>(e - s) * 1e-3;
             }, warmup, nsamples);
+            out.c_us = out.c_st.median;
         }
         return out;
     }
@@ -206,25 +263,30 @@ public:
                                   int warmup = 3, int samples = 10) {
         ModeTimings out;
         const int nsamples = samples * cfg.sample_mult;
+        out.warmup = warmup;
+        out.samples = nsamples;
+        out.reps = reps;
         for (int w = 0; w < warmup; ++w) {
             exec_iter(strm, nullptr);
             strm.wait();
         }
         if (has_mode(cfg.modes, ModeMask::A)) {
-            out.a_us = median_wall_us([&]() {
+            out.a_st = measure_wall_stats([&]() {
                 exec_iter(strm, nullptr);
                 strm.wait();
             }, 1, nsamples);
+            out.a_us = out.a_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::B)) {
-            out.b_us = median_wall_us([&]() {
+            out.b_st = measure_wall_stats([&]() {
                 for (int r = 0; r < reps; ++r) exec_iter(strm, nullptr);
                 strm.wait();
-            }, 1, nsamples) / reps;
+            }, 1, nsamples).scaled(static_cast<double>(reps));
+            out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
             std::vector<sycl::event> evs;
-            out.c_us = median_sample([&]() {
+            out.c_st = measure_sample_stats([&]() {
                 evs.clear();
                 exec_iter(prof_strm, &evs);
                 prof_q.wait();
@@ -236,6 +298,7 @@ public:
                 }
                 return total_ns * 1e-3;
             }, warmup, nsamples);
+            out.c_us = out.c_st.median;
         }
         return out;
     }
@@ -247,21 +310,25 @@ public:
                                int warmup = 3, int samples = 10) {
         ModeTimings out;
         const int nsamples = samples * cfg.sample_mult;
+        out.warmup = warmup;
+        out.samples = nsamples;
+        out.reps = reps;
         ze_command_list_desc_t cl_desc{
             ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
 
-        // Mode A: single op + sync wait
+        // Mode A: pre-recorded single-op command list + sync wait
         if (has_mode(cfg.modes, ModeMask::A)) {
             ze_command_list_handle_t cl_a = nullptr;
             ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl_a),
                      "zeCommandListCreate(A)");
             path_out = append_fn(cl_a);
             ze_check(zeCommandListClose(cl_a), "zeCommandListClose(A)");
-            out.a_us = median_wall_us([&]() { ctx.execute_command_list(cl_a, true); }, warmup, nsamples);
+            out.a_st = measure_wall_stats([&]() { ctx.execute_command_list(cl_a, true); }, warmup, nsamples);
+            out.a_us = out.a_st.median;
             ze_check(zeCommandListDestroy(cl_a), "zeCommandListDestroy(A)");
         }
 
-        // Mode B: reps ops in closed batch list / reps
+        // Mode B: reps ops in closed batch list (with intra-batch barriers against WAW hazards) / reps
         if (has_mode(cfg.modes, ModeMask::B)) {
             ze_command_list_handle_t cl_b = nullptr;
             ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl_b),
@@ -274,11 +341,13 @@ public:
                 }
             }
             ze_check(zeCommandListClose(cl_b), "zeCommandListClose(B)");
-            out.b_us = median_wall_us([&]() { ctx.execute_command_list(cl_b, true); }, warmup, nsamples) / reps;
+            out.b_st = measure_wall_stats([&]() { ctx.execute_command_list(cl_b, true); }, warmup, nsamples)
+                           .scaled(static_cast<double>(reps));
+            out.b_us = out.b_st.median;
             ze_check(zeCommandListDestroy(cl_b), "zeCommandListDestroy(B)");
         }
 
-        // Mode C: GPU WriteGlobalTimestamp around single op
+        // Mode C: GPU WriteGlobalTimestamp + explicit barriers around single op
         if (has_mode(cfg.modes, ModeMask::C)) {
             uint64_t* ts = ts_pair();
             ze_command_list_handle_t cl_c = nullptr;
@@ -292,10 +361,11 @@ public:
             ze_check(zeCommandListAppendBarrier(cl_c, nullptr, 0, nullptr), "ts_b2");
             ze_check(zeCommandListAppendWriteGlobalTimestamp(cl_c, ts + 1, nullptr, 0, nullptr), "ts1");
             ze_check(zeCommandListClose(cl_c), "zeCommandListClose(C)");
-            out.c_us = median_sample([&]() {
+            out.c_st = measure_sample_stats([&]() {
                 ctx.execute_command_list(cl_c, true);
                 return ts_elapsed_us();
             }, warmup, nsamples);
+            out.c_us = out.c_st.median;
             ze_check(zeCommandListDestroy(cl_c), "zeCommandListDestroy(C)");
         }
         return out;
@@ -307,6 +377,9 @@ public:
                                   std::string& path_out, int warmup = 3, int samples = 10) {
         ModeTimings out;
         const int nsamples = samples * cfg.sample_mult;
+        out.warmup = warmup;
+        out.samples = nsamples;
+        out.reps = reps;
 
         if (has_mode(cfg.modes, ModeMask::A)) {
             work.reset();
@@ -314,7 +387,8 @@ public:
             emit_once(gb);
             ExecutableGraph ex = gb.compile(true, true, nullptr);
             if (!ex.stats().lowered_plan.empty()) path_out = ex.stats().lowered_plan[0];
-            out.a_us = median_wall_us([&]() { ex.replay(true); }, warmup, nsamples);
+            out.a_st = measure_wall_stats([&]() { ex.replay(true); }, warmup, nsamples);
+            out.a_us = out.a_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::B)) {
             work.reset();
@@ -322,7 +396,9 @@ public:
             for (int r = 0; r < reps; ++r) emit_once(gb);
             ExecutableGraph ex = gb.compile(true, true, nullptr);
             if (path_out.empty() && !ex.stats().lowered_plan.empty()) path_out = ex.stats().lowered_plan[0];
-            out.b_us = median_wall_us([&]() { ex.replay(true); }, warmup, nsamples) / reps;
+            out.b_st = measure_wall_stats([&]() { ex.replay(true); }, warmup, nsamples)
+                           .scaled(static_cast<double>(reps));
+            out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
             work.reset();
@@ -330,10 +406,11 @@ public:
             emit_once(gb);
             ExecutableGraph ex = gb.compile(true, true, ts_pair());
             if (path_out.empty() && !ex.stats().lowered_plan.empty()) path_out = ex.stats().lowered_plan[0];
-            out.c_us = median_sample([&]() {
+            out.c_st = measure_sample_stats([&]() {
                 ex.replay(true);
                 return ts_elapsed_us();
             }, warmup, nsamples);
+            out.c_us = out.c_st.median;
         }
         return out;
     }
@@ -377,6 +454,15 @@ public:
             "      [ACC] val=%zu/%zu mism=%zu nan_inf=%zu max_abs=%.4g max_rel=%.4g rmse=%.4g\n",
             acc.validated_elems, acc.total_elems, acc.mismatched_elems, acc.nan_inf_count,
             acc.max_abs_err, acc.max_rel_err, acc.rmse);
+        std::printf(
+            "      [STAT] w=%d n=%d reps=%d | "
+            "A_iqr: dnn=%.2f%% [%.2f..%.2f] aur=%.2f%% [%.2f..%.2f] | "
+            "B_iqr: dnn=%.2f%% aur=%.2f%% | C_iqr: dnn=%.2f%% aur=%.2f%%\n",
+            aur.warmup, aur.samples, aur.reps,
+            dnn.a_st.iqr_pct(), dnn.a_st.min_v, dnn.a_st.max_v,
+            aur.a_st.iqr_pct(), aur.a_st.min_v, aur.a_st.max_v,
+            dnn.b_st.iqr_pct(), aur.b_st.iqr_pct(),
+            dnn.c_st.iqr_pct(), aur.c_st.iqr_pct());
 
         rows.push_back({cat, name, dnn, aur, work_units, unit, dnn_impl, is_ref, aur_path, acc});
     }
@@ -403,6 +489,22 @@ public:
             std::printf("  %-26s: %d WIN | %d TIE | %d LOSE | n=%d | geomean=%.3fx\n",
                         label, w, t, l, n, gm);
         };
+        auto summarize_iqr = [&](const char* label, ModeMask bit) {
+            std::vector<double> d_iqrs, a_iqrs;
+            for (const auto& r : rows) {
+                const auto& dst = (bit == ModeMask::A) ? r.dnn.a_st : ((bit == ModeMask::B) ? r.dnn.b_st : r.dnn.c_st);
+                const auto& ast = (bit == ModeMask::A) ? r.aur.a_st : ((bit == ModeMask::B) ? r.aur.b_st : r.aur.c_st);
+                if (dst.median > 0.0) d_iqrs.push_back(dst.iqr_pct());
+                if (ast.median > 0.0) a_iqrs.push_back(ast.iqr_pct());
+            }
+            if (d_iqrs.empty() || a_iqrs.empty()) return;
+            std::sort(d_iqrs.begin(), d_iqrs.end());
+            std::sort(a_iqrs.begin(), a_iqrs.end());
+            std::printf("  %-26s: dnn med=%.2f%% p90=%.2f%% max=%.2f%% | aur med=%.2f%% p90=%.2f%% max=%.2f%%\n",
+                        label,
+                        percentile_sorted(d_iqrs, 0.50), percentile_sorted(d_iqrs, 0.90), d_iqrs.back(),
+                        percentile_sorted(a_iqrs, 0.50), percentile_sorted(a_iqrs, 0.90), a_iqrs.back());
+        };
 
         size_t total_mism = 0, total_nan = 0, total_val = 0, total_all = 0;
         double worst_abs = 0.0, worst_rel = 0.0, worst_rmse = 0.0;
@@ -420,8 +522,11 @@ public:
         std::printf("\n====================================================================================================\n");
         if (has_mode(cfg.modes, ModeMask::A)) summarize("MODE A (Serialized)", ModeMask::A, false);
         if (has_mode(cfg.modes, ModeMask::B)) summarize("MODE B (Batched)", ModeMask::B, false);
-        if (has_mode(cfg.modes, ModeMask::C)) summarize("MODE C (GPU Timestamp)", ModeMask::C, false);
+        if (has_mode(cfg.modes, ModeMask::C)) summarize("MODE C (Device Timing)", ModeMask::C, false);
         if (has_mode(cfg.modes, ModeMask::A)) summarize("MODE A Non-Reference", ModeMask::A, true);
+        if (has_mode(cfg.modes, ModeMask::A)) summarize_iqr("DISPERSION IQR Mode A", ModeMask::A);
+        if (has_mode(cfg.modes, ModeMask::B)) summarize_iqr("DISPERSION IQR Mode B", ModeMask::B);
+        if (has_mode(cfg.modes, ModeMask::C)) summarize_iqr("DISPERSION IQR Mode C", ModeMask::C);
         std::printf("  VERIFICATION (100%% Full) : validated=%zu/%zu | mism=%zu | nan_inf=%zu | ref_cases=%d | max_abs=%.4g max_rel=%.4g worst_rmse=%.4g\n",
                     total_val, total_all, total_mism, total_nan, ref_cases, worst_abs, worst_rel, worst_rmse);
         std::printf("====================================================================================================\n");
