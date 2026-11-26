@@ -254,15 +254,34 @@ std::string Tier3FusionCompiler::generate_opencl_source(const Tier3ClusterSpec& 
     const bool last_is_red = is_row_reduction_op(spec.nodes.back().kind);
     out_kernel_name = "aurex_tier3_fused";
     out_is_row_kernel = spec.has_row_reduction || last_is_red;
+    constexpr int64_t kTier3RowRegMaxCols = 4096;
+    bool use_reg_cache = false;
+    int reg_per = 0;
     if (out_is_row_kernel) {
         if (!last_is_red) {
             throw AurexException("Tier3ClusterSpec marked has_row_reduction but last node is not a reduction op");
         }
         const Tier3OpKind rk = spec.nodes.back().kind;
-        // Strict A770 WG <= 128 rule: 128 (8 SGs) for Softmax/LayerNorm, 64 (4 SGs) for RmsNorm.
-        out_wg_size = (rk == Tier3OpKind::RmsNorm) ? 64u : 128u;
+        // OpenCL C with intel_reqd_sub_group_size(16):
+        // WG <= 128 is an ESIMD-only constraint (1 item = 1 HW thread).
+        // In OpenCL C (SG=16), WG=256 uses only 16 HW threads (8 WGs/Xe-core = 128/128 threads),
+        // fitting cols <= 4096 into <= 16 scalar floats/item (<= 32 GRF, 0 spill, 0 prologue recompute).
+        if (spec.cols > 0 && spec.cols <= kTier3RowRegMaxCols) {
+            use_reg_cache = true;
+            if (spec.cols <= 512) {
+                out_wg_size = 64u;
+            } else if (spec.cols <= 1024) {
+                out_wg_size = 128u;
+            } else {
+                out_wg_size = 256u;
+            }
+            reg_per = static_cast<int>((spec.cols + static_cast<int64_t>(out_wg_size) - 1) /
+                                       static_cast<int64_t>(out_wg_size));
+        } else {
+            out_wg_size = (rk == Tier3OpKind::RmsNorm) ? 128u : 256u;
+        }
     } else {
-        out_wg_size = kTier3PointwiseWgSize; // 128 (<= 128)
+        out_wg_size = kTier3PointwiseWgSize; // 128 (8 HW threads @ SG=16)
     }
 
     // Collect ordered external inputs and outputs (matching argument binding order).
@@ -499,6 +518,172 @@ std::string Tier3FusionCompiler::generate_opencl_source(const Tier3ClusterSpec& 
     };
 
     const std::string red_in_var = "v_" + std::to_string(red_node.in0);
+
+    if (use_reg_cache) {
+        // Fast GRF row-cached path (cols <= 4096, reg_per <= 16 -> <= 32 GRF, 0 spill):
+        // All accesses to reg_vals[_i] use compile-time constant indices under #pragma unroll
+        // so LLVM SROA promotes the entire array to scalar GRF registers (privateMemSize == 0).
+        os << "    float reg_vals[" << reg_per << "];\n";
+
+        if (red_node.kind == Tier3OpKind::RmsNorm) {
+            os << "    float sum_sq = 0.0f;\n";
+            os << "    #pragma unroll\n";
+            os << "    for (int _i = 0; _i < " << reg_per << "; ++_i) {\n";
+            os << "        const int c = lid + _i * " << out_wg_size << ";\n";
+            os << "        if (c < cols) {\n";
+            emit_prologue_block("            ", true);
+            os << "            float xval = " << red_in_var << ";\n";
+            os << "            reg_vals[_i] = xval;\n";
+            os << "            sum_sq = fma(xval, xval, sum_sq);\n";
+            os << "        }\n";
+            os << "    }\n";
+            os << "    float sg_sum = sub_group_reduce_add(sum_sq);\n";
+            os << "    if (lane == 0) smem[sg_id] = sg_sum;\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    if (sg_id == 0) {\n";
+            os << "        float val = (lane < " << n_sgs << ") ? smem[lane] : 0.0f;\n";
+            os << "        float tot = sub_group_reduce_add(val);\n";
+            os << "        if (lane == 0) smem[0] = rsqrt(tot / (float)cols + "
+               << fmt_float(red_node.param0) << ");\n";
+            os << "    }\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    const float inv_rms = smem[0];\n\n";
+            os << "    #pragma unroll\n";
+            os << "    for (int _i = 0; _i < " << reg_per << "; ++_i) {\n";
+            os << "        const int c = lid + _i * " << out_wg_size << ";\n";
+            os << "        if (c < cols) {\n";
+            os << "            float pre = reg_vals[_i];\n";
+            if (red_node.in1 >= 0) {
+                os << "            float w = "
+                   << emit_load_expr(red_node.in1, "row_off + (size_t)c", "(size_t)c") << ";\n";
+                os << "            float norm_v = pre * inv_rms * w;\n";
+            } else {
+                os << "            float norm_v = pre * inv_rms;\n";
+            }
+            emit_store_stmt(os, "            ", red_node.out, "row_off + (size_t)c", "norm_v");
+            os << "        }\n";
+            os << "    }\n";
+        } else if (red_node.kind == Tier3OpKind::LayerNorm) {
+            // Single global read + single prologue eval + exact two-pass variance in registers:
+            // Zero per-element division (no Welford div), zero catastrophic cancellation, zero DRAM re-read.
+            os << "    float lsum = 0.0f;\n";
+            os << "    #pragma unroll\n";
+            os << "    for (int _i = 0; _i < " << reg_per << "; ++_i) {\n";
+            os << "        const int c = lid + _i * " << out_wg_size << ";\n";
+            os << "        if (c < cols) {\n";
+            emit_prologue_block("            ", true);
+            os << "            float xval = " << red_in_var << ";\n";
+            os << "            reg_vals[_i] = xval;\n";
+            os << "            lsum += xval;\n";
+            os << "        }\n";
+            os << "    }\n";
+            os << "    float sg_sum = sub_group_reduce_add(lsum);\n";
+            os << "    if (lane == 0) smem[sg_id] = sg_sum;\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    if (sg_id == 0) {\n";
+            os << "        float val = (lane < " << n_sgs << ") ? smem[lane] : 0.0f;\n";
+            os << "        float tot = sub_group_reduce_add(val);\n";
+            os << "        if (lane == 0) row_stats[0] = tot / (float)cols;\n";
+            os << "    }\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    const float row_mean = row_stats[0];\n\n";
+
+            os << "    float lm2 = 0.0f;\n";
+            os << "    #pragma unroll\n";
+            os << "    for (int _i = 0; _i < " << reg_per << "; ++_i) {\n";
+            os << "        const int c = lid + _i * " << out_wg_size << ";\n";
+            os << "        if (c < cols) {\n";
+            os << "            float d = reg_vals[_i] - row_mean;\n";
+            os << "            lm2 = fma(d, d, lm2);\n";
+            os << "        }\n";
+            os << "    }\n";
+            os << "    float sg_m2 = sub_group_reduce_add(lm2);\n";
+            os << "    if (lane == 0) smem[sg_id] = sg_m2;\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    if (sg_id == 0) {\n";
+            os << "        float val = (lane < " << n_sgs << ") ? smem[lane] : 0.0f;\n";
+            os << "        float tot = sub_group_reduce_add(val);\n";
+            os << "        if (lane == 0) row_stats[1] = rsqrt(tot / (float)cols + "
+               << fmt_float(red_node.param0) << ");\n";
+            os << "    }\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    const float inv_std = row_stats[1];\n\n";
+
+            os << "    #pragma unroll\n";
+            os << "    for (int _i = 0; _i < " << reg_per << "; ++_i) {\n";
+            os << "        const int c = lid + _i * " << out_wg_size << ";\n";
+            os << "        if (c < cols) {\n";
+            os << "            float norm_v = (reg_vals[_i] - row_mean) * inv_std;\n";
+            if (red_node.in1 >= 0) {
+                os << "            float w = "
+                   << emit_load_expr(red_node.in1, "row_off + (size_t)c", "(size_t)c") << ";\n";
+                os << "            norm_v *= w;\n";
+            }
+            if (red_node.in2 >= 0) {
+                os << "            float b = "
+                   << emit_load_expr(red_node.in2, "row_off + (size_t)c", "(size_t)c") << ";\n";
+                os << "            norm_v += b;\n";
+            }
+            emit_store_stmt(os, "            ", red_node.out, "row_off + (size_t)c", "norm_v");
+            os << "        }\n";
+            os << "    }\n";
+        } else if (red_node.kind == Tier3OpKind::Softmax) {
+            // Single global read + single prologue eval + register-resident exp & normalize (1 DRAM write total).
+            os << "    float lmax = -3.402823466e+38f;\n";
+            os << "    #pragma unroll\n";
+            os << "    for (int _i = 0; _i < " << reg_per << "; ++_i) {\n";
+            os << "        const int c = lid + _i * " << out_wg_size << ";\n";
+            os << "        if (c < cols) {\n";
+            emit_prologue_block("            ", true);
+            os << "            float xval = " << red_in_var << ";\n";
+            os << "            reg_vals[_i] = xval;\n";
+            os << "            lmax = fmax(lmax, xval);\n";
+            os << "        }\n";
+            os << "    }\n";
+            os << "    float sg_max = sub_group_reduce_max(lmax);\n";
+            os << "    if (lane == 0) smem[sg_id] = sg_max;\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    if (sg_id == 0) {\n";
+            os << "        float val = (lane < " << n_sgs << ") ? smem[lane] : -3.402823466e+38f;\n";
+            os << "        float gmax = sub_group_reduce_max(val);\n";
+            os << "        if (lane == 0) row_stats[0] = gmax;\n";
+            os << "    }\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    const float row_max = row_stats[0];\n\n";
+
+            os << "    float lsum = 0.0f;\n";
+            os << "    #pragma unroll\n";
+            os << "    for (int _i = 0; _i < " << reg_per << "; ++_i) {\n";
+            os << "        const int c = lid + _i * " << out_wg_size << ";\n";
+            os << "        if (c < cols) {\n";
+            os << "            float e = exp(reg_vals[_i] - row_max);\n";
+            os << "            reg_vals[_i] = e;\n";
+            os << "            lsum += e;\n";
+            os << "        }\n";
+            os << "    }\n";
+            os << "    float sg_sum = sub_group_reduce_add(lsum);\n";
+            os << "    if (lane == 0) smem[sg_id] = sg_sum;\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    if (sg_id == 0) {\n";
+            os << "        float val = (lane < " << n_sgs << ") ? smem[lane] : 0.0f;\n";
+            os << "        float gsum = sub_group_reduce_add(val);\n";
+            os << "        if (lane == 0) row_stats[1] = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;\n";
+            os << "    }\n";
+            os << "    barrier(CLK_LOCAL_MEM_FENCE);\n";
+            os << "    const float inv_sum = row_stats[1];\n\n";
+
+            os << "    #pragma unroll\n";
+            os << "    for (int _i = 0; _i < " << reg_per << "; ++_i) {\n";
+            os << "        const int c = lid + _i * " << out_wg_size << ";\n";
+            os << "        if (c < cols) {\n";
+            os << "            float out_v = reg_vals[_i] * inv_sum;\n";
+            emit_store_stmt(os, "            ", red_node.out, "row_off + (size_t)c", "out_v");
+            os << "        }\n";
+            os << "    }\n";
+        }
+        os << "}\n";
+        return os.str();
+    }
 
     if (red_node.kind == Tier3OpKind::RmsNorm) {
         os << "    float sum_sq = 0.0f;\n";
@@ -737,7 +922,7 @@ const Tier3CompiledKernel& Tier3FusionCompiler::compile_or_load(const Tier3Clust
     // Cache key covers OpenCL source + device ID + driver version + schema tag.
     const auto& dev_info = ctx_.device_info();
     std::string key_material = ocl_src + "\n//dev=" + std::to_string(dev_info.device_id) +
-                               "|drv=" + dev_info.driver_version + "|aurex_tier3_v3";
+                               "|drv=" + dev_info.driver_version + "|aurex_tier3_v4";
     const std::string hash = sha256_hex(key_material.data(), key_material.size());
 
     // 1. In-memory cache hit (< 1 us).
@@ -831,6 +1016,12 @@ const Tier3CompiledKernel& Tier3FusionCompiler::compile_or_load(const Tier3Clust
     entry->ocl_source = std::move(ocl_src);
     entry->wg_size = wg_size;
     entry->elems_per_item = is_row_kernel ? 1u : kTier3PointwiseElemsPerItem;
+    if (is_row_kernel && spec.cols > 0 && spec.cols <= 4096) {
+        const int64_t per = (spec.cols + static_cast<int64_t>(wg_size) - 1) / static_cast<int64_t>(wg_size);
+        entry->max_cols = per * static_cast<int64_t>(wg_size);
+    } else {
+        entry->max_cols = 0;
+    }
     entry->is_row_kernel = is_row_kernel;
     entry->from_memory_cache = false;
     entry->from_disk_cache = from_disk;
@@ -848,6 +1039,11 @@ void Tier3FusionCompiler::append_to_command_list(ze_command_list_handle_t cmd_li
                                                  const std::vector<void*>& output_ptrs,
                                                  int64_t rows, int64_t cols) {
     if (rows <= 0 || cols <= 0) return;
+    if (compiled.max_cols > 0 && cols > compiled.max_cols) {
+        throw AurexException("Tier-3 register-cached row kernel invoked with cols=" +
+                             std::to_string(cols) + " exceeding compiled max_cols=" +
+                             std::to_string(compiled.max_cols));
+    }
     ze_kernel_handle_t zk = compiled.ze_kernel;
     uint32_t arg_idx = 0;
     for (void* p : input_ptrs) {

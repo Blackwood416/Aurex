@@ -82,6 +82,7 @@ struct Tier3CompiledKernel {
     std::string ocl_source;
     uint32_t wg_size = 128;
     uint32_t elems_per_item = 1;
+    int64_t max_cols = 0; // >0 when specialized for register-cached rows (cols <= max_cols)
     bool is_row_kernel = false;
     bool from_memory_cache = false;
     bool from_disk_cache = false;
@@ -97,7 +98,11 @@ struct Tier3CacheStats {
 
 // Tier-3 Generic Domain-I DAG Fusion Compiler:
 // - Lowers arbitrary chains/DAGs of pointwise + broadcast + trailing row reduction (RMSNorm/LayerNorm/Softmax)
-//   into a single coalesced OpenCL-C kernel (WG <= 128, F32/BF16/F16 IO with F32 compute).
+//   into a single coalesced OpenCL-C kernel (F32/BF16/F16 IO with F32 compute, intel_reqd_sub_group_size(16)):
+//     * Pointwise DAGs: WG=128 (8 HW threads), 4 coalesced elements/item.
+//     * Row reductions (cols <= 4096): WG <= 256 (<= 16 HW threads @ SG=16) with SROA-safe GRF row caching
+//       (PER <= 16 floats = <= 32 GRF, zero spill, single global read + single prologue eval + exact two-pass variance).
+//     * Row reductions (cols > 4096): streaming multi-pass fallback for arbitrary hidden widths.
 // - Compiles via in-process ocloc64.dll (oclocInvoke -spv_only -device dg2, with ocloc.exe fallback)
 //   -> zeModuleCreate(ZE_MODULE_FORMAT_IL_SPIRV) -> zeModuleGetNativeBinary()
 // - Persists native driver binaries (.zebin) keyed by SHA-256(source + deviceId + driverVersion)

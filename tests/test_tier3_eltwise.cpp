@@ -320,7 +320,12 @@ void test_tier3_layernorm_typed(Context& ctx, DType dt, const char* dt_label,
         out_ptrs.push_back(dout);
 
         const auto& compiled = compiler.compile_or_load(spec);
-        check_true(compiled.wg_size <= 128, "Tier-3 LayerNorm WG <= 128");
+        check_true(compiled.wg_size <= 256, "Tier-3 LayerNorm WG <= 256 (<=16 HW threads @ SG=16)");
+        ze_kernel_properties_t kprops{ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES};
+        if (zeKernelGetProperties(compiled.ze_kernel, &kprops) == ZE_RESULT_SUCCESS) {
+            check_true(kprops.spillMemSize == 0 && kprops.privateMemSize == 0,
+                       "Tier-3 register-cached LayerNorm zero spill & zero privateMemSize");
+        }
         compiler.execute_eager(compiled, in_ptrs, out_ptrs, rows, cols, true);
         ctx.copy_sync(hout.data(), dout, n * sizeof(T));
         if (materialize_sum) ctx.copy_sync(hsum.data(), dsum, n * sizeof(T));
@@ -374,11 +379,81 @@ void test_2_tier3_layernorm_and_cache(Context& ctx) {
     compiler.clear_memory_cache();
     compiler.set_cache_dir(test_cache.string());
 
-    // F32: weight+bias, weight-only, no weight/bias, plus materialized residual sum & large mean shift
+    // F32: weight+bias, weight-only, no weight/bias, materialized residual sum, large mean shift (200 & 1000)
     test_tier3_layernorm_typed<float>(ctx, DType::F32, "F32", true,  true,  false, 5e-4f, 5e-4f);
     test_tier3_layernorm_typed<float>(ctx, DType::F32, "F32", true,  false, false, 5e-4f, 5e-4f);
     test_tier3_layernorm_typed<float>(ctx, DType::F32, "F32", false, false, true,  5e-4f, 5e-4f);
-    test_tier3_layernorm_typed<float>(ctx, DType::F32, "F32-shift", true, true, false, 2e-3f, 2e-3f, 200.0f);
+    test_tier3_layernorm_typed<float>(ctx, DType::F32, "F32-shift200",  true, true, false, 2e-3f, 2e-3f, 200.0f);
+    test_tier3_layernorm_typed<float>(ctx, DType::F32, "F32-shift1000", true, true, false, 2e-3f, 2e-3f, 1000.0f);
+
+    // Verify cols > 4096 streaming fallback path (F32 Add+GELU+LayerNorm on 16x6144)
+    {
+        DeviceArena arena(ctx, 16 * 1024 * 1024);
+        const int rows = 16, cols = 6144;
+        const size_t n = static_cast<size_t>(rows) * cols;
+        std::vector<float> hx(n), hr(n), hw(cols), hb(cols), hout(n);
+        fill_f32(hx, 701, -1.0f, 1.0f);
+        fill_f32(hr, 702, -0.5f, 0.5f);
+        fill_f32(hw, 703, 0.5f, 1.5f);
+        fill_f32(hb, 704, -0.3f, 0.3f);
+        void* dx = arena.allocate(n * sizeof(float));
+        void* dr = arena.allocate(n * sizeof(float));
+        void* dw = arena.allocate(cols * sizeof(float));
+        void* db = arena.allocate(cols * sizeof(float));
+        void* dout = arena.allocate(n * sizeof(float));
+        ctx.copy_sync(dx, hx.data(), n * sizeof(float));
+        ctx.copy_sync(dr, hr.data(), n * sizeof(float));
+        ctx.copy_sync(dw, hw.data(), cols * sizeof(float));
+        ctx.copy_sync(db, hb.data(), cols * sizeof(float));
+        Tier3ClusterSpec spec;
+        spec.rows = rows;
+        spec.cols = cols;
+        spec.has_row_reduction = true;
+        spec.reduction_kind = Tier3OpKind::LayerNorm;
+        spec.values = {
+            {DType::F32, true,  false, false}, // 0: x
+            {DType::F32, true,  false, false}, // 1: r
+            {DType::F32, false, false, false}, // 2: sum
+            {DType::F32, false, false, false}, // 3: gelu
+            {DType::F32, true,  false, true},  // 4: w
+            {DType::F32, true,  false, true},  // 5: b
+            {DType::F32, false, true,  false}, // 6: out
+        };
+        spec.nodes = {
+            {Tier3OpKind::Add,       0,  1, 2, 0.0f, 0.0f, -1},
+            {Tier3OpKind::GELU,      2, -1, 3, 0.0f, 0.0f, -1},
+            {Tier3OpKind::LayerNorm, 3,  4, 6, 1e-5f, 0.0f, 5},
+        };
+        const auto& compiled = compiler.compile_or_load(spec);
+        check_true(compiled.max_cols == 0, "Tier-3 cols > 4096 uses streaming fallback (max_cols == 0)");
+        compiler.execute_eager(compiled, {dx, dr, dw, db}, {dout}, rows, cols, true);
+        ctx.copy_sync(hout.data(), dout, n * sizeof(float));
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            std::vector<double> gvals(cols);
+            double mean = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                const size_t idx = static_cast<size_t>(r) * cols + c;
+                double g = ref_gelu_tanh(static_cast<double>(hx[idx]) + static_cast<double>(hr[idx]));
+                gvals[c] = g;
+                mean += g;
+            }
+            mean /= static_cast<double>(cols);
+            double var = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                double d = gvals[c] - mean;
+                var += d * d;
+            }
+            var /= static_cast<double>(cols);
+            double inv = 1.0 / std::sqrt(var + 1e-5);
+            for (int c = 0; c < cols; ++c) {
+                double ref = (gvals[c] - mean) * inv * hw[c] + hb[c];
+                double got = hout[static_cast<size_t>(r) * cols + c];
+                if (!(std::fabs(got - ref) <= 5e-4 + 5e-4 * std::fabs(ref)) || std::isnan(got)) ++errs;
+            }
+        }
+        check_true(errs == 0, "Tier-3 cols=6144 streaming fallback 0 errors");
+    }
 
     // BF16: weight+bias, weight-only, no weight/bias
     test_tier3_layernorm_typed<bf16>(ctx, DType::BF16, "BF16", true,  true,  true,  3e-2f, 3e-2f);
