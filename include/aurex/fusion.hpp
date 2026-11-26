@@ -43,6 +43,8 @@ enum class Tier3OpKind : uint8_t {
     GeluErf = 22,     // out = 0.5f * x * (1.0f + erf(x * 0.7071067811865475f))
     // Row reduction ops
     LayerNorm = 23,   // row reduction: out[r,c] = ((x - mean) * rsqrt(var + eps)) * w[c] + b[c]
+    // Type conversion (fused in-register across F32/BF16/F16)
+    Cast = 24,        // out = cast(x) (computed in F32, converted on store to out.dtype)
 };
 
 // Describes a single node inside a fused Tier-3 Domain-I DAG cluster.
@@ -70,6 +72,7 @@ struct Tier3ClusterSpec {
     int64_t cols = 0;
     bool has_row_reduction = false;
     Tier3OpKind reduction_kind = Tier3OpKind::RmsNorm;
+    int32_t reduction_node_idx = -1; // index in nodes[] (-1 = auto-detect single reduction node)
     std::vector<Tier3ValueSpec> values;
     std::vector<Tier3NodeSpec> nodes;
 };
@@ -82,7 +85,7 @@ struct Tier3CompiledKernel {
     std::string ocl_source;
     uint32_t wg_size = 128;
     uint32_t elems_per_item = 1;
-    int64_t max_cols = 0; // >0 when specialized for register-cached rows (cols <= max_cols)
+    int64_t max_cols = 0; // >0 when specialized for GRF-cached (<=4096) or SLM-staged (<=8192) rows
     bool is_row_kernel = false;
     bool from_memory_cache = false;
     bool from_disk_cache = false;
@@ -96,13 +99,17 @@ struct Tier3CacheStats {
     double total_compile_ms = 0.0;
 };
 
-// Tier-3 Generic Domain-I DAG Fusion Compiler:
-// - Lowers arbitrary chains/DAGs of pointwise + broadcast + trailing row reduction (RMSNorm/LayerNorm/Softmax)
+// Tier-3 Generic Domain-I DAG Fusion Compiler (v2):
+// - Lowers arbitrary chains/DAGs of pointwise + broadcast + Cast + [Prologue -> RowReduction -> Epilogue]
 //   into a single coalesced OpenCL-C kernel (F32/BF16/F16 IO with F32 compute, intel_reqd_sub_group_size(16)):
-//     * Pointwise DAGs: WG=128 (8 HW threads), 4 coalesced elements/item.
+//     * Pointwise DAGs: WG=128 (8 HW threads), 4 coalesced elements/item, modulo-free 1D broadcast stepping.
 //     * Row reductions (cols <= 4096): WG <= 256 (<= 16 HW threads @ SG=16) with SROA-safe GRF row caching
 //       (PER <= 16 floats = <= 32 GRF, zero spill, single global read + single prologue eval + exact two-pass variance).
-//     * Row reductions (cols > 4096): streaming multi-pass fallback for arbitrary hidden widths.
+//     * Row reductions (4096 < cols <= 8192): WG=256 with 32 KB SLM row-staging (__local float row_slm[8192],
+//       2 WG/DSS resident on A770, zero DRAM re-read, zero Welford divisions).
+//     * Row reductions (cols > 8192): streaming multi-pass fallback for arbitrary hidden widths.
+// - Supports automatic 2D/3D/4D leading-dim flattening, cross-dtype Cast fusion, and dependency-safe
+//   non-adjacent topological clustering.
 // - Compiles via in-process ocloc64.dll (oclocInvoke -spv_only -device dg2, with ocloc.exe fallback)
 //   -> zeModuleCreate(ZE_MODULE_FORMAT_IL_SPIRV) -> zeModuleGetNativeBinary()
 // - Persists native driver binaries (.zebin) keyed by SHA-256(source + deviceId + driverVersion)

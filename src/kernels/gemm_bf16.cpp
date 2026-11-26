@@ -2197,6 +2197,14 @@ void gemm_bf16(Context& ctx, const TensorView& A, const TensorView& B,
         return;
     }
 
+    if (B.layout == BLayout::RowMajor &&
+        ((M < 64 && N % 64 == 0 && K % 64 == 0) ||
+         (M > 64 && M <= 192 && (M % 128 != 0) &&
+          ((M + 127) / 128) * (N / 128) < 32 && N % 64 == 0 && K % 64 == 0))) {
+        gemm_bf16_ext(ctx, A, B, C, epi, bias, residual, 1.0f, false);
+        return;
+    }
+
     if (prefer_grf256) {
         gemm_bf16_grf256(ctx, A, B, C, epi, bias, residual);
         return;
@@ -2286,6 +2294,13 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         }
         dispatch_fast_l0<2>(ctx, cmd_list, A, B, C, epi, bias, residual);
         return std::string("gemm_bf16_esimd_btile192_dpasw[") + epilogue_name(epi) + "]";
+    }
+
+    if (B.layout == BLayout::RowMajor &&
+        ((M < 64 && N % 64 == 0 && K % 64 == 0) ||
+         (M > 64 && M <= 192 && (M % 128 != 0) &&
+          ((M + 127) / 128) * (N / 128) < 32 && N % 64 == 0 && K % 64 == 0))) {
+        return append_gemm_bf16_ext_l0(ctx, cmd_list, A, B, C, epi, bias, residual, 1.0f, false);
     }
 
     if (prefer_grf256) {

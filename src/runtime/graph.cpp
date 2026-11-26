@@ -340,7 +340,7 @@ TensorId GraphBuilder::sdpa_prefill_bf16(TensorId q, TensorId k, TensorId v,
 
 TensorId GraphBuilder::rmsnorm_bf16(TensorId x, TensorId weight, float eps, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::BF16);
+    out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
     node.kind = OpKind::RmsNormBF16;
     node.in0 = x;
@@ -454,7 +454,7 @@ TensorId GraphBuilder::gemm_int4_bf16(TensorId a, TensorId w_packed, TensorId sc
 
 TensorId GraphBuilder::bias_add_bf16(TensorId x, TensorId bias, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::BF16);
+    out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
     node.kind = OpKind::BiasAddBF16;
     node.in0 = x;
@@ -466,7 +466,7 @@ TensorId GraphBuilder::bias_add_bf16(TensorId x, TensorId bias, TensorId out) {
 
 TensorId GraphBuilder::silu_bf16(TensorId x, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::BF16);
+    out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
     node.kind = OpKind::SiLUBF16;
     node.in0 = x;
@@ -477,7 +477,7 @@ TensorId GraphBuilder::silu_bf16(TensorId x, TensorId out) {
 
 TensorId GraphBuilder::mul_bf16(TensorId a, TensorId b, TensorId out) {
     const auto& va = tensors_.at(a.id).view;
-    out = ensure_out_2d(out, va.shape[0], va.shape[1], DType::BF16);
+    out = ensure_out_like(out, va, DType::BF16);
     OpNode node;
     node.kind = OpKind::MulBF16;
     node.in0 = a;
@@ -489,7 +489,7 @@ TensorId GraphBuilder::mul_bf16(TensorId a, TensorId b, TensorId out) {
 
 TensorId GraphBuilder::residual_add_bf16(TensorId x, TensorId residual, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::BF16);
+    out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
     node.kind = OpKind::ResidualAddBF16;
     node.in0 = x;
@@ -501,7 +501,7 @@ TensorId GraphBuilder::residual_add_bf16(TensorId x, TensorId residual, TensorId
 
 TensorId GraphBuilder::residual_add_f32(TensorId x, TensorId residual, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F32);
+    out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
     node.kind = OpKind::ResidualAddF32;
     node.in0 = x;
@@ -513,7 +513,7 @@ TensorId GraphBuilder::residual_add_f32(TensorId x, TensorId residual, TensorId 
 
 TensorId GraphBuilder::mul_f32(TensorId a, TensorId b, TensorId out) {
     const auto& va = tensors_.at(a.id).view;
-    out = ensure_out_2d(out, va.shape[0], va.shape[1], DType::F32);
+    out = ensure_out_like(out, va, DType::F32);
     OpNode node;
     node.kind = OpKind::MulF32;
     node.in0 = a;
@@ -525,7 +525,7 @@ TensorId GraphBuilder::mul_f32(TensorId a, TensorId b, TensorId out) {
 
 TensorId GraphBuilder::bias_add_f32(TensorId x, TensorId bias, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F32);
+    out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
     node.kind = OpKind::BiasAddF32;
     node.in0 = x;
@@ -537,7 +537,7 @@ TensorId GraphBuilder::bias_add_f32(TensorId x, TensorId bias, TensorId out) {
 
 TensorId GraphBuilder::silu_f32(TensorId x, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F32);
+    out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
     node.kind = OpKind::SiLUF32;
     node.in0 = x;
@@ -548,7 +548,7 @@ TensorId GraphBuilder::silu_f32(TensorId x, TensorId out) {
 
 TensorId GraphBuilder::gelu_f32(TensorId x, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F32);
+    out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
     node.kind = OpKind::GELUF32;
     node.in0 = x;
@@ -559,7 +559,7 @@ TensorId GraphBuilder::gelu_f32(TensorId x, TensorId out) {
 
 TensorId GraphBuilder::scale_f32(TensorId x, float alpha, float beta, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F32);
+    out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
     node.kind = OpKind::ScaleF32;
     node.in0 = x;
@@ -572,7 +572,7 @@ TensorId GraphBuilder::scale_f32(TensorId x, float alpha, float beta, TensorId o
 
 TensorId GraphBuilder::rmsnorm_f32(TensorId x, TensorId weight, float eps, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F32);
+    out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
     node.kind = OpKind::RmsNormF32;
     node.in0 = x;
@@ -585,7 +585,7 @@ TensorId GraphBuilder::rmsnorm_f32(TensorId x, TensorId weight, float eps, Tenso
 
 TensorId GraphBuilder::softmax_f32(TensorId x, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F32);
+    out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
     node.kind = OpKind::SoftmaxF32;
     node.in0 = x;
@@ -1214,7 +1214,7 @@ TensorId GraphBuilder::gemv_f16(TensorId w_nk, TensorId x, TensorId out) {
 
 TensorId GraphBuilder::rmsnorm_f16(TensorId x, TensorId weight, float eps, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
     node.kind = OpKind::RmsNormF16;
     node.in0 = x;
@@ -1228,7 +1228,7 @@ TensorId GraphBuilder::rmsnorm_f16(TensorId x, TensorId weight, float eps, Tenso
 TensorId GraphBuilder::layernorm_f16(TensorId x, TensorId weight, TensorId bias,
                                      float eps, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
     node.kind = OpKind::LayerNormF16;
     node.in0 = x;
@@ -1242,7 +1242,7 @@ TensorId GraphBuilder::layernorm_f16(TensorId x, TensorId weight, TensorId bias,
 
 TensorId GraphBuilder::softmax_f16(TensorId x, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
     node.kind = OpKind::SoftmaxF16;
     node.in0 = x;
@@ -1289,7 +1289,7 @@ TensorId GraphBuilder::sdpa_decode_f16(TensorId q, TensorId k_cache, TensorId v_
 
 TensorId GraphBuilder::residual_add_f16(TensorId x, TensorId residual, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
     node.kind = OpKind::ResidualAddF16;
     node.in0 = x;
@@ -1301,7 +1301,7 @@ TensorId GraphBuilder::residual_add_f16(TensorId x, TensorId residual, TensorId 
 
 TensorId GraphBuilder::mul_f16(TensorId a, TensorId b, TensorId out) {
     const auto& va = tensors_.at(a.id).view;
-    out = ensure_out_2d(out, va.shape[0], va.shape[1], DType::F16);
+    out = ensure_out_like(out, va, DType::F16);
     OpNode node;
     node.kind = OpKind::MulF16;
     node.in0 = a;
@@ -1313,7 +1313,7 @@ TensorId GraphBuilder::mul_f16(TensorId a, TensorId b, TensorId out) {
 
 TensorId GraphBuilder::bias_add_f16(TensorId x, TensorId bias, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
     node.kind = OpKind::BiasAddF16;
     node.in0 = x;
@@ -1325,7 +1325,7 @@ TensorId GraphBuilder::bias_add_f16(TensorId x, TensorId bias, TensorId out) {
 
 TensorId GraphBuilder::silu_f16(TensorId x, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
     node.kind = OpKind::SiLUF16;
     node.in0 = x;
@@ -1336,7 +1336,7 @@ TensorId GraphBuilder::silu_f16(TensorId x, TensorId out) {
 
 TensorId GraphBuilder::gelu_f16(TensorId x, TensorId out) {
     const auto& vx = tensors_.at(x.id).view;
-    out = ensure_out_2d(out, vx.shape[0], vx.shape[1], DType::F16);
+    out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
     node.kind = OpKind::GELUF16;
     node.in0 = x;
@@ -1732,7 +1732,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
             }
         }
 
-        // --- Pass 2.5: Tier-3 Generic Domain-I DAG Fusion (OpenCL-C/SPIR-V + disk cache) ---
+        // --- Pass 2.5: Tier-3 Generic Domain-I DAG Fusion v2 (OpenCL-C/SPIR-V + disk cache) ---
         if (enable_tier3_jit) {
             auto to_tier3_kind = [](OpKind k, bool& is_reduction, bool& in1_broadcast) -> int {
                 is_reduction = false;
@@ -1807,6 +1807,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     case OpKind::ClampF32:
                     case OpKind::ClampBF16:
                         return static_cast<int>(Tier3OpKind::Clamp);
+                    case OpKind::CastTensor:
+                        return static_cast<int>(Tier3OpKind::Cast);
                     case OpKind::RmsNormF32:
                     case OpKind::RmsNormBF16:
                     case OpKind::RmsNormF16:
@@ -1829,12 +1831,39 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 }
             };
 
+            auto is_tier3_dtype = [](DType dt) -> bool {
+                return dt == DType::F32 || dt == DType::BF16 || dt == DType::F16;
+            };
+
+            // Flatten any >=2D contiguous tensor [d0, ..., d_{k-2}, d_{k-1}] -> (rows, cols).
+            auto flatten_row_col = [&](const TensorView& v, int64_t& rows, int64_t& cols) -> bool {
+                if (!is_tier3_dtype(v.dtype) || v.ndim < 2) return false;
+                cols = v.shape[v.ndim - 1];
+                int64_t r = 1;
+                for (int d = 0; d < v.ndim - 1; ++d) r *= v.shape[d];
+                if (r <= 0 || cols <= 0) return false;
+                rows = r;
+                return true;
+            };
+
             auto valid_tier3_tensor = [&](TensorId tid, int64_t rows, int64_t cols, bool allow_1d) -> bool {
                 if (!tid.valid()) return true;
                 const auto& v = tensors_[tid.id].view;
-                if (v.dtype != DType::F32 && v.dtype != DType::BF16 && v.dtype != DType::F16) return false;
-                if (v.ndim == 2 && v.shape[0] == rows && v.shape[1] == cols) return true;
+                if (!is_tier3_dtype(v.dtype)) return false;
                 if (allow_1d && v.ndim == 1 && v.shape[0] == cols) return true;
+                int64_t tr = 0, tc = 0;
+                if (flatten_row_col(v, tr, tc) && tr == rows && tc == cols) return true;
+                return false;
+            };
+
+            auto op_uses_any_tid = [&](const OpNode& op, const std::unordered_set<int32_t>& tids) -> bool {
+                auto hit = [&](TensorId tid) { return tid.valid() && tids.count(tid.id) > 0; };
+                if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
+                    for (auto tid : op.tier3->input_tids) if (hit(tid)) return true;
+                    return false;
+                }
+                if (hit(op.in0) || hit(op.in1) || hit(op.in2) || hit(op.in3) || hit(op.in4)) return true;
+                for (auto tid : op.extra_ins) if (hit(tid)) return true;
                 return false;
             };
 
@@ -1846,15 +1875,20 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 }
                 bool is_red0 = false, bcast0 = false;
                 int tk0 = to_tier3_kind(ops_[i].kind, is_red0, bcast0);
-                // Only start a cluster on a pointwise 2D op (a standalone reduction needs no JIT).
-                if (tk0 < 0 || is_red0 || tensors_[ops_[i].out.id].view.ndim != 2) {
+                // Allow starting a candidate cluster on pointwise, Cast, OR row-reduction
+                // (standalone reduction stays un-fused because we require cluster_ops.size() >= 2).
+                if (tk0 < 0 || !ops_[i].out.valid()) {
                     ++i;
                     continue;
                 }
-                const int64_t c_rows = tensors_[ops_[i].out.id].view.shape[0];
-                const int64_t c_cols = tensors_[ops_[i].out.id].view.shape[1];
-                if (!valid_tier3_tensor(ops_[i].in0, c_rows, c_cols, true) ||
+                int64_t c_rows = 0, c_cols = 0;
+                if (!flatten_row_col(tensors_[ops_[i].out.id].view, c_rows, c_cols)) {
+                    ++i;
+                    continue;
+                }
+                if (!valid_tier3_tensor(ops_[i].in0, c_rows, c_cols, !is_red0) ||
                     !valid_tier3_tensor(ops_[i].in1, c_rows, c_cols, true) ||
+                    !valid_tier3_tensor(ops_[i].in2, c_rows, c_cols, is_red0) ||
                     !valid_tier3_tensor(ops_[i].out, c_rows, c_cols, false)) {
                     ++i;
                     continue;
@@ -1862,41 +1896,95 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
 
                 std::vector<size_t> cluster_ops = {i};
                 std::unordered_set<int32_t> produced_in_cluster = {ops_[i].out.id};
-                bool cluster_has_red = false;
-                Tier3OpKind cluster_red_kind = Tier3OpKind::RmsNorm;
+                std::unordered_set<int32_t> pre_red_produced;
+                bool cluster_has_red = is_red0;
+                Tier3OpKind cluster_red_kind = is_red0 ? static_cast<Tier3OpKind>(tk0) : Tier3OpKind::RmsNorm;
+                int32_t cluster_red_node_idx = is_red0 ? 0 : -1;
+
+                // Dependency-safe lookahead window: skip unrelated intervening ops up to 16 slots
+                // while tracking their outputs so pulled-in ops never violate topological order.
+                std::unordered_set<int32_t> skipped_outputs;
+                int skipped_count = 0;
+                constexpr int kMaxLookaheadSkip = 16;
 
                 size_t j = i + 1;
-                while (j < ops_.size()) {
+                while (j < ops_.size() && skipped_count <= kMaxLookaheadSkip) {
                     if (!ops_[j].alive) {
                         ++j;
                         continue;
                     }
+                    auto record_skip = [&]() {
+                        if (ops_[j].kind == OpKind::Tier3FusedCluster && ops_[j].tier3) {
+                            for (auto ot : ops_[j].tier3->output_tids) skipped_outputs.insert(ot.id);
+                        } else if (ops_[j].out.valid()) {
+                            skipped_outputs.insert(ops_[j].out.id);
+                        }
+                        ++skipped_count;
+                        ++j;
+                    };
+
+                    // Cannot pull in an op that depends on any earlier skipped op (cluster executes at head).
+                    if (!skipped_outputs.empty() && op_uses_any_tid(ops_[j], skipped_outputs)) {
+                        record_skip();
+                        continue;
+                    }
+
                     bool is_red = false, bcast = false;
                     int tk = to_tier3_kind(ops_[j].kind, is_red, bcast);
-                    if (tk < 0) break;
-                    const auto& ov = tensors_[ops_[j].out.id].view;
-                    if (ov.ndim != 2 || ov.shape[0] != c_rows || ov.shape[1] != c_cols) break;
+                    if (tk < 0 || !ops_[j].out.valid()) {
+                        record_skip();
+                        continue;
+                    }
+                    // At most one row reduction per Domain-I cluster (supports Prologue -> Red -> Epilogue).
+                    if (is_red && cluster_has_red) {
+                        record_skip();
+                        continue;
+                    }
+                    int64_t jr = 0, jc = 0;
+                    if (!flatten_row_col(tensors_[ops_[j].out.id].view, jr, jc) ||
+                        jr != c_rows || jc != c_cols) {
+                        record_skip();
+                        continue;
+                    }
                     if (!valid_tier3_tensor(ops_[j].in0, c_rows, c_cols, !is_red) ||
                         !valid_tier3_tensor(ops_[j].in1, c_rows, c_cols, true) ||
                         !valid_tier3_tensor(ops_[j].in2, c_rows, c_cols, is_red) ||
                         !valid_tier3_tensor(ops_[j].out, c_rows, c_cols, false)) {
-                        break;
+                        record_skip();
+                        continue;
                     }
 
                     // Must consume at least one tensor produced inside this cluster to form a connected DAG.
                     bool connected = produced_in_cluster.count(ops_[j].in0.id) > 0 ||
                                      (ops_[j].in1.valid() && produced_in_cluster.count(ops_[j].in1.id) > 0) ||
                                      (ops_[j].in2.valid() && produced_in_cluster.count(ops_[j].in2.id) > 0);
-                    if (!connected) break;
+                    if (!connected) {
+                        record_skip();
+                        continue;
+                    }
 
+                    // Epilogue nodes after a row reduction cannot read un-materialized prologue temporaries
+                    // (they can read the reduction output, external inputs, or earlier epilogue outputs).
+                    if (cluster_has_red && !pre_red_produced.empty()) {
+                        const bool uses_pre_red =
+                            pre_red_produced.count(ops_[j].in0.id) > 0 ||
+                            (ops_[j].in1.valid() && pre_red_produced.count(ops_[j].in1.id) > 0) ||
+                            (ops_[j].in2.valid() && pre_red_produced.count(ops_[j].in2.id) > 0);
+                        if (uses_pre_red) {
+                            record_skip();
+                            continue;
+                        }
+                    }
+
+                    if (is_red) {
+                        pre_red_produced = produced_in_cluster;
+                        cluster_has_red = true;
+                        cluster_red_kind = static_cast<Tier3OpKind>(tk);
+                        cluster_red_node_idx = static_cast<int32_t>(cluster_ops.size());
+                    }
                     cluster_ops.push_back(j);
                     produced_in_cluster.insert(ops_[j].out.id);
                     ++j;
-                    if (is_red) {
-                        cluster_has_red = true;
-                        cluster_red_kind = static_cast<Tier3OpKind>(tk);
-                        break; // Trailing reduction terminates this Domain-I cluster.
-                    }
                 }
 
                 if (cluster_ops.size() >= 2) {
@@ -1924,6 +2012,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     payload->spec.cols = c_cols;
                     payload->spec.has_row_reduction = cluster_has_red;
                     payload->spec.reduction_kind = cluster_red_kind;
+                    payload->spec.reduction_node_idx = cluster_red_node_idx;
 
                     std::unordered_map<int32_t, int32_t> tid_to_vid;
                     auto get_or_add_val = [&](TensorId tid, bool is_in, bool is_out, bool is_1d) -> int32_t {
@@ -2008,7 +2097,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     stats.tier3_fused_clusters++;
                     stats.tier3_eliminated_ops += (cluster_ops.size() - 1);
                     recompute_consumers();
-                    i = j;
+                    ++i; // Advance by 1 so skipped intervening ops still get their own fusion chance!
                 } else {
                     ++i;
                 }

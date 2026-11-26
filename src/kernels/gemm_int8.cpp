@@ -3,6 +3,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include <cstdint>
@@ -11,6 +12,7 @@
 namespace aurex {
 
 namespace esimd = sycl::ext::intel::esimd;
+namespace exp_esimd = sycl::ext::intel::experimental::esimd;
 template <typename T, int N>
 using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
 
@@ -503,6 +505,195 @@ constexpr int kI8TBBufBytes = kI8TAKsteps * kI8TBNtiles * kBOpBytes; // 4096
 constexpr int kI8TStageBytes = kI8TABufBytes + kI8TBBufBytes;    // 8192
 constexpr int kI8TSlmBytes = 2 * kI8TStageBytes;                 // 16384
 
+// Fast GRF=256 narrow-M INT8 GEMM (M%64==0, N%64==0, K%64==0):
+// 64x64 BK=64, WG=32 (8x4, TM=8, TN=16), 16 KB SLM -> 2 WGs/Xe-core, split-barrier + double-buffered prefetch.
+struct Int8Gemm64x64FastNone {
+    const int8_t* A;
+    const int8_t* B;
+    int32_t* C;
+    int N;
+    int K;
+    int grid_n;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kI8TSlmBytes>();
+
+        const int gid = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int bm = gid / grid_n;
+        const int bn = gid % grid_n;
+        const int tid_m = tid >> 2; // 0..7
+        const int tid_n = tid & 3;  // 0..3
+        const int m_base = bm * kI8TBM;
+        const int n_base = bn * kI8TBN;
+        const int nk = K >> 6; // K / 64
+
+        const int b_q = tid >> 1;      // 0..15 k-quads (64 K / 4)
+        const int b_half = tid & 1;    // 0..1 (32 cols each)
+        const int b_kstep = b_q >> 3;  // 0..1
+        const int b_q_in = b_q & 7;    // 0..7
+        const int b_tile_base =
+            kI8TABufBytes + (b_kstep * kI8TBNtiles + b_half * 4) * kBOpBytes + b_q_in * 32;
+        const int a_load_off = tid_m * 256 + (tid & 1) * 128;
+
+        const size_t k_stride = static_cast<size_t>(K);
+        const size_t n_stride = static_cast<size_t>(N);
+        const int8_t* ap = A + static_cast<size_t>(m_base + tid * 2) * k_stride;
+
+        const uint8_t* bp_init =
+            reinterpret_cast<const uint8_t*>(B) + static_cast<size_t>(4 * b_q) * n_stride +
+            n_base + b_half * 32;
+        esimd_simd<uint64_t, 4> bp_vec;
+        bp_vec[0] = reinterpret_cast<uint64_t>(bp_init);
+        bp_vec[1] = reinterpret_cast<uint64_t>(bp_init + n_stride);
+        bp_vec[2] = reinterpret_cast<uint64_t>(bp_init + 2 * n_stride);
+        bp_vec[3] = reinterpret_cast<uint64_t>(bp_init + 3 * n_stride);
+        const uint64_t b_step_bytes = static_cast<uint64_t>(static_cast<uint32_t>(kI8TBK * N));
+
+        constexpr esimd::properties props_a64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_b32{
+            esimd::alignment<32>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+        esimd_simd<int8_t, 64> a0_r0, a0_r1, a1_r0, a1_r1;
+        esimd_simd<uint8_t, 32> b0_0, b0_1, b0_2, b0_3;
+        esimd_simd<uint8_t, 32> b1_0, b1_1, b1_2, b1_3;
+
+        auto load_stage = [&](esimd_simd<int8_t, 64>& ar0, esimd_simd<int8_t, 64>& ar1,
+                              esimd_simd<uint8_t, 32>& br0, esimd_simd<uint8_t, 32>& br1,
+                              esimd_simd<uint8_t, 32>& br2, esimd_simd<uint8_t, 32>& br3) SYCL_ESIMD_FUNCTION {
+            ar0 = esimd::block_load<int8_t, 64>(ap, props_a64);
+            ar1 = esimd::block_load<int8_t, 64>(ap + k_stride, props_a64);
+            ap += kI8TBK;
+            br0 = esimd::block_load<uint8_t, 32>(reinterpret_cast<const uint8_t*>(static_cast<uint64_t>(bp_vec[0])), props_b32);
+            br1 = esimd::block_load<uint8_t, 32>(reinterpret_cast<const uint8_t*>(static_cast<uint64_t>(bp_vec[1])), props_b32);
+            br2 = esimd::block_load<uint8_t, 32>(reinterpret_cast<const uint8_t*>(static_cast<uint64_t>(bp_vec[2])), props_b32);
+            br3 = esimd::block_load<uint8_t, 32>(reinterpret_cast<const uint8_t*>(static_cast<uint64_t>(bp_vec[3])), props_b32);
+            bp_vec += b_step_bytes;
+        };
+
+        auto store_stage = [&](int buf,
+                               esimd_simd<int8_t, 64>& ar0, esimd_simd<int8_t, 64>& ar1,
+                               esimd_simd<uint8_t, 32>& br0, esimd_simd<uint8_t, 32>& br1,
+                               esimd_simd<uint8_t, 32>& br2, esimd_simd<uint8_t, 32>& br3) SYCL_ESIMD_FUNCTION {
+            const int base = buf * kI8TStageBytes;
+            esimd_simd<int8_t, 64> ak0, ak1;
+            ak0.template select<32, 1>(32) = ar1.template select<32, 1>(0);
+            ak0.template select<32, 1>(0)  = ar0.template select<32, 1>(0);
+            ak1.template select<32, 1>(32) = ar1.template select<32, 1>(32);
+            ak1.template select<32, 1>(0)  = ar0.template select<32, 1>(32);
+            esimd::slm_block_store<int8_t, 64>(base + tid * 64, ak0);
+            esimd::slm_block_store<int8_t, 64>(base + kI8TAStepBytes + tid * 64, ak1);
+
+            esimd_simd<uint8_t, 128> bp;
+            bp.template select<32, 4>(0) = br0;
+            bp.template select<32, 4>(1) = br1;
+            bp.template select<32, 4>(2) = br2;
+            bp.template select<32, 4>(3) = br3;
+            esimd_simd<int32_t, 32> b32 = bp.template bit_cast_view<int32_t>();
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                esimd::slm_block_store<int32_t, 8>(
+                    base + b_tile_base + t * kBOpBytes,
+                    b32.template select<8, 1>(t * 8).read());
+            }
+        };
+
+        esimd_simd<int32_t, 64> acc0(0);
+        esimd_simd<int32_t, 64> acc1(0);
+
+        auto compute_stage = [&](int cur) SYCL_ESIMD_FUNCTION {
+            const int base = cur * kI8TStageBytes;
+            const int b_base = base + kI8TABufBytes;
+#pragma unroll
+            for (int kstep = 0; kstep < kI8TAKsteps; ++kstep) {
+                esimd_simd<int8_t, 128> a_half =
+                    esimd::slm_block_load<int8_t, 128>(base + kstep * kI8TAStepBytes + a_load_off);
+                esimd_simd<int8_t, 256> b0 = esimd::slm_block_load<int8_t, 256>(
+                    b_base + (kstep * kI8TBNtiles + tid_n * 2 + 0) * kBOpBytes);
+                esimd_simd<int8_t, 256> b1 = esimd::slm_block_load<int8_t, 256>(
+                    b_base + (kstep * kI8TBNtiles + tid_n * 2 + 1) * kBOpBytes);
+                acc0 = esimd::xmx::dpasw<8, 8, int32_t>(acc0, b0, a_half);
+                acc1 = esimd::xmx::dpasw<8, 8, int32_t>(acc1, b1, a_half);
+            }
+        };
+
+        auto fence_sig = []() SYCL_ESIMD_FUNCTION {
+            esimd::fence<esimd::memory_kind::local, esimd::fence_flush_op::none, esimd::fence_scope::group>();
+            exp_esimd::split_barrier<exp_esimd::split_barrier_action::signal>();
+        };
+        auto sbar_wait = []() SYCL_ESIMD_FUNCTION {
+            exp_esimd::split_barrier<exp_esimd::split_barrier_action::wait>();
+        };
+
+        load_stage(a0_r0, a0_r1, b0_0, b0_1, b0_2, b0_3);
+        store_stage(0, a0_r0, a0_r1, b0_0, b0_1, b0_2, b0_3);
+        fence_sig();
+        if (nk > 1) load_stage(a1_r0, a1_r1, b1_0, b1_1, b1_2, b1_3);
+        if (nk > 2) load_stage(a0_r0, a0_r1, b0_0, b0_1, b0_2, b0_3);
+        sbar_wait();
+
+        if (nk == 1) {
+            compute_stage(0);
+        } else {
+            int kt = 0;
+            for (; kt + 1 < nk - 2; kt += 2) {
+                store_stage(1, a1_r0, a1_r1, b1_0, b1_1, b1_2, b1_3);
+                compute_stage(0);
+                fence_sig();
+                if (kt + 3 < nk) load_stage(a1_r0, a1_r1, b1_0, b1_1, b1_2, b1_3);
+                sbar_wait();
+
+                store_stage(0, a0_r0, a0_r1, b0_0, b0_1, b0_2, b0_3);
+                compute_stage(1);
+                fence_sig();
+                if (kt + 4 < nk) load_stage(a0_r0, a0_r1, b0_0, b0_1, b0_2, b0_3);
+                sbar_wait();
+            }
+            if (kt < nk - 2) {
+                store_stage(1, a1_r0, a1_r1, b1_0, b1_1, b1_2, b1_3);
+                compute_stage(0);
+                fence_sig();
+                sbar_wait();
+                store_stage(0, a0_r0, a0_r1, b0_0, b0_1, b0_2, b0_3);
+                compute_stage(1);
+                fence_sig();
+                sbar_wait();
+                compute_stage(0);
+            } else {
+                store_stage(1, a1_r0, a1_r1, b1_0, b1_1, b1_2, b1_3);
+                compute_stage(0);
+                fence_sig();
+                sbar_wait();
+                compute_stage(1);
+            }
+        }
+
+        const int row0 = m_base + tid_m * 8;
+        const int col0 = n_base + tid_n * 16;
+        constexpr esimd::properties props_st64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::write_back>,
+            esimd::cache_hint_L2<esimd::cache_hint::write_back>};
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            esimd_simd<int32_t, 16> row16;
+            row16.template select<8, 1>(0) = acc0.template select<8, 1>(m * 8);
+            row16.template select<8, 1>(8) = acc1.template select<8, 1>(m * 8);
+            esimd::block_store<int32_t, 16>(C + static_cast<size_t>(row0 + m) * N + col0, row16, props_st64);
+        }
+    }
+};
+
 struct Int8GemmEsimdTiledTailKernel {
     const int8_t* A;
     const int8_t* B;
@@ -925,6 +1116,18 @@ void gemm_int8(Context& ctx, const TensorView& A, const TensorView& B,
         return;
     }
 
+    if (B.layout == BLayout::RowMajor && epi == EpilogueKind::None &&
+        (M % 64 == 0) && (N % 64 == 0) && (K % 64 == 0)) {
+        const int grid_m = static_cast<int>(M / kI8TBM);
+        const int grid_n = static_cast<int>(N / kI8TBN);
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kI8TWG),
+                              sycl::range<1>(kI8TWG)),
+            Int8Gemm64x64FastNone{A.ptr<int8_t>(), B.ptr<int8_t>(), C.ptr<int32_t>(),
+                                  static_cast<int>(N), static_cast<int>(K), grid_n});
+        return;
+    }
+
     const int grid_m = static_cast<int>((M + kI8TBM - 1) / kI8TBM);
     const int grid_n = static_cast<int>((N + kI8TBN - 1) / kI8TBN);
     const int32_t* b_ptr = bias ? bias->ptr<int32_t>() : nullptr;
@@ -988,6 +1191,30 @@ std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     if (aligned_fast) {
         dispatch_fast_l0<0>(ctx, cmd_list, A, B, C, epi, bias, residual);
         return std::string("gemm_int8_esimd_nopack_bk64_dpasw[") + epilogue_name(epi) + "]";
+    }
+
+    if (B.layout == BLayout::RowMajor && epi == EpilogueKind::None &&
+        (M % 64 == 0) && (N % 64 == 0) && (K % 64 == 0)) {
+        const int n_i = static_cast<int>(N);
+        const int k_i = static_cast<int>(K);
+        const int grid_m = static_cast<int>(M / kI8TBM);
+        const int grid_n = static_cast<int>(N / kI8TBN);
+        const int8_t* a_ptr = A.ptr<int8_t>();
+        const int8_t* b_ptr = B.ptr<int8_t>();
+        int32_t* c_ptr = C.ptr<int32_t>();
+        ze_kernel_handle_t zk =
+            ctx.kernel_registry().get_or_load<Int8Gemm64x64FastNone>(ctx, "int8_gemm_64x64_fast_none", 6).ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8f64 arg0");
+        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8f64 arg1");
+        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8f64 arg2");
+        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(n_i), &n_i), "i8f64 arg3");
+        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(k_i), &k_i), "i8f64 arg4");
+        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "i8f64 arg5");
+        ze_check(zeKernelSetGroupSize(zk, kI8TWG, 1, 1), "setGroupSize(i8_64x64)");
+        ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+                 "append(i8_64x64)");
+        return "gemm_int8_esimd_64x64_bk64_dpasw[none]";
     }
 
     const int m_i = static_cast<int>(M);

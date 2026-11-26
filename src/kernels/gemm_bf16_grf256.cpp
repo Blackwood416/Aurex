@@ -422,10 +422,13 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_db48k_wg64_body(
     }
 }
 
-inline int choose_swizzle_128x256(int grid_m, int grid_n) noexcept {
+inline int choose_swizzle_128x256(int grid_m, int grid_n, int K = 0) noexcept {
     // Single-wave grids (<= 64 WGs, e.g. 512x4096x4096): linear N-first shares B across gid & gid+32.
     if (grid_m * grid_n <= 64 || grid_n < 8) return 1;
-    if ((grid_m % 8 == 0) && grid_n >= 8) return 8;
+    if ((grid_m % 8 == 0) && grid_n >= 8) {
+        // K >= 4096: 8x8 tile block touches 24 MB (>16 MB LLC); negative -8 forces 8x4 = 16 MB LLC fit.
+        return (K >= 4096 && (grid_n & 3) == 0) ? -8 : 8;
+    }
     if ((grid_m % 4 == 0) && grid_n >= 8) return 4;
     if (grid_m % 2 == 0) return 2;
     return 1;
@@ -465,12 +468,14 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_cab4_body(
         bm = gid / grid_n;
         bn = gid % grid_n;
     } else {
-        // 2D tile-block walk (e.g. 8x8 = 64 WGs = 1 exact full wave) with N-inner order
-        // so co-resident WGs on the same Xe-core share A in L1 and spread B across L3 banks,
-        // plus boustrophedon snake across M-bands for inter-wave L3 B reuse!
-        const int blk_n = ((grid_n & 7) == 0) ? 8 : (((grid_n & 3) == 0) ? 4 : grid_n);
+        // 2D tile-block walk with N-inner order + boustrophedon snake across M-bands.
+        // Negative swizzle (e.g. -8) caps blk_n=4 so 8x4 block fits 16 MB LLC at K>=4096.
+        const int swz_m = (swizzle < 0) ? -swizzle : swizzle;
+        const int blk_n = (swizzle < 0)
+                              ? (((grid_n & 3) == 0) ? 4 : grid_n)
+                              : (((grid_n & 7) == 0) ? 8 : (((grid_n & 3) == 0) ? 4 : grid_n));
         const int n_blks = grid_n / blk_n;
-        const int blk_size = swizzle * blk_n;
+        const int blk_size = swz_m * blk_n;
         const int blk_id = gid / blk_size;
         const int in_blk = gid % blk_size;
         const int band = blk_id / n_blks;
@@ -478,7 +483,7 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x256_cab4_body(
         if ((band & 1) != 0) {
             blk_col = n_blks - 1 - blk_col;
         }
-        bm = band * swizzle + (in_blk / blk_n);
+        bm = band * swz_m + (in_blk / blk_n);
         bn = blk_col * blk_n + (in_blk % blk_n);
     }
 
@@ -842,12 +847,14 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_256x128_sb24k_body(
         bm = gid / grid_n;
         bn = gid % grid_n;
     } else {
-        // 2D tile-block walk (e.g. 8x8 = 64 WGs = 1 exact full wave) with N-inner order
-        // so co-resident WGs on the same Xe-core share A in L1 and spread B across L3 banks,
-        // plus boustrophedon snake across M-bands for inter-wave L3 B reuse!
-        const int blk_n = ((grid_n & 7) == 0) ? 8 : (((grid_n & 3) == 0) ? 4 : grid_n);
+        // 2D tile-block walk with N-inner order + boustrophedon snake across M-bands.
+        // Negative swizzle (e.g. -8) caps blk_n=4 so 8x4 block fits 16 MB LLC at K>=4096.
+        const int swz_m = (swizzle < 0) ? -swizzle : swizzle;
+        const int blk_n = (swizzle < 0)
+                              ? (((grid_n & 3) == 0) ? 4 : grid_n)
+                              : (((grid_n & 7) == 0) ? 8 : (((grid_n & 3) == 0) ? 4 : grid_n));
         const int n_blks = grid_n / blk_n;
-        const int blk_size = swizzle * blk_n;
+        const int blk_size = swz_m * blk_n;
         const int blk_id = gid / blk_size;
         const int in_blk = gid % blk_size;
         const int band = blk_id / n_blks;
@@ -855,7 +862,7 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_256x128_sb24k_body(
         if ((band & 1) != 0) {
             blk_col = n_blks - 1 - blk_col;
         }
-        bm = band * swizzle + (in_blk / blk_n);
+        bm = band * swz_m + (in_blk / blk_n);
         bn = blk_col * blk_n + (in_blk % blk_n);
     }
 
@@ -1848,10 +1855,10 @@ void launch_mode_eager(Context& ctx, const TensorView& A, const TensorView& B,
     if constexpr (Mode == 7) {
         const int grid_m = M / 128;
         const int grid_n = N / 256;
-        const int swz = choose_swizzle_128x256(grid_m, grid_n);
+        const int swz = choose_swizzle_128x256(grid_m, grid_n, K);
         auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kWG_), sycl::range<1>(kWG_));
         if constexpr (Epi == EpilogueKind::None) {
-            if (static_cast<int64_t>(M) * N >= 2048LL * 4096LL && K <= 2048) {
+            if (static_cast<int64_t>(M) * N >= 1024LL * 4096LL) {
                 ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x256Cab4NoExtra<Epi, false, true>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), N, K, grid_n, swz});
             } else {
                 ctx.sycl_queue().parallel_for(ndr, Bf16Gemm128x256Cab4NoExtra<Epi, false, false>{A.ptr<bf16>(), B.ptr<bf16>(), C.ptr<bf16>(), N, K, grid_n, swz});
@@ -1955,10 +1962,10 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
         const int grid_m = M / 128;
         const int grid_n = N / 256;
         wgs = static_cast<uint32_t>(grid_m * grid_n);
-        const int swz = choose_swizzle_128x256(grid_m, grid_n);
+        const int swz = choose_swizzle_128x256(grid_m, grid_n, K);
         const std::string key = "bf16_gemm_grf256_cab4_128x256_e" + std::to_string(static_cast<int>(Epi));
         if constexpr (Epi == EpilogueKind::None) {
-            if (static_cast<int64_t>(M) * N >= 2048LL * 4096LL && K <= 2048) {
+            if (static_cast<int64_t>(M) * N >= 1024LL * 4096LL) {
                 zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4NoExtra<Epi, false, true>>(
                     ctx, "bf16_gemm_grf256_cab4_128x256_l1sb_e0", 7).ze_kernel;
             } else {

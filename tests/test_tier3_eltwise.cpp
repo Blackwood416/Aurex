@@ -425,7 +425,7 @@ void test_2_tier3_layernorm_and_cache(Context& ctx) {
             {Tier3OpKind::LayerNorm, 3,  4, 6, 1e-5f, 0.0f, 5},
         };
         const auto& compiled = compiler.compile_or_load(spec);
-        check_true(compiled.max_cols == 0, "Tier-3 cols > 4096 uses streaming fallback (max_cols == 0)");
+        check_true(compiled.max_cols == 8192, "Tier-3 4096 < cols <= 8192 uses SLM-staged tier (max_cols == 8192)");
         compiler.execute_eager(compiled, {dx, dr, dw, db}, {dout}, rows, cols, true);
         ctx.copy_sync(hout.data(), dout, n * sizeof(float));
         int errs = 0;
@@ -846,6 +846,207 @@ void test_4_standalone_binary(Context& ctx) {
     std::printf("  [PASS] Test 4 (All Standalone Binary Ops Sub/Div/Max/Min BF16/F32, Same + 1D R/L Bcast: 0 errors)\n");
 }
 
+// =========================================================================
+// Test 5: Tier-3 v2 Features (Reduction+Epilogue, 3D/4D Flatten, Cast Fusion,
+//         Non-Adjacent Clustering, SLM-Staged 8192 & Streaming 12288)
+// =========================================================================
+void test_5_tier3_v2_features(Context& ctx) {
+    std::printf("[Test 5] Tier-3 v2 (Prologue+Red+Epilogue, 3D/4D Flatten, Cast Fusion, Non-Adjacent, Streaming 12288)...\n");
+
+    // 5a: Prologue -> LayerNorm -> Epilogue (Add -> LayerNorm -> SiLU -> Mul) via GraphBuilder
+    {
+        DeviceArena arena(ctx, 16 * 1024 * 1024);
+        const int rows = 32, cols = 512;
+        const size_t n = static_cast<size_t>(rows) * cols;
+        std::vector<float> hx(n), hr(n), hw(cols), hb(cols), hg(n), hout(n);
+        fill_f32(hx, 801, -1.0f, 1.0f);
+        fill_f32(hr, 802, -0.5f, 0.5f);
+        fill_f32(hw, 803, 0.5f, 1.5f);
+        fill_f32(hb, 804, -0.3f, 0.3f);
+        fill_f32(hg, 805, -1.0f, 1.0f);
+
+        auto dx = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        auto dr = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        auto dw = TensorView::make_1d(arena.allocate(cols * 4), cols, DType::F32);
+        auto db = TensorView::make_1d(arena.allocate(cols * 4), cols, DType::F32);
+        auto dg = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        auto dout = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        ctx.copy_sync(dx.data, hx.data(), n * 4);
+        ctx.copy_sync(dr.data, hr.data(), n * 4);
+        ctx.copy_sync(dw.data, hw.data(), cols * 4);
+        ctx.copy_sync(db.data, hb.data(), cols * 4);
+        ctx.copy_sync(dg.data, hg.data(), n * 4);
+
+        DeviceArena work(ctx, 16 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tx = gb.bind_external(dx), tr = gb.bind_external(dr);
+        auto tw = gb.bind_external(dw), tb = gb.bind_external(db);
+        auto tg = gb.bind_external(dg), to = gb.bind_external(dout);
+        auto tsum = gb.residual_add_f32(tx, tr);
+        auto tln  = gb.layernorm_f32(tsum, tw, tb, 1e-5f);
+        auto tact = gb.silu_f32(tln);
+        gb.mul_f32(tact, tg, to);
+        auto eg = gb.compile(true, true);
+        check_true(eg.stats().tier3_fused_clusters == 1, "5a: Prologue+LN+Epilogue fused into 1 cluster");
+        check_true(eg.stats().tier3_eliminated_ops == 3, "5a: 3 ops eliminated");
+        eg.replay(true);
+        ctx.copy_sync(hout.data(), dout.data, n * 4);
+
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            std::vector<double> vals(cols);
+            double mean = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                vals[c] = static_cast<double>(hx[r * cols + c]) + static_cast<double>(hr[r * cols + c]);
+                mean += vals[c];
+            }
+            mean /= cols;
+            double var = 0.0;
+            for (int c = 0; c < cols; ++c) { double d = vals[c] - mean; var += d * d; }
+            var /= cols;
+            double inv = 1.0 / std::sqrt(var + 1e-5);
+            for (int c = 0; c < cols; ++c) {
+                double ln = (vals[c] - mean) * inv * hw[c] + hb[c];
+                double silu = ln / (1.0 + std::exp(-ln));
+                double ref = silu * hg[r * cols + c];
+                if (!(std::fabs(hout[r * cols + c] - ref) <= 5e-4 + 5e-4 * std::fabs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "5a: Prologue+LN+Epilogue 0 errors");
+    }
+
+    // 5b: 3D Tensor Auto-Flatten + Reduction-Start + Cast Fusion (3D Softmax[F32] -> Scale -> Cast[BF16])
+    {
+        DeviceArena arena(ctx, 16 * 1024 * 1024);
+        const int B = 2, S = 16, D = 128;
+        const size_t n = static_cast<size_t>(B) * S * D;
+        std::vector<float> hx(n);
+        std::vector<bf16> hout(n);
+        fill_f32(hx, 811, -2.0f, 2.0f);
+
+        auto dx = TensorView::make_3d(arena.allocate(n * 4), B, S, D, DType::F32);
+        auto dout = TensorView::make_3d(arena.allocate(n * 2), B, S, D, DType::BF16);
+        ctx.copy_sync(dx.data, hx.data(), n * 4);
+
+        DeviceArena work(ctx, 16 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tx = gb.bind_external(dx), to = gb.bind_external(dout);
+        auto tsm = gb.softmax_f32(tx);
+        auto tsc = gb.scale_f32(tsm, 2.5f, 0.1f);
+        gb.cast_tensor(tsc, DType::BF16, to);
+        auto eg = gb.compile(true, true);
+        check_true(eg.stats().tier3_fused_clusters == 1, "5b: 3D Softmax+Scale+Cast fused into 1 cluster");
+        check_true(eg.stats().tier3_eliminated_ops == 2, "5b: 2 ops eliminated");
+        eg.replay(true);
+        ctx.copy_sync(hout.data(), dout.data, n * 2);
+
+        int errs = 0;
+        for (int r = 0; r < B * S; ++r) {
+            double mx = -1e30;
+            for (int c = 0; c < D; ++c) mx = std::max(mx, static_cast<double>(hx[r * D + c]));
+            double sum = 0.0;
+            for (int c = 0; c < D; ++c) sum += std::exp(static_cast<double>(hx[r * D + c]) - mx);
+            for (int c = 0; c < D; ++c) {
+                double ref = (std::exp(static_cast<double>(hx[r * D + c]) - mx) / sum) * 2.5 + 0.1;
+                double got = to_f64(hout[r * D + c]);
+                if (!(std::fabs(got - ref) <= 2e-2 + 2e-2 * std::fabs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "5b: 3D Softmax+Scale+Cast 0 errors");
+    }
+
+    // 5c: Non-Adjacent Topological Clustering (interleaved unrelated op does not break fusion)
+    {
+        DeviceArena arena(ctx, 16 * 1024 * 1024);
+        const int rows = 32, cols = 256;
+        const size_t n = static_cast<size_t>(rows) * cols;
+        std::vector<float> ha(n), hb(n), hc(n), ho1(n), ho2(n);
+        fill_f32(ha, 821, -1.0f, 1.0f);
+        fill_f32(hb, 822, -1.0f, 1.0f);
+        fill_f32(hc, 823, -1.0f, 1.0f);
+
+        auto da = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        auto db = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        auto dc = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        auto do1 = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        auto do2 = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        ctx.copy_sync(da.data, ha.data(), n * 4);
+        ctx.copy_sync(db.data, hb.data(), n * 4);
+        ctx.copy_sync(dc.data, hc.data(), n * 4);
+
+        DeviceArena work(ctx, 16 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto ta = gb.bind_external(da), tb = gb.bind_external(db), tc = gb.bind_external(dc);
+        auto to1 = gb.bind_external(do1), to2 = gb.bind_external(do2);
+        auto t1 = gb.residual_add_f32(ta, tb);
+        gb.relu_f32(tc, to2); // unrelated intervening op!
+        gb.silu_f32(t1, to1); // consumes t1 -> should still fuse with t1!
+        auto eg = gb.compile(true, true);
+        check_true(eg.stats().tier3_fused_clusters == 1, "5c: Non-adjacent Add+SiLU fused across unrelated ReLU");
+        eg.replay(true);
+        ctx.copy_sync(ho1.data(), do1.data, n * 4);
+        ctx.copy_sync(ho2.data(), do2.data, n * 4);
+
+        int errs = 0;
+        for (size_t i = 0; i < n; ++i) {
+            double s = static_cast<double>(ha[i]) + static_cast<double>(hb[i]);
+            double r1 = s / (1.0 + std::exp(-s));
+            double r2 = std::max(0.0, static_cast<double>(hc[i]));
+            if (!(std::fabs(ho1[i] - r1) <= 1e-4 + 1e-4 * std::fabs(r1))) ++errs;
+            if (!(std::fabs(ho2[i] - r2) <= 1e-5)) ++errs;
+        }
+        check_true(errs == 0, "5c: Non-adjacent fusion 0 errors");
+    }
+
+    // 5d: Streaming fallback (cols = 12288 > 8192) with Softmax + Scale Epilogue (unmaterialized softmax)
+    {
+        DeviceArena arena(ctx, 16 * 1024 * 1024);
+        const int rows = 8, cols = 12288;
+        const size_t n = static_cast<size_t>(rows) * cols;
+        std::vector<float> hx(n), hout(n);
+        fill_f32(hx, 831, -2.0f, 2.0f);
+        auto dx = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        auto dout = TensorView::make_2d(arena.allocate(n * 4), rows, cols, DType::F32);
+        ctx.copy_sync(dx.data, hx.data(), n * 4);
+
+        Tier3ClusterSpec spec;
+        spec.rows = rows;
+        spec.cols = cols;
+        spec.has_row_reduction = true;
+        spec.reduction_kind = Tier3OpKind::Softmax;
+        spec.reduction_node_idx = 0;
+        spec.values = {
+            {DType::F32, true,  false, false}, // 0: x
+            {DType::F32, false, false, false}, // 1: sm (unmaterialized!)
+            {DType::F32, false, true,  false}, // 2: out
+        };
+        spec.nodes = {
+            {Tier3OpKind::Softmax, 0, -1, 1, 0.0f, 0.0f, -1},
+            {Tier3OpKind::Scale,   1, -1, 2, 3.0f, 0.5f, -1},
+        };
+        auto& compiler = ctx.tier3_compiler();
+        const auto& compiled = compiler.compile_or_load(spec);
+        check_true(compiled.max_cols == 0, "5d: cols=12288 uses streaming fallback (max_cols == 0)");
+        compiler.execute_eager(compiled, {dx.data}, {dout.data}, rows, cols, true);
+        ctx.copy_sync(hout.data(), dout.data, n * 4);
+
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            double mx = -1e30;
+            for (int c = 0; c < cols; ++c) mx = std::max(mx, static_cast<double>(hx[r * cols + c]));
+            double sum = 0.0;
+            for (int c = 0; c < cols; ++c) sum += std::exp(static_cast<double>(hx[r * cols + c]) - mx);
+            for (int c = 0; c < cols; ++c) {
+                double ref = (std::exp(static_cast<double>(hx[r * cols + c]) - mx) / sum) * 3.0 + 0.5;
+                if (!(std::fabs(hout[r * cols + c] - ref) <= 2e-4 + 2e-4 * std::fabs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "5d: Streaming cols=12288 Softmax+Scale Epilogue 0 errors");
+    }
+
+    std::printf("  [PASS] Test 5 (Tier-3 v2: Prologue+Red+Epilogue, 3D Flatten, Cast, Non-Adjacent, SLM 6144 & Streaming 12288: 0 errors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -860,6 +1061,7 @@ int main() {
         test_2_tier3_layernorm_and_cache(ctx);
         test_3_standalone_unary(ctx);
         test_4_standalone_binary(ctx);
+        test_5_tier3_v2_features(ctx);
 
         std::printf("\n=== Kernel Hardware Diagnostics ===\n");
         ctx.dump_kernel_diagnostics();

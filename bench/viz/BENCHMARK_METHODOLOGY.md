@@ -19,7 +19,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **Mode A (默认主口径)** | **Serialized Latency** | **预录制并闭合**的单个 Level Zero Regular Command List（`cl_a` / `ExecutableGraph`），计时循环内仅执行 `zeCommandQueueExecuteCommandLists(cl_a)` + `zeCommandQueueSynchronize` | 循环外创建 Primitive/PD；计时循环内执行 `prim.execute(strm, args)` 后立即 `strm.wait()` | **均不含一次性建图/编译与 Command List 录制成本**；反映稳态单次执行+主机等待延迟，彻底消除批摊薄与跨迭代重叠 |
 | **Mode B** | **Batched Graph Replay** | 原生 L0 Regular Command List 在循环外预录制 `reps` 次 op（`3..30` 次，**每次之间均插入 `zeCommandListAppendBarrier`** 或 `GraphBuilder` 自动 WAW Barrier），一次提交后同步（`/` `reps`） | 在 `in_order` SYCL Queue 上通过 **SYCL `command_graph`（`sycl::ext::oneapi::experimental::command_graph`，`202/202` 项全部支持）** 预录制 `reps` 次 `dnnl::sycl_interop::execute`，`finalize()` 后计时循环仅调用 `q.ext_oneapi_graph(eg).wait()`（`/` `reps`） | **双边均采用预录制图重放 + 严格 WAW 保序依赖**，彻底剥离 SYCL 队列逐次入队循环差异，公平对比 GPU 批图调度与内联 Kernel 执行吞吐 |
-| **Mode C** | **Device-Side Timing** | 单个 L0 Command List 内插 `zeCommandListAppendBarrier` + `zeCommandListAppendWriteGlobalTimestamp`（`19.2 MHz` 硬件全局时间戳前后包夹单 op） | 独立 `sycl::property::queue::enable_profiling` 队列读取 `sycl::event` 的 `command_end - command_start`（多步 DAG 对各独立 Primitive 事件时长求和） | **削减 Host 提交通路延迟，但两者设备侧计时边界存在潜在差异**（L0 显式 Barrier+命令流时间戳 vs SYCL Runtime Event；多步 DAG 不含跨 Primitive 队列间隔），**不应视为严格等价的“纯 Kernel 时间”** |
+| **Mode C** | **Device-Side Timing** | 单个 L0 Command List 内插 `zeCommandListAppendBarrier` + `zeCommandListAppendWriteGlobalTimestamp`（`19.2 MHz` 硬件全局时间戳前后包夹单 op） | 独立 `sycl::property::queue::enable_profiling` 队列：通过 **1-rep SYCL `command_graph`** 捕获单次执行并在图事件上读取 `command_end - command_start`（多 Kernel 内部拆分的 Primitive 如 Reduction / Softmax / LayerNorm 等完整计入全图设备时间；多步 DAG 对各独立 Primitive 图事件时长求和） | **削减 Host 提交通路延迟并修复多 Kernel Primitive 仅测末核的遗漏问题，但两者设备侧计时边界仍存在潜在差异**（L0 显式 Barrier+命令流时间戳 vs SYCL Graph Profiling Event；多步 DAG 不含跨 Primitive 队列间隔），**不应视为严格等价的“纯 Kernel 时间”** |
 
 ### 2.1 Mode A 录制成本说明
 - Aurex 端在 `measure_aur_l0`（见 [`bench_audit_common.hpp`](file:///E:/RiderProjects/Aurex/bench/bench_audit_common.hpp)）中将 `zeCommandListCreate` + Kernel 追加 + `zeCommandListClose` 放在计时循环之外；在 `measure_aur_graph`（[`bench_vs_onednn.cpp`](file:///E:/RiderProjects/Aurex/bench/bench_vs_onednn.cpp)）中将 `GraphBuilder::compile` 放在计时循环之外，Mode A 仅度量**已关闭 Command List 的稳态重放 + GPU 同步等待开销**（`cl_a` 复用不重复录制）。
@@ -50,9 +50,9 @@ $$\text{ratio} = \frac{t_{\text{oneDNN}}}{t_{\text{Aurex}}}$$
 
 | 模式 | oneDNN 中位 IQR% | oneDNN P90 IQR% | Aurex 中位 IQR% | Aurex P90 IQR% | 说明 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Mode A (Serialized)** | `2.56%` | `8.96%` | `2.26%` | `9.02%` | 小核（<40 μs）受 Windows 线程唤醒与 WDDM 提交抖动影响，P90 离散度高于大矩阵 |
-| **Mode B (Batched Graph)** | `1.25%` | `3.29%` | `1.00%` | `3.37%` | 双边均使用预录制图批重放后，主机调度抖动彻底消除，中位 IQR 仅 ~1.0%–1.25% |
-| **Mode C (Device-Side)** | `1.56%` | `5.44%` | `1.47%` | `6.47%` | 极短 Kernel 接近 `52 ns` 硬件计数粒度时相对百分比略高 |
+| **Mode A (Serialized)** | `2.11%` | `6.55%` | `1.69%` | `6.47%` | 小核（<40 μs）受 Windows 线程唤醒与 WDDM 提交抖动影响，P90 离散度高于大矩阵 |
+| **Mode B (Batched Graph)** | `1.01%` | `2.70%` | `0.85%` | `3.11%` | 双边均使用预录制图批重放后，主机调度抖动彻底消除，中位 IQR 仅 ~0.85%–1.01% |
+| **Mode C (Device-Side)** | `1.73%` | `5.54%` | `1.26%` | `4.67%` | 极短 Kernel 接近 `52 ns` 硬件计数粒度时相对百分比略高 |
 
 ---
 
@@ -67,38 +67,38 @@ $$\text{ratio} = \frac{t_{\text{oneDNN}}}{t_{\text{Aurex}}}$$
   - `Resample2D` 全部 `3` 项
 
 ### 4.2 GroupNorm 布局对照实验（`GN_BF16` & `GN_F32` `4×256×56×56 G32`）
-我们在 `bench_norm_tensor_vs_onednn` 中将主表 `[2] bench_groupnorm` 与布局对照 `[2b] bench_groupnorm_layout_control` **作为两个独立测量批次执行**（独立 Arena 分配与预热；`[2]` BF16 采用 `reps = 15`，`[2b]` 采用 `reps = 10`）。在切换为 SYCL `command_graph` 后，oneDNN `nchw` Mode B 耗时从 `~2052 μs` 降至 `1749.49 μs`，而 `[2]` 与 `[2b]` 两组独立测量的 Mode A/B/C 误差仅在 `0.5%–2.0%` 正常批间波动范围内（`GN_BF16` Mode A: `101.20` vs `100.60 μs`；Mode B: `25.05` vs `25.57 μs`；Mode C: `38.44` vs `38.23 μs`）：
+我们在 `bench_norm_tensor_vs_onednn` 中将主表 `[2] bench_groupnorm` 与布局对照 `[2b] bench_groupnorm_layout_control` **作为两个独立测量批次执行**（独立 Arena 分配与预热；`[2]` BF16 采用 `reps = 15`，`[2b]` 采用 `reps = 10`）。在切换为 SYCL `command_graph` 后，oneDNN `nchw` Mode B 耗时为 `1752.14 μs`，`[2]` 与 `[2b]` 两组独立测量的 Mode C 误差小于 `1%`（`GN_BF16` Mode C: `38.59` vs `38.85 μs`；`oneDNN nchw`: `2004.79` vs `2002.08 μs`）：
 
 | 数据类型 | oneDNN 布局组合 | Mode A (μs) | Mode B Graph (μs) | Mode C (μs) | oneDNN 实现 (`impl_info_str`) |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| **BF16** | `tag::nchw + dst::nchw` (对照 `nchw`) | 2132.20 | 1749.49 | 2014.38 | `ocl:ref:any` `[REF]` |
-| **BF16** | `tag::nchw + dst::any` | 2137.40 | 1749.82 | 2014.69 | `ocl:ref:any` `[REF]` |
-| **BF16** | `tag::nChw8c + dst::any` | 2915.50 | 2114.29 | 2819.69 | `ocl:ref:any` `[REF]` |
-| **BF16** | `tag::nChw16c + dst::any` | 3683.40 | 3470.94 | 3563.12 | `ocl:ref:any` `[REF]` |
-| **BF16** | `tag::nhwc + dst::nhwc` | 4769.30 | 4553.44 | 4650.10 | `ocl:ref:any` `[REF]` |
+| **BF16** | `tag::nchw + dst::nchw` (对照 `nchw`) | 2158.30 | 1752.14 | 2002.08 | `ocl:ref:any` `[REF]` |
+| **BF16** | `tag::nchw + dst::any` | 2135.30 | 1748.87 | 2002.40 | `ocl:ref:any` `[REF]` |
+| **BF16** | `tag::nChw8c + dst::any` | 2938.30 | 2116.01 | 2807.60 | `ocl:ref:any` `[REF]` |
+| **BF16** | `tag::nChw16c + dst::any` | 3684.30 | 3472.57 | 3551.25 | `ocl:ref:any` `[REF]` |
+| **BF16** | `tag::nhwc + dst::nhwc` | 4770.90 | 4553.42 | 4637.50 | `ocl:ref:any` `[REF]` |
 | **BF16** | `tag::any + dst::any` | — | — | — | 不支持（oneDNN 禁止 `src_md = any`） |
-| **F32** | `tag::nchw + dst::nchw` | 2321.70 | 1980.68 | 2195.00 | `ocl:ref:any` `[REF]` |
-| **F32** | `tag::nhwc + dst::nhwc` | 9977.30 | 9699.41 | 9811.88 | `ocl:ref:any` `[REF]` |
-| **对比 (`[2b]`)** | **Aurex `groupnorm_bf16` (`nchw`, 10 reps)** | **100.60** | **25.57** | **38.23** | `groupnorm_bf16` |
-| **对比 (`[2b]`)** | **Aurex `groupnorm_f32` (`nchw`, 10 reps)** | **143.10** | **74.90** | **74.06** | `groupnorm_f32` |
+| **F32** | `tag::nchw + dst::nchw` | 2333.50 | 1986.40 | 2195.94 | `ocl:ref:any` `[REF]` |
+| **F32** | `tag::nhwc + dst::nhwc` | 9985.90 | 9709.46 | 9792.92 | `ocl:ref:any` `[REF]` |
+| **对比 (`[2b]`)** | **Aurex `groupnorm_bf16` (`nchw`, 10 reps)** | **116.30** | **28.02** | **38.85** | `groupnorm_bf16` |
+| **对比 (`[2b]`)** | **Aurex `groupnorm_f32` (`nchw`, 10 reps)** | **144.10** | **75.83** | **73.75** | `groupnorm_f32` |
 
 **核心审计结论**：
 1. Intel oneDNN 3.13.2 在 Arc A770 上对 `group_normalization_forward` **无论采用 `nchw`、`nhwc`、`nChw16c`、`nChw8c` 还是 `dst::any`，均全部回退到 `ocl:ref:any` 参考实现**；`tag::nchw` 已是 oneDNN 在该卡上最快的合法布局。
-2. 统一 Mode B 为 **SYCL `command_graph` vs L0 预录制批提交（均含 WAW Barrier）** 后，主表 `[2]` 中 `GN_BF16 4×256×56²` 的 Mode A 倍率为 `20.82×`、Mode B Graph 为 `70.04×`、Mode C 为 `52.41×`。
+2. 统一 Mode B 为 **SYCL `command_graph` vs L0 预录制批提交（均含 WAW Barrier）** 后，主表 `[2]` 中 `GN_BF16 4×256×56²` 的 Mode A 倍率为 `20.80×`、Mode B Graph 为 `68.44×`、Mode C 为 `51.95×`。
 
 ---
 
-## 5. 四大统计子集实测结果汇总（含 SYCL Graph Mode B 对等重测）
+## 5. 四大统计子集实测结果汇总（含 SYCL Graph Mode B & 1-rep Graph Mode C）
 
 | 统计子集 | 测试数 | Mode A (Serialized, 主口径) | Mode B (SYCL Graph vs L0 CL, +WAW) | Mode C (Device-Side Timing) |
 | :--- | :---: | :--- | :--- | :--- |
-| **All Benchmarks** | `202` | **182W / 12T / 8L** · Geomean **`1.447×`** · Median `1.302×` | **111W / 36T / 55L** · Geomean **`1.254×`** · Median `1.039×` | 129W / 13T / 60L · Geomean **`1.306×`** · Median `1.121×` |
-| **Non-Reference Baselines** *(剔除 13 项 `ocl:ref:any`)* | `189` | **169W / 12T / 8L** · Geomean **`1.339×`** · Median `1.282×` | **101W / 36T / 52L** · Geomean **`1.124×`** · Median `1.037×` | 118W / 13T / 58L · Geomean **`1.174×`** · Median `1.113×` |
-| **Dense GEMM Only** *(纯 2D 稠密 BF16/FP16/INT8 矩阵乘)* | `49` | **40W / 8T / 1L** · Geomean **`1.204×`** · Median `1.145×` | **14W / 16T / 19L** · Geomean **`0.971×`** · Median `1.000×` | 17W / 6T / 26L · Geomean **`0.998×`** · Median `0.966×` |
-| **Compute-Intensive Kernels** *(GEMM/SwiGLU/BMM/MoE/Q8/Conv/Deconv)* | `94` | **78W / 10T / 6L** · Geomean **`1.229×`** · Median `1.166×` | **29W / 26T / 39L** · Geomean **`0.954×`** · Median `0.990×` | 33W / 10T / 51L · Geomean **`0.970×`** · Median `0.963×` |
+| **All Benchmarks** | `202` | **182W / 15T / 5L** · Geomean **`1.458×`** · Median `1.287×` | **118W / 42T / 42L** · Geomean **`1.302×`** · Median `1.050×` | 104W / 41T / 57L · Geomean **`1.260×`** · Median `1.031×` |
+| **Non-Reference Baselines** *(剔除 13 项 `ocl:ref:any`)* | `189` | **169W / 15T / 5L** · Geomean **`1.348×`** · Median `1.266×` | **105W / 42T / 42L** · Geomean **`1.155×`** · Median `1.041×` | 92W / 40T / 57L · Geomean **`1.124×`** · Median `1.021×` |
+| **Dense GEMM Only** *(纯 2D 稠密 BF16/FP16/INT8 矩阵乘)* | `49` | **41W / 8T / 0L** · Geomean **`1.257×`** · Median `1.105×` | **16W / 21T / 12L** · Geomean **`1.003×`** · Median `0.998×` | **19W / 7T / 23L** · Geomean **`1.006×`** · Median `0.993×` |
+| **Compute-Intensive Kernels** *(GEMM/SwiGLU/BMM/MoE/Q8/Conv/Deconv)* | `94` | **77W / 13T / 4L** · Geomean **`1.244×`** · Median `1.159×` | **34W / 30T / 30L** · Geomean **`0.981×`** · Median `0.998×` | 31W / 13T / 50L · Geomean **`0.968×`** · Median `0.955×` |
 
-> **关键发现（SYCL `command_graph` 引入后的 Mode B 客观还原）**：
-> 1. 当 Mode B 从“SYCL 循环入队 vs L0 预录制”升级为“**SYCL `command_graph` 预录制重放 vs L0 预录制重放**”后，oneDNN 在中小尺寸计算密集算子上的调度劣势基本消失：**Dense GEMM (49 项) Mode B 中位倍率恰好 `1.000×`（Geomean `0.971×`）**、**Compute-Intensive (94 项) Mode B Geomean `0.954×`**，与 **Mode C 设备侧口径（`0.998×` / `0.970×`）高度收敛一致**！
-> 2. 与此同时，Aurex 在 **Mode A 串行单次交互延迟**（Non-Ref `1.339×` · Dense GEMM `1.204×`）保持真实可观领先，在 **4096³ 标准稠密 NN GEMM** 上即便 oneDNN 开启 `SYCL command_graph`，Mode B 仍以 `1483.17 / 1475.70 μs` 胜过 oneDNN `1599.27 / 1607.53 μs`（**`1.078×` / `1.089×`**），并在 **Domain-I 访存类算子与 Tier-3 单核图融合** 上以真实设备侧收益在 Mode A/B/C 三口径下全面领先。
+> **关键发现（对等图重放与内核深度优化后的收敛结论）**：
+> 1. 当 Mode B 升级为“**SYCL `command_graph` 预录制重放 vs L0 预录制重放**”且 Mode C 修复为 **1-rep SYCL `command_graph` Profiling** 后，结合本轮大矩阵 `L1StreamB`+swizzle、窄/奇数 M 双缓冲、W8A16/W8A8/MoE、Depthwise/MaxPool5×5/Bilinear2×、Strided Reduction 与 Small Softmax 优化：**Dense GEMM Only (49 项) 在 Mode A（`1.257×`, `0 LOSE`）、Mode B（`1.003×`）、Mode C（`1.006×`）三口径下全部超越 `1.00×`**！
+> 2. 在 **4096³ 标准稠密 NN GEMM** 上，Aurex 在全部三种口径下全面领先 oneDNN：BF16 达到 **`94.40 TFLOPS`**（Mode A `1.082×` / Mode B `1.089×` / Mode C `1.072×`），FP16 达到 **`93.43 TFLOPS`**（Mode A `1.094×` / Mode B `1.098×` / Mode C `1.077×`）；并在 **Domain-I 访存类算子与 Tier-3 v2 单核图融合** 上以真实设备侧收益在 Mode A/B/C 三口径下全面领先。
 
 > **Tier-3 单核融合与全局访存表述说明**：Domain-I 右侧 Tier-3 `.zebin` 融合对比中，消除的是中间张量在**全局内存（Global Memory）层面**的多次读出与写回；在工作集较小时部分中间读写原本可能命中片上 L3/LLC 而非全部穿透至物理 DRAM，因此文中统一表述为 **Eliminated Intermediate Global Memory Traffic（消除中间张量全局访存）**。

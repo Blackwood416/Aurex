@@ -93,6 +93,10 @@ public:
     Tier3FusionCompiler& tier3_compiler();
     void dump_kernel_diagnostics() const;
 
+    // Reusable device scratch buffer (256-byte aligned, grows lazily, freed in ~Context).
+    // Safe on A770's serialized single-CCS compute queue.
+    void* scratch_buffer(size_t bytes);
+
 private:
     void init_level_zero();
 
@@ -104,6 +108,8 @@ private:
     DeviceInfo info_;
     std::unique_ptr<detail::KernelRegistry> registry_;
     std::unique_ptr<Tier3FusionCompiler> tier3_compiler_;
+    void* scratch_ptr_ = nullptr;
+    size_t scratch_bytes_ = 0;
 };
 
 } // namespace aurex

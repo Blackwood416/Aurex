@@ -503,6 +503,8 @@ struct GroupNormF32Kernel {
 // =========================================================================
 
 // Small cols (<= 128): 1 sub-group per row, 8 rows per WG=128, register-cached single pass.
+// Vectorized fast paths: vec<bf16,8> (256B coalesced load/store for 64 < cols <= 128, cols%8==0)
+// and vec<bf16,4> (128B coalesced load/store for cols <= 64, cols%4==0).
 struct SoftmaxBf16SmallKernel {
     const bf16* x;
     bf16* out;
@@ -518,6 +520,63 @@ struct SoftmaxBf16SmallKernel {
 
         const bf16* x_row = x + static_cast<size_t>(row) * cols;
         bf16* o_row = out + static_cast<size_t>(row) * cols;
+        const uintptr_t ptr_or = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out);
+
+        if (cols > 64 && (cols & 7) == 0 && (ptr_or & 15u) == 0u) {
+            const int nvec = cols >> 3;
+            const auto* xv = reinterpret_cast<const sycl::vec<bf16, 8>*>(x_row);
+            auto* ov = reinterpret_cast<sycl::vec<bf16, 8>*>(o_row);
+            sycl::vec<float, 8> d(kNegInf);
+            float lmax = kNegInf;
+            if (lane < nvec) {
+                d = xv[lane].template convert<float>();
+#pragma unroll
+                for (int i = 0; i < 8; ++i) lmax = sycl::fmax(lmax, d[i]);
+            }
+            const float row_max = sycl::reduce_over_group(sg, lmax, sycl::maximum<float>{});
+            float lsum = 0.0f;
+            if (lane < nvec) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float e = sycl::native::exp2((d[i] - row_max) * kLog2E);
+                    d[i] = e;
+                    lsum += e;
+                }
+            }
+            const float inv_sum = 1.0f / sycl::reduce_over_group(sg, lsum, sycl::plus<float>{});
+            if (lane < nvec) {
+                ov[lane] = (d * inv_sum).template convert<bf16>();
+            }
+            return;
+        }
+
+        if (cols <= 64 && (cols & 3) == 0 && (ptr_or & 7u) == 0u) {
+            const int nvec = cols >> 2;
+            const auto* xv = reinterpret_cast<const sycl::vec<bf16, 4>*>(x_row);
+            auto* ov = reinterpret_cast<sycl::vec<bf16, 4>*>(o_row);
+            sycl::vec<float, 4> d(kNegInf);
+            float lmax = kNegInf;
+            if (lane < nvec) {
+                d = xv[lane].template convert<float>();
+#pragma unroll
+                for (int i = 0; i < 4; ++i) lmax = sycl::fmax(lmax, d[i]);
+            }
+            const float row_max = sycl::reduce_over_group(sg, lmax, sycl::maximum<float>{});
+            float lsum = 0.0f;
+            if (lane < nvec) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float e = sycl::native::exp2((d[i] - row_max) * kLog2E);
+                    d[i] = e;
+                    lsum += e;
+                }
+            }
+            const float inv_sum = 1.0f / sycl::reduce_over_group(sg, lsum, sycl::plus<float>{});
+            if (lane < nvec) {
+                ov[lane] = (d * inv_sum).template convert<bf16>();
+            }
+            return;
+        }
 
         float vals[8];
         float lmax = kNegInf;
@@ -850,7 +909,7 @@ struct ReduceLastDimKernel {
     }
 };
 
-// Non-last-dim high-parallelism (outer * inner >= 16384): 1 thread per (o, i), zero barriers!
+// Non-last-dim high-parallelism (reduce_len < 32): 1 thread per (o, i), zero barriers.
 template <typename T, int OpKind>
 struct ReduceStridedCoalescedKernel {
     const T* in;
@@ -866,58 +925,241 @@ struct ReduceStridedCoalescedKernel {
 
         const int o = idx / inner;
         const int i = idx - o * inner;
-        const size_t base = static_cast<size_t>(o) * reduce_len * inner + i;
+        const size_t stride = static_cast<size_t>(inner);
+        const T* p = in + static_cast<size_t>(o) * reduce_len * stride + i;
 
         float acc = reduce_init<OpKind>();
         for (int r = 0; r < reduce_len; ++r) {
-            acc = reduce_combine<OpKind>(acc, static_cast<float>(in[base + static_cast<size_t>(r) * inner]));
+            acc = reduce_combine<OpKind>(acc, static_cast<float>(*p));
+            p += stride;
         }
         out[idx] = static_cast<T>(reduce_finalize<OpKind>(acc, reduce_len));
     }
 };
 
-// Non-last-dim 2D-tiled (outer * inner < 16384): WG=128 = 16 along inner x 8 along reduce_len.
-template <typename T, int OpKind>
-struct ReduceStridedTiledKernel {
+// Horizontal row-strip atomic reduction: each WG sweeps a short contiguous strip of rows across
+// wide contiguous inner columns (512–1024 cols/WG = 1–4 KB contiguous per row across all DRAM
+// channels) with 2x-batched loads and relaxed device float atomics.
+template <typename T, int OpKind, int VecW, int WG, bool ScaleInPlace>
+struct ReduceStridedRowAtomicKernel {
+    const T* in;
+    float* acc_out;
+    int outer;
+    int reduce_len;
+    int inner_v; // inner / VecW
+    int cb_n;    // ceil(inner_v / WG)
+    int rb_n;    // row blocks per outer
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const int wg = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int per_outer = cb_n * rb_n;
+        const int o = wg / per_outer;
+        if (o >= outer) return;
+        const int rem = wg - o * per_outer;
+        const int rb = rem / cb_n;
+        const int cb = rem - rb * cb_n;
+        const int iv = cb * WG + lid;
+        if (iv >= inner_v) return;
+
+        const int chunk = (reduce_len + rb_n - 1) / rb_n;
+        const int r0 = rb * chunk;
+        const int r1 = sycl::min(reduce_len, r0 + chunk);
+        if (r0 >= r1) return;
+
+        const size_t stride = static_cast<size_t>(inner_v);
+        const auto* inv = reinterpret_cast<const sycl::vec<T, VecW>*>(in);
+        const auto* p = inv + (static_cast<size_t>(o) * reduce_len + r0) * stride + iv;
+
+        sycl::vec<float, VecW> a0(reduce_init<OpKind>());
+        sycl::vec<float, VecW> a1(reduce_init<OpKind>());
+        int r = r0;
+        for (; r + 1 < r1; r += 2) {
+            const auto d0 = p[0].template convert<float>();
+            const auto d1 = p[stride].template convert<float>();
+#pragma unroll
+            for (int k = 0; k < VecW; ++k) {
+                a0[k] = reduce_combine<OpKind>(a0[k], d0[k]);
+                a1[k] = reduce_combine<OpKind>(a1[k], d1[k]);
+            }
+            p += stride * 2;
+        }
+        sycl::vec<float, VecW> acc;
+#pragma unroll
+        for (int k = 0; k < VecW; ++k) {
+            acc[k] = reduce_combine<OpKind>(a0[k], a1[k]);
+        }
+        if (r < r1) {
+            const auto d = (*p).template convert<float>();
+#pragma unroll
+            for (int k = 0; k < VecW; ++k) {
+                acc[k] = reduce_combine<OpKind>(acc[k], d[k]);
+            }
+        }
+
+        const float scale = (OpKind == 1 && ScaleInPlace) ? (1.0f / static_cast<float>(reduce_len)) : 1.0f;
+        const size_t out_base = (static_cast<size_t>(o) * inner_v + iv) * VecW;
+#pragma unroll
+        for (int k = 0; k < VecW; ++k) {
+            sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>
+                at(acc_out[out_base + k]);
+            if constexpr (OpKind == 0 || OpKind == 1) {
+                at.fetch_add(ScaleInPlace ? (acc[k] * scale) : acc[k]);
+            } else if constexpr (OpKind == 2) {
+                at.fetch_max(acc[k]);
+            } else {
+                at.fetch_min(acc[k]);
+            }
+        }
+    }
+};
+
+struct ReduceFinalizeF32ToBf16Kernel {
+    const float* scratch;
+    bf16* out;
+    int total;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const int idx = static_cast<int>(it.get_global_linear_id());
+        if (idx >= total) return;
+        out[idx] = bf16(scratch[idx] * scale);
+    }
+};
+
+// Cache-line-aligned 2D-tiled non-last-dim reduction with contiguous row-chunks + WG-staggered
+// slice rotation (eliminates power-of-2 DRAM bank/channel thrashing):
+//   - BF16: VecW=2 (16 lanes x 4B = 64B full cache line / SG)
+//   - F32 : VecW=1 (16 lanes x 4B = 64B full cache line / SG)
+//   - Slices=8 (WG=128) for high outer*inner_tiles (>512); Slices=16 (WG=256) for smaller grids.
+template <typename T, int OpKind, int VecW, int Slices>
+struct ReduceStridedTiledContigKernel {
     const T* in;
     T* out;
     int outer;
     int reduce_len;
-    int inner;
+    int inner_v; // inner / VecW
 
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
         auto grp = it.get_group();
-        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8][16]>(grp);
+        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[Slices][16][VecW]>(grp);
 
         const int wg_id = static_cast<int>(it.get_group(0));
         const int lid = static_cast<int>(it.get_local_id(0));
-        const int lane_i = lid & 15;   // 0..15 along inner (100% coalesced!)
-        const int slice_r = lid >> 4;  // 0..7 along reduce_len
+        const int lane_i = lid & 15;
+        const int slice_r = lid >> 4; // 0 .. Slices-1
 
-        const int inner_tiles = (inner + 15) >> 4;
+        const int inner_tiles = (inner_v + 15) >> 4;
         const int o = wg_id / inner_tiles;
         const int tile_i = wg_id - o * inner_tiles;
         if (o >= outer) return;
-        const int i = tile_i * 16 + lane_i;
+        const int iv = tile_i * 16 + lane_i;
 
-        float acc = reduce_init<OpKind>();
-        if (i < inner) {
-            const size_t base = static_cast<size_t>(o) * reduce_len * inner + i;
-            for (int r = slice_r; r < reduce_len; r += 8) {
-                acc = reduce_combine<OpKind>(acc, static_cast<float>(in[base + static_cast<size_t>(r) * inner]));
+        const int chunk = (reduce_len + Slices - 1) / Slices;
+        const int s_rot = (slice_r + wg_id) & (Slices - 1);
+        const int r0 = s_rot * chunk;
+        const int r1 = sycl::min(reduce_len, r0 + chunk);
+
+        float acc[VecW];
+#pragma unroll
+        for (int k = 0; k < VecW; ++k) acc[k] = reduce_init<OpKind>();
+
+        if (iv < inner_v && r0 < r1) {
+            const size_t stride = static_cast<size_t>(inner_v);
+            const size_t s2 = stride * 2;
+            const size_t s3 = stride * 3;
+            const size_t s4 = stride * 4;
+            if constexpr (VecW == 1) {
+                const T* p = in + (static_cast<size_t>(o) * reduce_len + r0) * stride + iv;
+                float a0 = reduce_init<OpKind>(), a1 = reduce_init<OpKind>();
+                float a2 = reduce_init<OpKind>(), a3 = reduce_init<OpKind>();
+                int r = r0;
+                for (; r + 3 < r1; r += 4) {
+                    const float v0 = static_cast<float>(p[0]);
+                    const float v1 = static_cast<float>(p[stride]);
+                    const float v2 = static_cast<float>(p[s2]);
+                    const float v3 = static_cast<float>(p[s3]);
+                    a0 = reduce_combine<OpKind>(a0, v0);
+                    a1 = reduce_combine<OpKind>(a1, v1);
+                    a2 = reduce_combine<OpKind>(a2, v2);
+                    a3 = reduce_combine<OpKind>(a3, v3);
+                    p += s4;
+                }
+                float a = reduce_combine<OpKind>(
+                    reduce_combine<OpKind>(a0, a1),
+                    reduce_combine<OpKind>(a2, a3));
+                for (; r < r1; ++r) {
+                    a = reduce_combine<OpKind>(a, static_cast<float>(*p));
+                    p += stride;
+                }
+                acc[0] = a;
+            } else {
+                const auto* inv = reinterpret_cast<const sycl::vec<T, VecW>*>(in);
+                const auto* p = inv + (static_cast<size_t>(o) * reduce_len + r0) * stride + iv;
+                sycl::vec<float, VecW> a0(reduce_init<OpKind>()), a1(reduce_init<OpKind>());
+                sycl::vec<float, VecW> a2(reduce_init<OpKind>()), a3(reduce_init<OpKind>());
+                int r = r0;
+                for (; r + 3 < r1; r += 4) {
+                    const auto d0 = p[0].template convert<float>();
+                    const auto d1 = p[stride].template convert<float>();
+                    const auto d2 = p[s2].template convert<float>();
+                    const auto d3 = p[s3].template convert<float>();
+#pragma unroll
+                    for (int k = 0; k < VecW; ++k) {
+                        a0[k] = reduce_combine<OpKind>(a0[k], d0[k]);
+                        a1[k] = reduce_combine<OpKind>(a1[k], d1[k]);
+                        a2[k] = reduce_combine<OpKind>(a2[k], d2[k]);
+                        a3[k] = reduce_combine<OpKind>(a3[k], d3[k]);
+                    }
+                    p += s4;
+                }
+#pragma unroll
+                for (int k = 0; k < VecW; ++k) {
+                    acc[k] = reduce_combine<OpKind>(
+                        reduce_combine<OpKind>(a0[k], a1[k]),
+                        reduce_combine<OpKind>(a2[k], a3[k]));
+                }
+                for (; r < r1; ++r) {
+                    const auto d = (*p).template convert<float>();
+#pragma unroll
+                    for (int k = 0; k < VecW; ++k) {
+                        acc[k] = reduce_combine<OpKind>(acc[k], d[k]);
+                    }
+                    p += stride;
+                }
             }
         }
-        (*smem)[slice_r][lane_i] = acc;
+
+#pragma unroll
+        for (int k = 0; k < VecW; ++k) {
+            (*smem)[slice_r][lane_i][k] = acc[k];
+        }
         sycl::group_barrier(grp);
 
-        if (slice_r == 0 && i < inner) {
-            float tot = (*smem)[0][lane_i];
+        if (slice_r == 0 && iv < inner_v) {
+            float tot[VecW];
 #pragma unroll
-            for (int s = 1; s < 8; ++s) {
-                tot = reduce_combine<OpKind>(tot, (*smem)[s][lane_i]);
+            for (int k = 0; k < VecW; ++k) tot[k] = (*smem)[0][lane_i][k];
+#pragma unroll
+            for (int s = 1; s < Slices; ++s) {
+#pragma unroll
+                for (int k = 0; k < VecW; ++k) {
+                    tot[k] = reduce_combine<OpKind>(tot[k], (*smem)[s][lane_i][k]);
+                }
             }
-            out[static_cast<size_t>(o) * inner + i] =
-                static_cast<T>(reduce_finalize<OpKind>(tot, reduce_len));
+            if constexpr (VecW == 1) {
+                out[static_cast<size_t>(o) * inner_v + iv] =
+                    static_cast<T>(reduce_finalize<OpKind>(tot[0], reduce_len));
+            } else {
+                sycl::vec<float, VecW> res;
+#pragma unroll
+                for (int k = 0; k < VecW; ++k) {
+                    res[k] = reduce_finalize<OpKind>(tot[k], reduce_len);
+                }
+                auto* outv = reinterpret_cast<sycl::vec<T, VecW>*>(out);
+                outv[static_cast<size_t>(o) * inner_v + iv] = res.template convert<T>();
+            }
         }
     }
 };
@@ -1395,17 +1637,85 @@ void launch_reduce_eager(Context& ctx, const T* in, T* out,
         }
     } else {
         const int total_out = outer * inner;
-        if (total_out >= 16384 || reduce_len < 16) {
+        constexpr int kAtVecW = std::is_same_v<T, bf16> ? 2 : 4;
+        constexpr uintptr_t kAtMask = static_cast<uintptr_t>(sizeof(T) * kAtVecW - 1);
+        const bool can_row_atomic =
+            (reduce_len >= 64) && (inner >= 64) && ((inner & (kAtVecW - 1)) == 0) &&
+            (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & kAtMask) == 0u) &&
+            (std::is_same_v<T, float> || total_out <= 1048576);
+        if (can_row_atomic) {
+            const int inner_v = inner / kAtVecW;
+            const bool use_wg128 = (inner_v <= 128);
+            const int wg = use_wg128 ? 128 : 256;
+            const int cb_n = (inner_v + wg - 1) / wg;
+            const int target_wgs = (outer >= 16) ? 512 : 256;
+            const int max_rb = std::max(1, reduce_len / 16);
+            const int rb_n = std::max(1, std::min(max_rb, std::max(4, target_wgs / std::max(1, outer * cb_n))));
+            const size_t wgs = static_cast<size_t>(outer) * cb_n * rb_n;
+            const float init_v = reduce_init<OpKind>();
+            float* acc_ptr = nullptr;
+            if constexpr (std::is_same_v<T, float>) {
+                acc_ptr = out;
+            } else {
+                acc_ptr = static_cast<float*>(ctx.scratch_buffer(static_cast<size_t>(total_out) * sizeof(float)));
+            }
+            ctx.sycl_queue().fill<float>(acc_ptr, init_v, static_cast<size_t>(total_out));
+            if (use_wg128) {
+                ctx.sycl_queue().parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(wgs * 128), sycl::range<1>(128)),
+                    ReduceStridedRowAtomicKernel<T, OpKind, kAtVecW, 128, std::is_same_v<T, float>>{
+                        in, acc_ptr, outer, reduce_len, inner_v, cb_n, rb_n});
+            } else {
+                ctx.sycl_queue().parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(wgs * 256), sycl::range<1>(256)),
+                    ReduceStridedRowAtomicKernel<T, OpKind, kAtVecW, 256, std::is_same_v<T, float>>{
+                        in, acc_ptr, outer, reduce_len, inner_v, cb_n, rb_n});
+            }
+            if constexpr (std::is_same_v<T, bf16>) {
+                const int fwgs = (total_out + kWG - 1) / kWG;
+                const float fscale = (OpKind == 1) ? (1.0f / static_cast<float>(reduce_len)) : 1.0f;
+                ctx.sycl_queue().parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(fwgs) * kWG), sycl::range<1>(kWG)),
+                    ReduceFinalizeF32ToBf16Kernel{acc_ptr, out, total_out, fscale});
+            }
+            return;
+        }
+        if (reduce_len < 32) {
             const int wgs = (total_out + kWG - 1) / kWG;
             ctx.sycl_queue().parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWG), sycl::range<1>(kWG)),
                 ReduceStridedCoalescedKernel<T, OpKind>{in, out, outer, reduce_len, inner});
         } else {
-            const int inner_tiles = (inner + 15) >> 4;
-            const int wgs = outer * inner_tiles;
-            ctx.sycl_queue().parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWG), sycl::range<1>(kWG)),
-                ReduceStridedTiledKernel<T, OpKind>{in, out, outer, reduce_len, inner});
+            const bool can_v2 = std::is_same_v<T, bf16> && ((inner & 1) == 0) &&
+                                (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & 3u) == 0u);
+            if (can_v2) {
+                const int inner_v = inner >> 1;
+                const int inner_tiles = (inner_v + 15) >> 4;
+                const int wgs = outer * inner_tiles;
+                if (wgs <= 512 && reduce_len >= 128) {
+                    constexpr int kWG256 = 256;
+                    ctx.sycl_queue().parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWG256), sycl::range<1>(kWG256)),
+                        ReduceStridedTiledContigKernel<T, OpKind, 2, 16>{in, out, outer, reduce_len, inner_v});
+                } else {
+                    ctx.sycl_queue().parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWG), sycl::range<1>(kWG)),
+                        ReduceStridedTiledContigKernel<T, OpKind, 2, 8>{in, out, outer, reduce_len, inner_v});
+                }
+            } else {
+                const int inner_tiles = (inner + 15) >> 4;
+                const int wgs = outer * inner_tiles;
+                if (wgs <= 512 && reduce_len >= 128) {
+                    constexpr int kWG256 = 256;
+                    ctx.sycl_queue().parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWG256), sycl::range<1>(kWG256)),
+                        ReduceStridedTiledContigKernel<T, OpKind, 1, 16>{in, out, outer, reduce_len, inner});
+                } else {
+                    ctx.sycl_queue().parallel_for(
+                        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWG), sycl::range<1>(kWG)),
+                        ReduceStridedTiledContigKernel<T, OpKind, 1, 8>{in, out, outer, reduce_len, inner});
+                }
+            }
         }
     }
 }
@@ -1449,7 +1759,71 @@ std::string append_reduce_l0_impl(Context& ctx, ze_command_list_handle_t cmd_lis
     }
 
     const int total_out = outer * inner;
-    if (total_out >= 16384 || reduce_len < 16) {
+    constexpr int kAtVecW = std::is_same_v<T, bf16> ? 2 : 4;
+    constexpr uintptr_t kAtMask = static_cast<uintptr_t>(sizeof(T) * kAtVecW - 1);
+    const bool can_row_atomic =
+        (reduce_len >= 64) && (inner >= 64) && ((inner & (kAtVecW - 1)) == 0) &&
+        (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & kAtMask) == 0u) &&
+        (std::is_same_v<T, float> || total_out <= 1048576);
+    if (can_row_atomic) {
+        const int inner_v = inner / kAtVecW;
+        const bool use_wg128 = (inner_v <= 128);
+        const uint32_t wg = use_wg128 ? 128u : 256u;
+        const int cb_n = (inner_v + static_cast<int>(wg) - 1) / static_cast<int>(wg);
+        const int target_wgs = (outer >= 16) ? 512 : 256;
+        const int max_rb = std::max(1, reduce_len / 16);
+        const int rb_n = std::max(1, std::min(max_rb, std::max(4, target_wgs / std::max(1, outer * cb_n))));
+        const uint32_t wgs = static_cast<uint32_t>(outer) * static_cast<uint32_t>(cb_n) * static_cast<uint32_t>(rb_n);
+        const float init_v = reduce_init<OpKind>();
+        float* acc_ptr = nullptr;
+        if constexpr (std::is_same_v<T, float>) {
+            acc_ptr = out;
+        } else {
+            acc_ptr = static_cast<float*>(ctx.scratch_buffer(static_cast<size_t>(total_out) * sizeof(float)));
+        }
+        ze_check(zeCommandListAppendMemoryFill(
+                     cmd_list, acc_ptr, &init_v, sizeof(float),
+                     static_cast<size_t>(total_out) * sizeof(float), nullptr, 0, nullptr),
+                 "red_at fill");
+        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "red_at b0");
+
+        const std::string key = std::string("reduce_rowat_") + (use_wg128 ? "w128_" : "w256_") + dt_tag + "_" + op_tag;
+        ze_kernel_handle_t zk = use_wg128
+            ? ctx.kernel_registry()
+                  .get_or_load<ReduceStridedRowAtomicKernel<T, OpKind, kAtVecW, 128, std::is_same_v<T, float>>>(ctx, key, 7)
+                  .ze_kernel
+            : ctx.kernel_registry()
+                  .get_or_load<ReduceStridedRowAtomicKernel<T, OpKind, kAtVecW, 256, std::is_same_v<T, float>>>(ctx, key, 7)
+                  .ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(in), &in), "red_at arg0");
+        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(acc_ptr), &acc_ptr), "red_at arg1");
+        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(outer), &outer), "red_at arg2");
+        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(reduce_len), &reduce_len), "red_at arg3");
+        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(inner_v), &inner_v), "red_at arg4");
+        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(cb_n), &cb_n), "red_at arg5");
+        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(rb_n), &rb_n), "red_at arg6");
+        ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(red_at)");
+        ze_group_count_t d{wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(red_at)");
+
+        if constexpr (std::is_same_v<T, bf16>) {
+            ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "red_at b1");
+            const std::string fkey = "reduce_fin_bf16";
+            ze_kernel_handle_t fzk =
+                ctx.kernel_registry().get_or_load<ReduceFinalizeF32ToBf16Kernel>(ctx, fkey, 4).ze_kernel;
+            const float fscale = (OpKind == 1) ? (1.0f / static_cast<float>(reduce_len)) : 1.0f;
+            ze_check(zeKernelSetArgumentValue(fzk, 0, sizeof(acc_ptr), &acc_ptr), "red_fin arg0");
+            ze_check(zeKernelSetArgumentValue(fzk, 1, sizeof(out), &out), "red_fin arg1");
+            ze_check(zeKernelSetArgumentValue(fzk, 2, sizeof(total_out), &total_out), "red_fin arg2");
+            ze_check(zeKernelSetArgumentValue(fzk, 3, sizeof(fscale), &fscale), "red_fin arg3");
+            ze_check(zeKernelSetGroupSize(fzk, kWG, 1, 1), "setGroupSize(red_fin)");
+            ze_group_count_t fd{static_cast<uint32_t>((total_out + kWG - 1) / kWG), 1, 1};
+            ze_check(zeCommandListAppendLaunchKernel(cmd_list, fzk, &fd, nullptr, 0, nullptr), "append(red_fin)");
+        }
+        return key;
+    }
+
+    if (reduce_len < 32) {
         const std::string key = std::string("reduce_strided_") + dt_tag + "_" + op_tag;
         ze_kernel_handle_t zk =
             ctx.kernel_registry()
@@ -1467,21 +1841,82 @@ std::string append_reduce_l0_impl(Context& ctx, ze_command_list_handle_t cmd_lis
         return key;
     }
 
-    const std::string key = std::string("reduce_tiled_") + dt_tag + "_" + op_tag;
+    const bool can_v2 = std::is_same_v<T, bf16> && ((inner & 1) == 0) &&
+                        (((reinterpret_cast<uintptr_t>(in) | reinterpret_cast<uintptr_t>(out)) & 3u) == 0u);
+    if (can_v2) {
+        const int inner_v = inner >> 1;
+        const uint32_t inner_tiles = static_cast<uint32_t>((inner_v + 15) >> 4);
+        const uint32_t wgs = static_cast<uint32_t>(outer) * inner_tiles;
+        if (wgs <= 512u && reduce_len >= 128) {
+            constexpr uint32_t kWG256 = 256;
+            const std::string key = std::string("reduce_tiled_v2s16_") + dt_tag + "_" + op_tag;
+            ze_kernel_handle_t zk =
+                ctx.kernel_registry()
+                    .get_or_load<ReduceStridedTiledContigKernel<T, OpKind, 2, 16>>(ctx, key, 5)
+                    .ze_kernel;
+            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(in), &in), "red_tv2s16 arg0");
+            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(out), &out), "red_tv2s16 arg1");
+            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(outer), &outer), "red_tv2s16 arg2");
+            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(reduce_len), &reduce_len), "red_tv2s16 arg3");
+            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(inner_v), &inner_v), "red_tv2s16 arg4");
+            ze_check(zeKernelSetGroupSize(zk, kWG256, 1, 1), "setGroupSize(red_tv2s16)");
+            ze_group_count_t d{wgs, 1, 1};
+            ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+                     "append(red_tv2s16)");
+            return key;
+        }
+        const std::string key = std::string("reduce_tiled_v2s8_") + dt_tag + "_" + op_tag;
+        ze_kernel_handle_t zk =
+            ctx.kernel_registry()
+                .get_or_load<ReduceStridedTiledContigKernel<T, OpKind, 2, 8>>(ctx, key, 5)
+                .ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(in), &in), "red_tv2s8 arg0");
+        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(out), &out), "red_tv2s8 arg1");
+        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(outer), &outer), "red_tv2s8 arg2");
+        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(reduce_len), &reduce_len), "red_tv2s8 arg3");
+        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(inner_v), &inner_v), "red_tv2s8 arg4");
+        ze_check(zeKernelSetGroupSize(zk, kWG, 1, 1), "setGroupSize(red_tv2s8)");
+        ze_group_count_t d{wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+                 "append(red_tv2s8)");
+        return key;
+    }
+
+    const uint32_t inner_tiles = static_cast<uint32_t>((inner + 15) >> 4);
+    const uint32_t wgs = static_cast<uint32_t>(outer) * inner_tiles;
+    if (wgs <= 512u && reduce_len >= 128) {
+        constexpr uint32_t kWG256 = 256;
+        const std::string key = std::string("reduce_tiled_s16_") + dt_tag + "_" + op_tag;
+        ze_kernel_handle_t zk =
+            ctx.kernel_registry()
+                .get_or_load<ReduceStridedTiledContigKernel<T, OpKind, 1, 16>>(ctx, key, 5)
+                .ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(in), &in), "red_ts16 arg0");
+        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(out), &out), "red_ts16 arg1");
+        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(outer), &outer), "red_ts16 arg2");
+        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(reduce_len), &reduce_len), "red_ts16 arg3");
+        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(inner), &inner), "red_ts16 arg4");
+        ze_check(zeKernelSetGroupSize(zk, kWG256, 1, 1), "setGroupSize(red_ts16)");
+        ze_group_count_t d{wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+                 "append(red_ts16)");
+        return key;
+    }
+
+    const std::string key = std::string("reduce_tiled_s8_") + dt_tag + "_" + op_tag;
     ze_kernel_handle_t zk =
         ctx.kernel_registry()
-            .get_or_load<ReduceStridedTiledKernel<T, OpKind>>(ctx, key, 5)
+            .get_or_load<ReduceStridedTiledContigKernel<T, OpKind, 1, 8>>(ctx, key, 5)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(in), &in), "red_til arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(out), &out), "red_til arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(outer), &outer), "red_til arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(reduce_len), &reduce_len), "red_til arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(inner), &inner), "red_til arg4");
-    ze_check(zeKernelSetGroupSize(zk, kWG, 1, 1), "setGroupSize(red_til)");
-    const uint32_t inner_tiles = static_cast<uint32_t>((inner + 15) >> 4);
-    ze_group_count_t d{static_cast<uint32_t>(outer) * inner_tiles, 1, 1};
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(in), &in), "red_ts8 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(out), &out), "red_ts8 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(outer), &outer), "red_ts8 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(reduce_len), &reduce_len), "red_ts8 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(inner), &inner), "red_ts8 arg4");
+    ze_check(zeKernelSetGroupSize(zk, kWG, 1, 1), "setGroupSize(red_ts8)");
+    ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(red_til)");
+             "append(red_ts8)");
     return key;
 }
 

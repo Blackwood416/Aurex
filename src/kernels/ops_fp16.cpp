@@ -3326,7 +3326,7 @@ void launch_gemm_f16_eager_typed(Context& ctx, const TensorView& A, const Tensor
                                      sycl::range<1>(kWG_));
         if (!has_epi) {
             if constexpr (std::is_same_v<OutT, f16>) {
-                if (static_cast<int64_t>(M) * N >= 2048LL * 4096LL && K <= 2048) {
+                if (static_cast<int64_t>(M) * N >= 1024LL * 4096LL) {
                     ctx.sycl_queue().parallel_for(
                         ndr, F16Gemm128x256Cab4NNNoExtra<OutT, false, true>{ap, bp, cp, N, K, grid_n, swz});
                     return;
@@ -3521,7 +3521,7 @@ std::string append_gemm_f16_l0_typed(Context& ctx, ze_command_list_handle_t cmd_
         const int swz = f16_choose_swizzle_128x256(grid_m, grid_n, K);
         if (!has_epi) {
             if constexpr (std::is_same_v<OutT, f16>) {
-                if (static_cast<int64_t>(M) * N >= 2048LL * 4096LL && K <= 2048) {
+                if (static_cast<int64_t>(M) * N >= 1024LL * 4096LL) {
                     const std::string key = "f16_gemm_cab4_nn_128x256_l1sb_f16";
                     ze_kernel_handle_t zk =
                         ctx.kernel_registry().get_or_load<F16Gemm128x256Cab4NNNoExtra<OutT, false, true>>(ctx, key, 7).ze_kernel;

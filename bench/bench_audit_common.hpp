@@ -254,6 +254,43 @@ public:
         return false;
     }
 
+    // Mode C oneDNN GPU device timing via 1-rep SYCL command_graph with graph::enable_profiling.
+    // Captures ALL internal kernels of multi-kernel primitives (e.g. jit:xe_hp:gemm:any copy+GEMM,
+    // jit:ir conv reorder+conv, ocl:atomic init+reduce) with zero host-submit gap between kernels.
+    template <typename SubmitProfFn>
+    bool measure_dnn_mode_c_graph(int warmup, int nsamples, SubmitProfFn&& submit_prof, SampleStats& st_out) {
+        if (prof_q.get_device().has(sycl::aspect::ext_oneapi_limited_graph)) {
+            try {
+                namespace sg = sycl::ext::oneapi::experimental;
+                sg::command_graph<sg::graph_state::modifiable> mg(ctx.sycl_context(), ctx.sycl_device());
+                mg.begin_recording(prof_q);
+                bool ended = false;
+                try {
+                    submit_prof();
+                    mg.end_recording(prof_q);
+                    ended = true;
+                } catch (...) {
+                    if (!ended) {
+                        try { mg.end_recording(prof_q); } catch (...) {}
+                    }
+                    throw;
+                }
+                auto eg = mg.finalize(sycl::property_list{sg::property::graph::enable_profiling{}});
+                st_out = measure_sample_stats([&]() {
+                    auto ev = prof_q.ext_oneapi_graph(eg);
+                    prof_q.wait();
+                    const auto s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                    const auto e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                    return static_cast<double>(e - s) * 1e-3;
+                }, warmup, nsamples);
+                return true;
+            } catch (...) {
+                prof_q.wait_and_throw();
+            }
+        }
+        return false;
+    }
+
     // Measure oneDNN single-primitive Mode A / B / C
     ModeTimings measure_dnn_prim(int reps, const dnnl::primitive& prim,
                                  const std::unordered_map<int, dnnl::memory>& args,
@@ -281,13 +318,17 @@ public:
             out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
-            out.c_st = measure_sample_stats([&]() {
-                auto ev = dnnl::sycl_interop::execute(prim, prof_strm, args);
-                prof_q.wait();
-                const auto s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
-                const auto e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
-                return static_cast<double>(e - s) * 1e-3;
-            }, warmup, nsamples);
+            if (!measure_dnn_mode_c_graph(warmup, nsamples, [&]() {
+                    dnnl::sycl_interop::execute(prim, prof_strm, args);
+                }, out.c_st)) {
+                out.c_st = measure_sample_stats([&]() {
+                    auto ev = dnnl::sycl_interop::execute(prim, prof_strm, args);
+                    prof_q.wait();
+                    const auto s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                    const auto e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                    return static_cast<double>(e - s) * 1e-3;
+                }, warmup, nsamples);
+            }
             out.c_us = out.c_st.median;
         }
         return out;
@@ -321,19 +362,23 @@ public:
             out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
-            std::vector<sycl::event> evs;
-            out.c_st = measure_sample_stats([&]() {
-                evs.clear();
-                exec_iter(prof_strm, &evs);
-                prof_q.wait();
-                double total_ns = 0.0;
-                for (auto& ev : evs) {
-                    const auto s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
-                    const auto e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
-                    total_ns += static_cast<double>(e - s);
-                }
-                return total_ns * 1e-3;
-            }, warmup, nsamples);
+            if (!measure_dnn_mode_c_graph(warmup, nsamples, [&]() {
+                    exec_iter(prof_strm, nullptr);
+                }, out.c_st)) {
+                std::vector<sycl::event> evs;
+                out.c_st = measure_sample_stats([&]() {
+                    evs.clear();
+                    exec_iter(prof_strm, &evs);
+                    prof_q.wait();
+                    double total_ns = 0.0;
+                    for (auto& ev : evs) {
+                        const auto s = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                        const auto e = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+                        total_ns += static_cast<double>(e - s);
+                    }
+                    return total_ns * 1e-3;
+                }, warmup, nsamples);
+            }
             out.c_us = out.c_st.median;
         }
         return out;

@@ -38,6 +38,11 @@ Context::~Context() {
     }
     tier3_compiler_.reset();
     registry_.reset();
+    if (scratch_ptr_ && ze_ctx_) {
+        (void)zeMemFree(ze_ctx_, scratch_ptr_);
+        scratch_ptr_ = nullptr;
+        scratch_bytes_ = 0;
+    }
     if (ze_copy_imm_) {
         (void)zeCommandListDestroy(ze_copy_imm_);
         ze_copy_imm_ = nullptr;
@@ -46,6 +51,25 @@ Context::~Context() {
         (void)zeCommandQueueDestroy(ze_compute_q_);
         ze_compute_q_ = nullptr;
     }
+}
+
+void* Context::scratch_buffer(size_t bytes) {
+    if (bytes == 0) return scratch_ptr_;
+    if (bytes <= scratch_bytes_ && scratch_ptr_ != nullptr) {
+        return scratch_ptr_;
+    }
+    sync_compute();
+    if (scratch_ptr_) {
+        (void)zeMemFree(ze_ctx_, scratch_ptr_);
+        scratch_ptr_ = nullptr;
+        scratch_bytes_ = 0;
+    }
+    const size_t alloc_bytes = (bytes + 255u) & ~size_t{255u};
+    ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+    ze_check(zeMemAllocDevice(ze_ctx_, &mdesc, alloc_bytes, 256, ze_dev_, &scratch_ptr_),
+             "zeMemAllocDevice(Context::scratch_buffer)");
+    scratch_bytes_ = alloc_bytes;
+    return scratch_ptr_;
 }
 
 Tier3FusionCompiler& Context::tier3_compiler() {

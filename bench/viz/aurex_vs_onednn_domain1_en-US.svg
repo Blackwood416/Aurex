@@ -50,53 +50,53 @@
   <text x="1550.6" y="346" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#F59E0B">Read 403.1</text>
   <text x="1697.6" y="346" class="mono" font-size="20" font-weight="700" fill="#14B8A6">Write 464.6 GB/s</text>
   <text x="96" y="404" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">BF16 GEMV 1×32768×2560</text>
-  <text x="96" y="430" class="mono" font-size="20" fill="#94A3B8">Working Set: 167.8 MB · C: 410 GB/s</text>
-  <rect x="700" y="384" width="701.5" height="22" rx="4" fill="url(#bwGrad)"/>
-  <rect x="700" y="411" width="608.8" height="14" rx="3" fill="#52637A"/>
-  <line x1="1401.5" y1="395" x2="1573.1" y2="395" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1573.1,385 1582.1,395 1573.1,405 1564.1,395" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="407" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">329.4 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">285.8</tspan> GB/s</text>
-  <text x="2325" y="408" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.15× [WIN]</text>
+  <text x="96" y="430" class="mono" font-size="20" fill="#94A3B8">Working Set: 167.8 MB · C: 411 GB/s</text>
+  <rect x="700" y="384" width="727.5" height="22" rx="4" fill="url(#bwGrad)"/>
+  <rect x="700" y="411" width="581.7" height="14" rx="3" fill="#52637A"/>
+  <line x1="1427.5" y1="395" x2="1575.7" y2="395" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1575.7,385 1584.7,395 1575.7,405 1566.7,395" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="407" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">341.6 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">273.1</tspan> GB/s</text>
+  <text x="2325" y="408" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.25× [WIN]</text>
   <text x="96" y="514" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">W8A16 GEMV lm_head r1 (I8)</text>
-  <text x="96" y="540" class="mono" font-size="20" fill="#94A3B8">Working Set: 413.3 MB · C: 363 GB/s</text>
-  <rect x="700" y="494" width="723.0" height="22" rx="4" fill="url(#bwGrad)"/>
-  <rect x="700" y="521" width="692.3" height="14" rx="3" fill="#52637A"/>
-  <line x1="1423.0" y1="505" x2="1473.2" y2="505" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1473.2,495 1482.2,505 1473.2,515 1464.2,505" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="517" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">339.4 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">325.0</tspan> GB/s</text>
-  <text x="2325" y="518" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.04× [WIN]</text>
+  <text x="96" y="540" class="mono" font-size="20" fill="#94A3B8">Working Set: 413.3 MB · C: 368 GB/s</text>
+  <rect x="700" y="494" width="724.7" height="22" rx="4" fill="url(#bwGrad)"/>
+  <rect x="700" y="521" width="691.3" height="14" rx="3" fill="#52637A"/>
+  <line x1="1424.7" y1="505" x2="1483.6" y2="505" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1483.6,495 1492.6,505 1483.6,515 1474.6,505" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="517" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">340.2 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">324.5</tspan> GB/s</text>
+  <text x="2325" y="518" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.05× [WIN]</text>
   <text x="96" y="624" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">W8A16 GEMV lm_head r4 (I8)</text>
-  <text x="96" y="650" class="mono" font-size="20" fill="#94A3B8">Working Set: ~414 MB · C: 352 GB/s</text>
-  <rect x="700" y="604" width="698.8" height="22" rx="4" fill="url(#bwGrad)"/>
-  <rect x="700" y="631" width="686.9" height="14" rx="3" fill="#52637A"/>
-  <line x1="1398.8" y1="615" x2="1449.2" y2="615" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1449.2,605 1458.2,615 1449.2,625 1440.2,615" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="627" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">328.1 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">322.5</tspan> GB/s</text>
-  <text x="2325" y="628" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#38BDF8">1.02× [TIE]</text>
+  <text x="96" y="650" class="mono" font-size="20" fill="#94A3B8">Working Set: ~414 MB · C: 353 GB/s</text>
+  <rect x="700" y="604" width="701.8" height="22" rx="4" fill="url(#bwGrad)"/>
+  <rect x="700" y="631" width="692.7" height="14" rx="3" fill="#52637A"/>
+  <line x1="1401.8" y1="615" x2="1451.9" y2="615" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1451.9,605 1460.9,615 1451.9,625 1442.9,615" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="627" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">329.5 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">325.2</tspan> GB/s</text>
+  <text x="2325" y="628" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#38BDF8">1.01× [TIE]</text>
   <text x="96" y="734" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">LayerNorm BF16 2048×4096 (R+W)</text>
-  <text x="96" y="760" class="mono" font-size="20" fill="#94A3B8">Working Set: 33.6 MB · C: 476 GB/s</text>
-  <rect x="700" y="714" width="515.5" height="22" rx="4" fill="url(#bwGrad)"/>
-  <rect x="700" y="741" width="331.7" height="14" rx="3" fill="#52637A"/>
-  <line x1="1215.5" y1="725" x2="1713.3" y2="725" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1713.3,715 1722.3,725 1713.3,735 1704.3,725" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="737" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">242.0 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">155.7</tspan> GB/s</text>
-  <text x="2325" y="738" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.55× [WIN]</text>
+  <text x="96" y="760" class="mono" font-size="20" fill="#94A3B8">Working Set: 33.6 MB · C: 487 GB/s</text>
+  <rect x="700" y="714" width="464.3" height="22" rx="4" fill="url(#bwGrad)"/>
+  <rect x="700" y="741" width="349.7" height="14" rx="3" fill="#52637A"/>
+  <line x1="1164.3" y1="725" x2="1737.7" y2="725" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1737.7,715 1746.7,725 1737.7,735 1728.7,725" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="737" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">218.0 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">164.2</tspan> GB/s</text>
+  <text x="2325" y="738" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.33× [WIN]</text>
   <text x="96" y="844" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">LayerNorm F32 2048×4096 (R+W)</text>
-  <text x="96" y="870" class="mono" font-size="20" fill="#94A3B8">Working Set: 67.1 MB · C: 448 GB/s</text>
-  <rect x="700" y="824" width="644.8" height="22" rx="4" fill="url(#bwGrad)"/>
-  <rect x="700" y="851" width="347.1" height="14" rx="3" fill="#52637A"/>
-  <line x1="1344.8" y1="835" x2="1653.7" y2="835" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1653.7,825 1662.7,835 1653.7,845 1644.7,835" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="847" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">302.7 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">163.0</tspan> GB/s</text>
-  <text x="2325" y="848" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.86× [WIN]</text>
+  <text x="96" y="870" class="mono" font-size="20" fill="#94A3B8">Working Set: 67.1 MB · C: 445 GB/s</text>
+  <rect x="700" y="824" width="601.9" height="22" rx="4" fill="url(#bwGrad)"/>
+  <rect x="700" y="851" width="307.4" height="14" rx="3" fill="#52637A"/>
+  <line x1="1301.9" y1="835" x2="1647.2" y2="835" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1647.2,825 1656.2,835 1647.2,845 1638.2,835" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="847" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">282.6 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">144.3</tspan> GB/s</text>
+  <text x="2325" y="848" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.96× [WIN]</text>
   <text x="96" y="954" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">Softmax F32 1024×4096 (R+W)</text>
   <text x="96" y="980" class="mono" font-size="20" fill="#94A3B8">Working Set: 33.6 MB · C: 462 GB/s</text>
-  <rect x="700" y="934" width="492.6" height="22" rx="4" fill="url(#bwGrad)"/>
-  <rect x="700" y="961" width="220.9" height="14" rx="3" fill="#52637A"/>
-  <line x1="1192.6" y1="945" x2="1685.1" y2="945" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1685.1,935 1694.1,945 1685.1,955 1676.1,945" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="957" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">231.2 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">103.7</tspan> GB/s</text>
-  <text x="2325" y="958" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">2.23× [WIN]</text>
+  <rect x="700" y="934" width="449.5" height="22" rx="4" fill="url(#bwGrad)"/>
+  <rect x="700" y="961" width="219.4" height="14" rx="3" fill="#52637A"/>
+  <line x1="1149.5" y1="945" x2="1684.4" y2="945" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1684.4,935 1693.4,945 1684.4,955 1675.4,945" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="957" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">211.0 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">103.0</tspan> GB/s</text>
+  <text x="2325" y="958" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">2.05× [WIN]</text>
   <text x="96" y="1104" class="sans" font-size="20" fill="#94A3B8">Note: Large-set ops approach VRAM limits as host latency amortizes; small-set Mode A includes ~70 μs serialized RTT while Mode C reduces host dispatch overhead.</text>
   <line x1="96" y1="1132" x2="2330" y2="1132" stroke="#1E2D47" stroke-width="2"/>
   <text x="96" y="1186" class="sans" font-size="33" font-weight="800" fill="#F8FAFC">1B. Small Working Sets / Cache-Assisted (≤ 16 MB LLC · 0–500 GB/s)</text>
@@ -115,49 +115,49 @@
   <line x1="1558.6" y1="1220" x2="1558.6" y2="1788" stroke="#F59E0B" stroke-width="2.2" stroke-dasharray="7,5"/>
   <line x1="1689.6" y1="1220" x2="1689.6" y2="1788" stroke="#14B8A6" stroke-width="2.2" stroke-dasharray="7,5"/>
   <text x="96" y="1274" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">LN_BF16 1024×2560 (Qwen4)</text>
-  <text x="96" y="1300" class="mono" font-size="20" fill="#94A3B8">Working Set: 10.5 MB (≤16M) · C: 388 GB/s</text>
-  <rect x="700" y="1254" width="217.7" height="22" rx="4" fill="url(#aurexBarGrad)"/>
-  <rect x="700" y="1281" width="175.9" height="14" rx="3" fill="#52637A"/>
-  <line x1="917.7" y1="1265" x2="1525.6" y2="1265" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1525.6,1255 1534.6,1265 1525.6,1275 1516.6,1265" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="1277" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">102.2 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">82.6</tspan> GB/s</text>
-  <text x="2325" y="1278" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.24× [WIN]</text>
+  <text x="96" y="1300" class="mono" font-size="20" fill="#94A3B8">Working Set: 10.5 MB (≤16M) · C: 397 GB/s</text>
+  <rect x="700" y="1254" width="253.2" height="22" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="700" y="1281" width="147.2" height="14" rx="3" fill="#52637A"/>
+  <line x1="953.2" y1="1265" x2="1546.5" y2="1265" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1546.5,1255 1555.5,1265 1546.5,1275 1537.5,1265" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="1277" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">118.9 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">69.1</tspan> GB/s</text>
+  <text x="2325" y="1278" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.72× [WIN]</text>
   <text x="96" y="1382" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">LN_F32 1024×1024 (ViT)</text>
-  <text x="96" y="1408" class="mono" font-size="20" fill="#94A3B8">Working Set: 8.4 MB (≤16M) · C: 377 GB/s</text>
-  <rect x="700" y="1362" width="222.7" height="22" rx="4" fill="url(#aurexBarGrad)"/>
-  <rect x="700" y="1389" width="155.9" height="14" rx="3" fill="#52637A"/>
-  <line x1="922.7" y1="1373" x2="1502.4" y2="1373" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1502.4,1363 1511.4,1373 1502.4,1383 1493.4,1373" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="1385" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">104.6 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">73.2</tspan> GB/s</text>
-  <text x="2325" y="1386" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.43× [WIN]</text>
+  <text x="96" y="1408" class="mono" font-size="20" fill="#94A3B8">Working Set: 8.4 MB (≤16M) · C: 366 GB/s</text>
+  <rect x="700" y="1362" width="186.9" height="22" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="700" y="1389" width="126.6" height="14" rx="3" fill="#52637A"/>
+  <line x1="886.9" y1="1373" x2="1478.6" y2="1373" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1478.6,1363 1487.6,1373 1478.6,1383 1469.6,1373" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="1385" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">87.7 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">59.4</tspan> GB/s</text>
+  <text x="2325" y="1386" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.48× [WIN]</text>
   <text x="96" y="1490" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">SM_BF16 1024×4096 (wide)</text>
-  <text x="96" y="1516" class="mono" font-size="20" fill="#94A3B8">Working Set: 16.8 MB · C: 508 GB/s</text>
-  <rect x="700" y="1470" width="350.7" height="22" rx="4" fill="url(#aurexBarGrad)"/>
-  <rect x="700" y="1497" width="274.0" height="14" rx="3" fill="#52637A"/>
-  <line x1="1050.7" y1="1481" x2="1765.0" y2="1481" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <text x="96" y="1516" class="mono" font-size="20" fill="#94A3B8">Working Set: 16.8 MB · C: 509 GB/s</text>
+  <rect x="700" y="1470" width="349.3" height="22" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="700" y="1497" width="277.7" height="14" rx="3" fill="#52637A"/>
+  <line x1="1049.3" y1="1481" x2="1765.0" y2="1481" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
   <polygon points="1765.0,1471 1774.0,1481 1765.0,1491 1756.0,1481" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="1493" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">164.6 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">128.7</tspan> GB/s</text>
-  <text x="2325" y="1494" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.28× [WIN]</text>
+  <text x="1820" y="1493" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">164.0 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">130.4</tspan> GB/s</text>
+  <text x="2325" y="1494" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">1.26× [WIN]</text>
   <text x="96" y="1598" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">GN_BF16 4×256×56² [oneDNN REF]</text>
-  <text x="96" y="1624" class="mono" font-size="20" fill="#94A3B8">Working Set: 12.8 MB · C: 334 GB/s</text>
-  <rect x="700" y="1578" width="270.4" height="22" rx="4" fill="url(#aurexBarGrad)"/>
-  <rect x="700" y="1605" width="13.0" height="14" rx="3" fill="#52637A"/>
-  <line x1="970.4" y1="1589" x2="1411.8" y2="1589" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1411.8,1579 1420.8,1589 1411.8,1599 1402.8,1589" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="1601" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">126.9 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">6.1</tspan> GB/s</text>
-  <text x="2325" y="1602" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#F59E0B">20.82× [REF]</text>
+  <text x="96" y="1624" class="mono" font-size="20" fill="#94A3B8">Working Set: 12.8 MB · C: 333 GB/s</text>
+  <rect x="700" y="1578" width="266.4" height="22" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="700" y="1605" width="12.8" height="14" rx="3" fill="#52637A"/>
+  <line x1="966.4" y1="1589" x2="1409.0" y2="1589" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1409.0,1579 1418.0,1589 1409.0,1599 1400.0,1589" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="1601" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">125.1 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">6.0</tspan> GB/s</text>
+  <text x="2325" y="1602" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#F59E0B">20.80× [REF]</text>
   <text x="96" y="1706" class="sans" font-size="24" font-weight="700" fill="#F8FAFC">MaxPool2D 1×64×160² [REF]</text>
-  <text x="96" y="1732" class="mono" font-size="20" fill="#94A3B8">Working Set: 4.1 MB (≤16M) · C: 272 GB/s</text>
-  <rect x="700" y="1686" width="108.5" height="22" rx="4" fill="url(#aurexBarGrad)"/>
-  <rect x="700" y="1713" width="69.6" height="14" rx="3" fill="#52637A"/>
-  <line x1="808.5" y1="1697" x2="1279.8" y2="1697" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
-  <polygon points="1279.8,1687 1288.8,1697 1279.8,1707 1270.8,1697" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
-  <text x="1820" y="1709" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">51.0 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">32.7</tspan> GB/s</text>
-  <text x="2325" y="1710" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#F59E0B">1.56× [REF]</text>
+  <text x="96" y="1732" class="mono" font-size="20" fill="#94A3B8">Working Set: 4.1 MB (≤16M) · C: 303 GB/s</text>
+  <rect x="700" y="1686" width="131.4" height="22" rx="4" fill="url(#aurexBarGrad)"/>
+  <rect x="700" y="1713" width="85.7" height="14" rx="3" fill="#52637A"/>
+  <line x1="831.4" y1="1697" x2="1344.4" y2="1697" stroke="#22D3EE" stroke-width="2" stroke-dasharray="3,3" stroke-opacity="0.7"/>
+  <polygon points="1344.4,1687 1353.4,1697 1344.4,1707 1335.4,1697" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
+  <text x="1820" y="1709" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">61.7 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">40.2</tspan> GB/s</text>
+  <text x="2325" y="1710" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#F59E0B">1.53× [REF]</text>
   <rect x="96" y="1848" width="2232" height="146" rx="8" fill="#0D1629" stroke="#1E2D47" stroke-width="1.5"/>
   <text x="122" y="1888" class="sans" font-size="23" font-weight="700" fill="#CBD5E1">GroupNorm Layout Control &amp; Methodology Notes:</text>
-  <text x="122" y="1928" class="sans" font-size="20" fill="#94A3B8">① Independent Layout Control [2b] (GN BF16 4×256×56²): oneDNN nchw=2132/nhwc=4769/nChw16c=3683/nChw8c=2916μs all hit ocl:ref:any; Aurex [2b] Mode A=100.6μs (main 101.2μs) / C=38.2μs.</text>
-  <text x="122" y="1966" class="sans" font-size="20" fill="#94A3B8">② Softmax F16 32×32768 (4.2 MB, 32-row concurrency bound): Mode A=41.9 vs 10.9 GB/s (3.84×); Mode C=92.9 vs 15.6 GB/s (5.97×).</text>
+  <text x="122" y="1928" class="sans" font-size="20" fill="#94A3B8">① Independent Layout Control [2b] (GN BF16 4×256×56²): oneDNN nchw=2158/nhwc=4771/nChw16c=3684/nChw8c=2938μs all hit ocl:ref:any; Aurex [2b] Mode A=116.3μs (main 102.7μs) / C=38.9μs.</text>
+  <text x="122" y="1966" class="sans" font-size="20" fill="#94A3B8">② Softmax F16 32×32768 (4.2 MB, 32-row concurrency bound): Mode A=41.6 vs 10.2 GB/s (4.08×); Mode C=92.8 vs 16.5 GB/s (5.62×).</text>
   <line x1="2368" y1="292" x2="2368" y2="2005" stroke="#1E2D47" stroke-width="2"/>
   <text x="2410" y="316" class="sans" font-size="35" font-weight="800" fill="#F8FAFC">2. Tier-3 .zebin Single-Kernel DAG Fusion (2048×4096 · Mode A + C)</text>
   <text x="2410" y="356" class="mono" font-size="21" font-weight="700" fill="#22D3EE">Single-Kernel DAG Fusion · Eliminated Intermediate Global Memory Traffic · Mode A &amp; Mode C Verified</text>
@@ -183,60 +183,60 @@
   <text x="3437.0" y="495" text-anchor="middle" class="mono" font-size="22" font-weight="700" fill="#22D3EE">→</text>
   <rect x="3461" y="466" width="230" height="44" rx="6" fill="#22D3EE" fill-opacity="0.16" stroke="#22D3EE" stroke-width="1.8"/>
   <text x="3576.0" y="494" text-anchor="middle" class="sans" font-size="20" font-weight="700" fill="#F8FAFC">Output</text>
-  <text x="2432" y="538" class="sans" font-size="19" fill="#94A3B8">Note: Baseline runs 2–3 primitives; Mode C (L0 TS vs SYCL Event) leads 1.44×–2.76× via reduced global memory traffic.</text>
+  <text x="2432" y="538" class="sans" font-size="19" fill="#94A3B8">Note: Baseline runs 2–3 primitives; Mode C (L0 TS vs SYCL Event) leads 1.34×–2.67× via reduced global memory traffic.</text>
   <text x="2410" y="598" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Bias + GELU + Mul (F32) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 3-step</tspan></text>
-  <text x="3744" y="650" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">2.10×</text>
-  <text x="3744" y="682" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -52.4% · C 2.47×</text>
-  <rect x="2410" y="622" width="342.5" height="34" rx="5" fill="url(#aurexBarGrad)"/>
-  <text x="2768.5" y="648" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">325.6 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 217.7 μs · 462.4 GB/s)</tspan></text>
+  <text x="3744" y="650" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">2.09×</text>
+  <text x="3744" y="682" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -52.2% · C 2.43×</text>
+  <rect x="2410" y="622" width="344.4" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2770.4" y="648" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">329.5 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 217.9 μs · 462.0 GB/s)</tspan></text>
   <rect x="2410" y="670" width="720.0" height="24" rx="4" fill="#52637A"/>
-  <text x="3146.0" y="690" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">684.5 μs <tspan font-size="19" fill="#94A3B8">(C: 537.3 μs)</tspan></text>
-  <text x="2410" y="730" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 684.5→325.6 μs; Device Mode C 537.3→217.7 μs</text>
+  <text x="3146.0" y="690" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">688.8 μs <tspan font-size="19" fill="#94A3B8">(C: 529.6 μs)</tspan></text>
+  <text x="2410" y="730" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 688.8→329.5 μs; Device Mode C 529.6→217.9 μs</text>
   <line x1="2410" y1="762" x2="3744" y2="762" stroke="#162238" stroke-width="1.5"/>
   <text x="2410" y="832" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Bias + GELU + Mul (BF16) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 3-step</tspan></text>
-  <text x="3744" y="884" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.89×</text>
-  <text x="3744" y="916" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -47.2% · C 1.84×</text>
-  <rect x="2410" y="856" width="380.4" height="34" rx="5" fill="url(#aurexBarGrad)"/>
-  <text x="2806.4" y="882" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">213.9 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 149.7 μs · 336.3 GB/s)</tspan></text>
+  <text x="3744" y="884" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.94×</text>
+  <text x="3744" y="916" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -48.4% · C 1.81×</text>
+  <rect x="2410" y="856" width="371.5" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2797.5" y="882" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">209.6 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 148.1 μs · 339.9 GB/s)</tspan></text>
   <rect x="2410" y="904" width="720.0" height="24" rx="4" fill="#52637A"/>
-  <text x="3146.0" y="924" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">404.9 μs <tspan font-size="19" fill="#94A3B8">(C: 275.3 μs)</tspan></text>
-  <text x="2410" y="964" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 404.9→213.9 μs; Device Mode C 275.3→149.7 μs</text>
+  <text x="3146.0" y="924" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">406.2 μs <tspan font-size="19" fill="#94A3B8">(C: 267.7 μs)</tspan></text>
+  <text x="2410" y="964" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 406.2→209.6 μs; Device Mode C 267.7→148.1 μs</text>
   <line x1="2410" y1="996" x2="3744" y2="996" stroke="#162238" stroke-width="1.5"/>
   <text x="2410" y="1066" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Add + GeluErf + LN (F32) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 3-step</tspan></text>
-  <text x="3744" y="1118" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">2.25×</text>
-  <text x="3744" y="1150" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -55.5% · C 2.76×</text>
-  <rect x="2410" y="1090" width="320.3" height="34" rx="5" fill="url(#aurexBarGrad)"/>
-  <text x="2746.3" y="1116" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">365.4 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 259.3 μs · 388.3 GB/s)</tspan></text>
+  <text x="3744" y="1118" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">2.33×</text>
+  <text x="3744" y="1150" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -57.1% · C 2.67×</text>
+  <rect x="2410" y="1090" width="309.2" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2735.2" y="1116" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">365.9 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 259.3 μs · 388.3 GB/s)</tspan></text>
   <rect x="2410" y="1138" width="720.0" height="24" rx="4" fill="#52637A"/>
-  <text x="3146.0" y="1158" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">821.5 μs <tspan font-size="19" fill="#94A3B8">(C: 715.7 μs)</tspan></text>
-  <text x="2410" y="1198" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 821.5→365.4 μs; Device Mode C 715.7→259.3 μs</text>
+  <text x="3146.0" y="1158" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">852.1 μs <tspan font-size="19" fill="#94A3B8">(C: 691.2 μs)</tspan></text>
+  <text x="2410" y="1198" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 852.1→365.9 μs; Device Mode C 691.2→259.3 μs</text>
   <line x1="2410" y1="1230" x2="3744" y2="1230" stroke="#162238" stroke-width="1.5"/>
   <text x="2410" y="1300" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Add + LayerNorm (F32) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 2-step</tspan></text>
   <text x="3744" y="1352" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.95×</text>
-  <text x="3744" y="1384" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -48.7% · C 2.23×</text>
-  <rect x="2410" y="1324" width="369.6" height="34" rx="5" fill="url(#aurexBarGrad)"/>
-  <text x="2795.6" y="1350" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">356.6 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 250.9 μs · 401.4 GB/s)</tspan></text>
+  <text x="3744" y="1384" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -48.6% · C 2.20×</text>
+  <rect x="2410" y="1324" width="370.0" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2796.0" y="1350" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">355.6 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 248.1 μs · 405.9 GB/s)</tspan></text>
   <rect x="2410" y="1372" width="720.0" height="24" rx="4" fill="#52637A"/>
-  <text x="3146.0" y="1392" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">694.6 μs <tspan font-size="19" fill="#94A3B8">(C: 560.2 μs)</tspan></text>
-  <text x="2410" y="1432" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 694.6→356.6 μs; Device Mode C 560.2→250.9 μs</text>
+  <text x="3146.0" y="1392" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">692.0 μs <tspan font-size="19" fill="#94A3B8">(C: 547.0 μs)</tspan></text>
+  <text x="2410" y="1432" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 692.0→355.6 μs; Device Mode C 547.0→248.1 μs</text>
   <line x1="2410" y1="1464" x2="3744" y2="1464" stroke="#162238" stroke-width="1.5"/>
   <text x="2410" y="1534" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Add + LayerNorm (BF16) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 2-step</tspan></text>
-  <text x="3744" y="1586" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.60×</text>
-  <text x="3744" y="1618" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -37.3% · C 1.44×</text>
-  <rect x="2410" y="1558" width="451.4" height="34" rx="5" fill="url(#aurexBarGrad)"/>
-  <text x="2877.4" y="1584" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">233.9 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 169.9 μs · 296.4 GB/s)</tspan></text>
+  <text x="3744" y="1586" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.37×</text>
+  <text x="3744" y="1618" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -26.8% · C 1.34×</text>
+  <rect x="2410" y="1558" width="527.2" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2953.2" y="1584" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">249.4 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 169.5 μs · 297.1 GB/s)</tspan></text>
   <rect x="2410" y="1606" width="720.0" height="24" rx="4" fill="#52637A"/>
-  <text x="3146.0" y="1626" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">373.1 μs <tspan font-size="19" fill="#94A3B8">(C: 244.2 μs)</tspan></text>
-  <text x="2410" y="1666" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 373.1→233.9 μs; Device Mode C 244.2→169.9 μs</text>
+  <text x="3146.0" y="1626" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">340.6 μs <tspan font-size="19" fill="#94A3B8">(C: 226.9 μs)</tspan></text>
+  <text x="2410" y="1666" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 340.6→249.4 μs; Device Mode C 226.9→169.5 μs</text>
   <line x1="2410" y1="1698" x2="3744" y2="1698" stroke="#162238" stroke-width="1.5"/>
   <text x="2410" y="1768" class="sans" font-size="28" font-weight="700" fill="#F8FAFC">Add + GeluErf + LN (BF16) <tspan class="mono" font-size="20" font-weight="400" fill="#94A3B8" dx="10">vs oneDNN 3-step</tspan></text>
-  <text x="3744" y="1820" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.67×</text>
-  <text x="3744" y="1852" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -40.3% · C 1.72×</text>
-  <rect x="2410" y="1792" width="430.0" height="34" rx="5" fill="url(#aurexBarGrad)"/>
-  <text x="2856.0" y="1818" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">284.8 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 191.7 μs · 262.8 GB/s)</tspan></text>
+  <text x="3744" y="1820" text-anchor="end" class="mono" font-size="40" font-weight="800" fill="#34D399">1.81×</text>
+  <text x="3744" y="1852" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">Mode A -44.6% · C 1.49×</text>
+  <rect x="2410" y="1792" width="398.6" height="34" rx="5" fill="url(#aurexBarGrad)"/>
+  <text x="2824.6" y="1818" class="mono" font-size="26" font-weight="800" fill="#F8FAFC">260.3 μs <tspan font-size="19" font-weight="500" fill="#CBD5E1">(C: 191.9 μs · 262.4 GB/s)</tspan></text>
   <rect x="2410" y="1840" width="720.0" height="24" rx="4" fill="#52637A"/>
-  <text x="3146.0" y="1860" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">476.9 μs <tspan font-size="19" fill="#94A3B8">(C: 329.4 μs)</tspan></text>
-  <text x="2410" y="1900" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 476.9→284.8 μs; Device Mode C 329.4→191.7 μs</text>
+  <text x="3146.0" y="1860" class="mono" font-size="23" font-weight="600" fill="#CBD5E1">470.2 μs <tspan font-size="19" fill="#94A3B8">(C: 285.3 μs)</tspan></text>
+  <text x="2410" y="1900" class="sans" font-size="20" fill="#94A3B8">Eliminates intermediate global memory traffic: Mode A 470.2→260.3 μs; Device Mode C 285.3→191.9 μs</text>
   <text x="96" y="2114" class="sans" font-size="19" fill="#94A3B8">Env: Intel Arc A770 · Win11 25H2 · Driver 32.0.101.9150 · oneAPI 2026.2 · oneDNN 3.13.2 · 100% Tensor Verified (0 Err) · Right bars normalized to Mode A oneDNN latency = 100%.</text>
   <text x="3744" y="2114" text-anchor="end" class="mono" font-size="19" fill="#94A3B8">Aurex v0.2 · Domain-I &amp; Tier-3 · Mode A+C Verified</text>
 </svg>
