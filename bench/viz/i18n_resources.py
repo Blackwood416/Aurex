@@ -57,7 +57,7 @@ LOCALES = {
                 '<tspan class="mono">Compute(94): A {ci_a:.2f}× | C {ci_c:.2f}×</tspan>'
             ),
             "gemm_title": "核心 GEMM 性能突破（Mode A 串行延迟）",
-            "gemm_subtitle": "统一采用 oneDNN 3.13.2 = 1.00× 相对尺度；涵盖标准 4096³ 突破、TIE 与真实 LOSE 样本",
+            "gemm_subtitle": "统一采用 oneDNN 3.13.2 = 1.00× 相对尺度；涵盖标准 4096³ 突破与代表性 TIE 样本",
             "gemm_headers": [
                 "算子与测试形状",
                 '相对性能对比（<tspan fill="{cyan}">Aurex</tspan> vs <tspan fill="{gray}">oneDNN = 1.00×</tspan>）',
@@ -114,7 +114,7 @@ LOCALES = {
             "ws_prefix": "工作集",
             "read_ref_lbl": "读屋顶 403.1",
             "write_ref_lbl": "写屋顶 464.6 GB/s",
-            "vram_note": "注：大工作集下 Mode A 与 Mode C 均贴近 320–410 GB/s 显存屋顶；小工作集 Mode A 含 ~70 μs 串行提交通路开销，Mode C 削减 Host 调度延迟后反映片上缓存吞吐。",
+            "vram_note": "注：大工作集下主机调度开销占比降低、实际吞吐趋近显存带宽边界；小工作集 Mode A 含 ~70 μs 串行提交通路开销，Mode C 削减 Host 调度延迟后反映片上缓存吞吐。",
             "vram_rows": [
                 ("BF16 GEMV 1×32768×2560",         "167.8 MB", "Aurex v0.2",     "1x32768x2560 (LMHd r1)"),
                 ("W8A16 GEMV lm_head r1 (I8)",     "413.3 MB", "Aurex Module 5", "lm_head_r1_151936x2560_i8"),
@@ -208,7 +208,7 @@ LOCALES = {
                 '<tspan class="mono">Compute(94): A {ci_a:.2f}× | C {ci_c:.2f}×</tspan>'
             ),
             "gemm_title": "GEMM Performance Highlights (Mode A Serialized)",
-            "gemm_subtitle": "Normalized to oneDNN 3.13.2 = 1.00×; shows dense 4096³ wins, TIEs, and real LOSE case",
+            "gemm_subtitle": "Normalized to oneDNN 3.13.2 = 1.00×; includes standard dense GEMM wins and parity cases",
             "gemm_headers": [
                 "Operator &amp; Shape",
                 'Relative Speedup (<tspan fill="{cyan}">Aurex</tspan> vs <tspan fill="{gray}">oneDNN = 1.00×</tspan>)',
@@ -265,7 +265,7 @@ LOCALES = {
             "ws_prefix": "Working Set",
             "read_ref_lbl": "Read 403.1",
             "write_ref_lbl": "Write 464.6 GB/s",
-            "vram_note": "Note: Large-set ops saturate 320–410 GB/s in both Mode A & C; small-set Mode A includes ~70 μs serialized RTT while Mode C reduces host dispatch overhead.",
+            "vram_note": "Note: Large-set ops approach VRAM limits as host latency amortizes; small-set Mode A includes ~70 μs serialized RTT while Mode C reduces host dispatch overhead.",
             "vram_rows": [
                 ("BF16 GEMV 1×32768×2560",         "167.8 MB", "Aurex v0.2",     "1x32768x2560 (LMHd r1)"),
                 ("W8A16 GEMV lm_head r1 (I8)",     "413.3 MB", "Aurex Module 5", "lm_head_r1_151936x2560_i8"),

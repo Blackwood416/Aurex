@@ -97,7 +97,7 @@
   <polygon points="1685.1,935 1694.1,945 1685.1,955 1676.1,945" fill="#070B14" stroke="#F8FAFC" stroke-width="2.4"/>
   <text x="1820" y="957" class="mono" font-size="25" font-weight="700" fill="#F8FAFC">231.2 <tspan fill="#94A3B8" font-weight="400">vs</tspan> <tspan fill="#CBD5E1">103.7</tspan> GB/s</text>
   <text x="2325" y="958" text-anchor="end" class="mono" font-size="26" font-weight="800" fill="#34D399">2.23× [WIN]</text>
-  <text x="96" y="1104" class="sans" font-size="20" fill="#94A3B8">Note: Large-set ops saturate 320–410 GB/s in both Mode A &amp; C; small-set Mode A includes ~70 μs serialized RTT while Mode C reduces host dispatch overhead.</text>
+  <text x="96" y="1104" class="sans" font-size="20" fill="#94A3B8">Note: Large-set ops approach VRAM limits as host latency amortizes; small-set Mode A includes ~70 μs serialized RTT while Mode C reduces host dispatch overhead.</text>
   <line x1="96" y1="1132" x2="2330" y2="1132" stroke="#1E2D47" stroke-width="2"/>
   <text x="96" y="1186" class="sans" font-size="33" font-weight="800" fill="#F8FAFC">1B. Small Working Sets / Cache-Assisted (≤ 16 MB LLC · 0–500 GB/s)</text>
   <line x1="700.0" y1="1220" x2="700.0" y2="1788" stroke="#162238" stroke-width="1.2"/>
