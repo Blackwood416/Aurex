@@ -34,7 +34,7 @@ ACC_RE = re.compile(
 )
 
 STAT_RE = re.compile(
-    r"^\s*\[STAT\]\s+w=(\d+)\s+n=(\d+)\s+reps=(\d+)\s*\|\s*"
+    r"^\s*\[STAT\]\s+w=(\d+)\s+n=(\d+)\s+reps=(\d+)\s+b_mode=(\S+)\s*\|\s*"
     r"A_iqr:\s*dnn=([\d.]+)%\s*\[([\d.]+)\.\.([\d.]+)\]\s+aur=([\d.]+)%\s*\[([\d.]+)\.\.([\d.]+)\]\s*\|\s*"
     r"B_iqr:\s*dnn=([\d.]+)%\s+aur=([\d.]+)%\s*\|\s*"
     r"C_iqr:\s*dnn=([\d.]+)%\s+aur=([\d.]+)%\s*$"
@@ -254,16 +254,17 @@ def parse_suite(suite_tag: str, path: str):
                 "warmup": int(m_st.group(1)),
                 "samples": int(m_st.group(2)),
                 "reps": int(m_st.group(3)),
-                "a_dnn_iqr_pct": float(m_st.group(4)),
-                "a_dnn_min_us": float(m_st.group(5)),
-                "a_dnn_max_us": float(m_st.group(6)),
-                "a_aur_iqr_pct": float(m_st.group(7)),
-                "a_aur_min_us": float(m_st.group(8)),
-                "a_aur_max_us": float(m_st.group(9)),
-                "b_dnn_iqr_pct": float(m_st.group(10)),
-                "b_aur_iqr_pct": float(m_st.group(11)),
-                "c_dnn_iqr_pct": float(m_st.group(12)),
-                "c_aur_iqr_pct": float(m_st.group(13)),
+                "dnn_mode_b_method": m_st.group(4),
+                "a_dnn_iqr_pct": float(m_st.group(5)),
+                "a_dnn_min_us": float(m_st.group(6)),
+                "a_dnn_max_us": float(m_st.group(7)),
+                "a_aur_iqr_pct": float(m_st.group(8)),
+                "a_aur_min_us": float(m_st.group(9)),
+                "a_aur_max_us": float(m_st.group(10)),
+                "b_dnn_iqr_pct": float(m_st.group(11)),
+                "b_aur_iqr_pct": float(m_st.group(12)),
+                "c_dnn_iqr_pct": float(m_st.group(13)),
+                "c_aur_iqr_pct": float(m_st.group(14)),
             }
             rows.append(pending_row)
             pending_row = None
@@ -380,6 +381,8 @@ def main():
             "default WDDM DVFS (no external core-clock pinning), exclusive ops/gpu_lease.py lock "
             "with >=0.5s cooldown between processes."
         ),
+        "mode_b_sycl_graph_cases": sum(1 for c in all_cases if c["stability"]["dnn_mode_b_method"] == "sycl_graph"),
+        "mode_b_queue_fallback_cases": sum(1 for c in all_cases if c["stability"]["dnn_mode_b_method"] != "sycl_graph"),
         "mode_a_dnn": iqr_summary("a_dnn_iqr_pct"),
         "mode_a_aur": iqr_summary("a_aur_iqr_pct"),
         "mode_b_dnn": iqr_summary("b_dnn_iqr_pct"),

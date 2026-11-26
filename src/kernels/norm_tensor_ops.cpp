@@ -565,7 +565,9 @@ struct SoftmaxBf16Reg1024Kernel {
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
         auto grp = it.get_group();
         auto sg = it.get_sub_group();
-        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(grp);
+        // Separate SLM halves [0..7] (max) and [8..15] (sum) so fast subgroups cannot overwrite smem[0]
+        // while slower subgroups are still reading row_max from smem[0].
+        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
 
         const int row = static_cast<int>(it.get_group(0));
         const int lid = static_cast<int>(it.get_local_id(0));
@@ -608,15 +610,15 @@ struct SoftmaxBf16Reg1024Kernel {
         }
 
         const float sg_sum = sycl::reduce_over_group(sg, lsum, sycl::plus<float>{});
-        if (lane == 0) (*smem)[sg_id] = sg_sum;
+        if (lane == 0) (*smem)[8 + sg_id] = sg_sum;
         sycl::group_barrier(grp);
         if (sg_id == 0) {
-            const float sv = (lane < 8) ? (*smem)[lane] : 0.0f;
+            const float sv = (lane < 8) ? (*smem)[8 + lane] : 0.0f;
             const float rs = sycl::reduce_over_group(sg, sv, sycl::plus<float>{});
-            if (lane == 0) (*smem)[0] = 1.0f / rs;
+            if (lane == 0) (*smem)[8] = 1.0f / rs;
         }
         sycl::group_barrier(grp);
-        const float inv_sum = (*smem)[0];
+        const float inv_sum = (*smem)[8];
 
         if (lid < nvec) {
             ov[lid] = (d * inv_sum).template convert<bf16>();
@@ -793,7 +795,9 @@ struct ReduceLastDimKernel {
         constexpr int kWG = 128;
         auto grp = it.get_group();
         auto sg = it.get_sub_group();
-        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[8]>(grp);
+        // Separate SLM halves [0..7] (max) and [8..15] (sum) so fast subgroups cannot overwrite smem[0]
+        // while slower subgroups are still reading row_max from smem[0].
+        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
 
         const int row = static_cast<int>(it.get_group(0));
         const int lid = static_cast<int>(it.get_local_id(0));

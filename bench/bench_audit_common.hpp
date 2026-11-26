@@ -4,6 +4,7 @@
 
 #include <dnnl.hpp>
 #include <dnnl_sycl.hpp>
+#include <sycl/ext/oneapi/experimental/graph.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -125,6 +126,7 @@ struct ModeTimings {
     int warmup = 3;
     int samples = 10;
     int reps = 1;
+    bool b_used_graph = false;
 };
 
 struct AccuracyStats {
@@ -216,6 +218,42 @@ public:
         return static_cast<double>(ticks) * tick_to_us;
     }
 
+    // Batched oneDNN Mode B via SYCL command_graph (with automatic fallback to queue replay if unsupported)
+    template <typename SubmitOnceFn>
+    bool measure_dnn_mode_b(int reps, int nsamples, SubmitOnceFn&& submit_once, SampleStats& st_out) {
+        sycl::queue& q = ctx.sycl_queue();
+        if (q.get_device().has(sycl::aspect::ext_oneapi_limited_graph)) {
+            try {
+                namespace sg = sycl::ext::oneapi::experimental;
+                sg::command_graph<sg::graph_state::modifiable> mg(ctx.sycl_context(), ctx.sycl_device());
+                mg.begin_recording(q);
+                bool ended = false;
+                try {
+                    for (int r = 0; r < reps; ++r) submit_once();
+                    mg.end_recording(q);
+                    ended = true;
+                } catch (...) {
+                    if (!ended) {
+                        try { mg.end_recording(q); } catch (...) {}
+                    }
+                    throw;
+                }
+                auto eg = mg.finalize();
+                st_out = measure_wall_stats([&]() {
+                    q.ext_oneapi_graph(eg).wait();
+                }, 1, nsamples).scaled(static_cast<double>(reps));
+                return true;
+            } catch (...) {
+                q.wait_and_throw();
+            }
+        }
+        st_out = measure_wall_stats([&]() {
+            for (int r = 0; r < reps; ++r) submit_once();
+            q.wait();
+        }, 1, nsamples).scaled(static_cast<double>(reps));
+        return false;
+    }
+
     // Measure oneDNN single-primitive Mode A / B / C
     ModeTimings measure_dnn_prim(int reps, const dnnl::primitive& prim,
                                  const std::unordered_map<int, dnnl::memory>& args,
@@ -237,10 +275,9 @@ public:
             out.a_us = out.a_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::B)) {
-            out.b_st = measure_wall_stats([&]() {
-                for (int r = 0; r < reps; ++r) prim.execute(strm, args);
-                strm.wait();
-            }, 1, nsamples).scaled(static_cast<double>(reps));
+            out.b_used_graph = measure_dnn_mode_b(reps, nsamples, [&]() {
+                dnnl::sycl_interop::execute(prim, strm, args);
+            }, out.b_st);
             out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
@@ -278,10 +315,9 @@ public:
             out.a_us = out.a_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::B)) {
-            out.b_st = measure_wall_stats([&]() {
-                for (int r = 0; r < reps; ++r) exec_iter(strm, nullptr);
-                strm.wait();
-            }, 1, nsamples).scaled(static_cast<double>(reps));
+            out.b_used_graph = measure_dnn_mode_b(reps, nsamples, [&]() {
+                exec_iter(strm, nullptr);
+            }, out.b_st);
             out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
@@ -455,10 +491,11 @@ public:
             acc.validated_elems, acc.total_elems, acc.mismatched_elems, acc.nan_inf_count,
             acc.max_abs_err, acc.max_rel_err, acc.rmse);
         std::printf(
-            "      [STAT] w=%d n=%d reps=%d | "
+            "      [STAT] w=%d n=%d reps=%d b_mode=%s | "
             "A_iqr: dnn=%.2f%% [%.2f..%.2f] aur=%.2f%% [%.2f..%.2f] | "
             "B_iqr: dnn=%.2f%% aur=%.2f%% | C_iqr: dnn=%.2f%% aur=%.2f%%\n",
             aur.warmup, aur.samples, aur.reps,
+            dnn.b_used_graph ? "sycl_graph" : "queue",
             dnn.a_st.iqr_pct(), dnn.a_st.min_v, dnn.a_st.max_v,
             aur.a_st.iqr_pct(), aur.a_st.min_v, aur.a_st.max_v,
             dnn.b_st.iqr_pct(), aur.b_st.iqr_pct(),
@@ -508,7 +545,7 @@ public:
 
         size_t total_mism = 0, total_nan = 0, total_val = 0, total_all = 0;
         double worst_abs = 0.0, worst_rel = 0.0, worst_rmse = 0.0;
-        int ref_cases = 0;
+        int ref_cases = 0, b_graph_cases = 0;
         for (const auto& r : rows) {
             total_mism += r.acc.mismatched_elems;
             total_nan += r.acc.nan_inf_count;
@@ -518,12 +555,14 @@ public:
             worst_rel = std::max(worst_rel, r.acc.max_rel_err);
             worst_rmse = std::max(worst_rmse, r.acc.rmse);
             if (r.dnn_is_ref) ++ref_cases;
+            if (r.dnn.b_used_graph) ++b_graph_cases;
         }
         std::printf("\n====================================================================================================\n");
         if (has_mode(cfg.modes, ModeMask::A)) summarize("MODE A (Serialized)", ModeMask::A, false);
-        if (has_mode(cfg.modes, ModeMask::B)) summarize("MODE B (Batched)", ModeMask::B, false);
+        if (has_mode(cfg.modes, ModeMask::B)) summarize("MODE B (Batched Graph)", ModeMask::B, false);
         if (has_mode(cfg.modes, ModeMask::C)) summarize("MODE C (Device Timing)", ModeMask::C, false);
         if (has_mode(cfg.modes, ModeMask::A)) summarize("MODE A Non-Reference", ModeMask::A, true);
+        if (has_mode(cfg.modes, ModeMask::B)) std::printf("  MODE B SYCL_GRAPH INIT  : %d/%zu cases via SYCL command_graph\n", b_graph_cases, rows.size());
         if (has_mode(cfg.modes, ModeMask::A)) summarize_iqr("DISPERSION IQR Mode A", ModeMask::A);
         if (has_mode(cfg.modes, ModeMask::B)) summarize_iqr("DISPERSION IQR Mode B", ModeMask::B);
         if (has_mode(cfg.modes, ModeMask::C)) summarize_iqr("DISPERSION IQR Mode C", ModeMask::C);
