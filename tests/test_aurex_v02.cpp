@@ -954,6 +954,368 @@ void test_d1_all_modules_graph_integration(Context& ctx) {
     std::printf("  [PASS] Test D1 (All 6 New Operator Modules Integrated into GraphBuilder & L0: 0 errors)\n");
 }
 
+// =========================================================================
+// Test E1: P0/P1 Graph Fusion Dependency Safety, Async/Scratch Lifetime & API Guards
+// (Covers G-01, R-01, R-02, G-02, G-03 from read-only review)
+// =========================================================================
+void test_e1_graph_safety_and_lifetime(Context& ctx) {
+    std::printf("[Test E1] Graph Fusion Dependencies (G-01), Async/Scratch Lifetime (R-01/R-02), Guards (G-02/G-03)...\n");
+
+    // --- G-01a: Dual GEMM + ResidualAdd (r produced AFTER first GEMM must NOT be absorbed early!) ---
+    {
+        DeviceArena io(ctx, 16 * 1024 * 1024);
+        DeviceArena work_f(ctx, 16 * 1024 * 1024);
+        DeviceArena work_u(ctx, 16 * 1024 * 1024);
+        const int M = 64, K = 64, N = 64;
+        std::vector<bf16> hX(M * K), hW(K * N), hY(M * K), hV(K * N);
+        fill_bf16(hX, 701, -0.5f, 0.5f);
+        fill_bf16(hW, 702, -0.5f, 0.5f);
+        fill_bf16(hY, 703, -0.5f, 0.5f);
+        fill_bf16(hV, 704, -0.5f, 0.5f);
+
+        auto dX = TensorView::make_2d(io.allocate(hX.size() * 2), M, K, DType::BF16);
+        auto dW = TensorView::make_2d(io.allocate(hW.size() * 2), K, N, DType::BF16);
+        auto dY = TensorView::make_2d(io.allocate(hY.size() * 2), M, K, DType::BF16);
+        auto dV = TensorView::make_2d(io.allocate(hV.size() * 2), K, N, DType::BF16);
+        auto dOutF = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        auto dOutU = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dY.data, hY.data(), dY.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+
+        // Poison work_f so reading uninitialized virtual `r` would immediately produce garbage.
+        std::vector<bf16> hPoison(M * N * 4, bf16(99.0f));
+        ctx.copy_sync(work_f.base(), hPoison.data(), hPoison.size() * 2);
+
+        GraphBuilder gbf(ctx, work_f);
+        auto ta = gbf.gemm_bf16(gbf.bind_external(dX), gbf.bind_external(dW));
+        auto tr = gbf.gemm_bf16(gbf.bind_external(dY), gbf.bind_external(dV));
+        gbf.residual_add_bf16(ta, tr, gbf.bind_external(dOutF));
+        auto ex_f = gbf.compile(true, true);
+        // Must NOT absorb ResidualAdd into first GEMM (r is produced after first GEMM);
+        // absorbing into second GEMM (tr) IS safe because `ta` is already ready before `tr`.
+        ex_f.replay(true);
+
+        GraphBuilder gbu(ctx, work_u);
+        auto ua = gbu.gemm_bf16(gbu.bind_external(dX), gbu.bind_external(dW));
+        auto ur = gbu.gemm_bf16(gbu.bind_external(dY), gbu.bind_external(dV));
+        gbu.residual_add_bf16(ua, ur, gbu.bind_external(dOutU));
+        auto ex_u = gbu.compile(false, false);
+        ex_u.replay(true);
+
+        std::vector<bf16> gotF(M * N), gotU(M * N);
+        ctx.copy_sync(gotF.data(), dOutF.data, dOutF.nbytes());
+        ctx.copy_sync(gotU.data(), dOutU.data, dOutU.nbytes());
+        int errs = 0;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double a_ref = 0.0, r_ref = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    a_ref += static_cast<float>(hX[m * K + k]) * static_cast<float>(hW[k * N + n]);
+                    r_ref += static_cast<float>(hY[m * K + k]) * static_cast<float>(hV[k * N + n]);
+                }
+                double ref = a_ref + r_ref;
+                double gf = static_cast<float>(gotF[m * N + n]);
+                double gu = static_cast<float>(gotU[m * N + n]);
+                if (!(std::abs(gf - ref) <= 5e-2 + 3e-2 * std::abs(ref)) || std::isnan(gf)) ++errs;
+                if (!(std::abs(gf - gu) <= 5e-2 + 3e-2 * std::abs(gu))) ++errs;
+            }
+        }
+        check_true(errs == 0, "G-01a: Dual GEMM + ResidualAdd safe dependency ordering (0 errors)");
+    }
+
+    // --- G-01b: GEMM + Bias produced AFTER GEMM (must reject absorption) ---
+    {
+        DeviceArena io(ctx, 16 * 1024 * 1024);
+        DeviceArena work_f(ctx, 16 * 1024 * 1024);
+        DeviceArena work_u(ctx, 16 * 1024 * 1024);
+        const int M = 64, K = 64, N = 64;
+        std::vector<bf16> hX(M * K), hW(K * N), hBsrc(M * N);
+        fill_bf16(hX, 711, -0.4f, 0.4f);
+        fill_bf16(hW, 712, -0.4f, 0.4f);
+        fill_bf16(hBsrc, 713, -0.5f, 0.5f);
+        auto dX = TensorView::make_2d(io.allocate(hX.size() * 2), M, K, DType::BF16);
+        auto dW = TensorView::make_2d(io.allocate(hW.size() * 2), K, N, DType::BF16);
+        auto dBsrc = TensorView::make_2d(io.allocate(hBsrc.size() * 2), M, N, DType::BF16);
+        auto dOutF = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        auto dOutU = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dBsrc.data, hBsrc.data(), dBsrc.nbytes());
+
+        GraphBuilder gbf(ctx, work_f);
+        auto ta = gbf.gemm_bf16(gbf.bind_external(dX), gbf.bind_external(dW));
+        auto tb = gbf.reduce_bf16(gbf.bind_external(dBsrc), 0, ReduceOp::Mean);
+        gbf.bias_add_bf16(ta, tb, gbf.bind_external(dOutF));
+        auto ex_f = gbf.compile(true, true);
+        check_true(ex_f.stats().absorbed_epilogues == 0, "G-01b: Rejected unsafe Bias absorption when bias produced after GEMM");
+        ex_f.replay(true);
+
+        GraphBuilder gbu(ctx, work_u);
+        auto ua = gbu.gemm_bf16(gbu.bind_external(dX), gbu.bind_external(dW));
+        auto ub = gbu.reduce_bf16(gbu.bind_external(dBsrc), 0, ReduceOp::Mean);
+        gbu.bias_add_bf16(ua, ub, gbu.bind_external(dOutU));
+        auto ex_u = gbu.compile(false, false);
+        ex_u.replay(true);
+
+        std::vector<bf16> gotF(M * N), gotU(M * N);
+        ctx.copy_sync(gotF.data(), dOutF.data, dOutF.nbytes());
+        ctx.copy_sync(gotU.data(), dOutU.data, dOutU.nbytes());
+        int errs = 0;
+        for (size_t i = 0; i < gotF.size(); ++i) {
+            if (std::abs(static_cast<float>(gotF[i]) - static_cast<float>(gotU[i])) > 1e-3f) ++errs;
+        }
+        check_true(errs == 0, "G-01b: GEMM + post-produced Bias matches unfused (0 errors)");
+    }
+
+    // --- G-01c: External output alias read by intervening op (must NOT write out early) ---
+    {
+        DeviceArena io(ctx, 16 * 1024 * 1024);
+        DeviceArena work_f(ctx, 16 * 1024 * 1024);
+        DeviceArena work_u(ctx, 16 * 1024 * 1024);
+        const int M = 64, K = 64, N = 64;
+        std::vector<bf16> hX(M * K), hW(K * N), hInit(M * N);
+        fill_bf16(hX, 721, -0.4f, 0.4f);
+        fill_bf16(hW, 722, -0.4f, 0.4f);
+        fill_bf16(hInit, 723, 0.5f, 1.5f);
+        auto dX = TensorView::make_2d(io.allocate(hX.size() * 2), M, K, DType::BF16);
+        auto dW = TensorView::make_2d(io.allocate(hW.size() * 2), K, N, DType::BF16);
+        auto dExtF = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        auto dSideF = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        auto dExtU = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        auto dSideU = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dExtF.data, hInit.data(), dExtF.nbytes());
+        ctx.copy_sync(dExtU.data, hInit.data(), dExtU.nbytes());
+
+        GraphBuilder gbf(ctx, work_f);
+        auto tx = gbf.bind_external(dX), tw = gbf.bind_external(dW);
+        auto text = gbf.bind_external(dExtF), tside = gbf.bind_external(dSideF);
+        auto ta = gbf.gemm_bf16(tx, tw);
+        gbf.silu_bf16(text, tside);   // Reads original dExtF BEFORE it is overwritten!
+        gbf.silu_bf16(ta, text);      // Overwrites dExtF
+        auto ex_f = gbf.compile(true, true);
+        check_true(ex_f.stats().absorbed_epilogues == 0, "G-01c: Rejected early write over aliased external output");
+        ex_f.replay(true);
+
+        GraphBuilder gbu(ctx, work_u);
+        auto ux = gbu.bind_external(dX), uw = gbu.bind_external(dW);
+        auto uext = gbu.bind_external(dExtU), uside = gbu.bind_external(dSideU);
+        auto ua = gbu.gemm_bf16(ux, uw);
+        gbu.silu_bf16(uext, uside);
+        gbu.silu_bf16(ua, uext);
+        auto ex_u = gbu.compile(false, false);
+        ex_u.replay(true);
+
+        std::vector<bf16> sF(M * N), sU(M * N);
+        ctx.copy_sync(sF.data(), dSideF.data, dSideF.nbytes());
+        ctx.copy_sync(sU.data(), dSideU.data, dSideU.nbytes());
+        int errs = 0;
+        for (size_t i = 0; i < sF.size(); ++i) {
+            if (std::abs(static_cast<float>(sF[i]) - static_cast<float>(sU[i])) > 1e-3f) ++errs;
+        }
+        check_true(errs == 0, "G-01c: External output WAR dependency preserved (0 errors)");
+    }
+
+    // --- G-01d: SwiGLU with intervening in-place RoPE on shared input X (must NOT defer GEMM past RoPE) ---
+    {
+        DeviceArena io(ctx, 16 * 1024 * 1024);
+        DeviceArena work_f(ctx, 16 * 1024 * 1024);
+        DeviceArena work_u(ctx, 16 * 1024 * 1024);
+        const int M = 64, K = 64, N = 64;
+        std::vector<bf16> hX(M * K), hWg(K * N), hWu(K * N);
+        fill_bf16(hX, 731, -0.5f, 0.5f);
+        fill_bf16(hWg, 732, -0.3f, 0.3f);
+        fill_bf16(hWu, 733, -0.3f, 0.3f);
+        auto dXF = TensorView::make_2d(io.allocate(hX.size() * 2), M, K, DType::BF16);
+        auto dXU = TensorView::make_2d(io.allocate(hX.size() * 2), M, K, DType::BF16);
+        auto dWg = TensorView::make_2d(io.allocate(hWg.size() * 2), K, N, DType::BF16);
+        auto dWu = TensorView::make_2d(io.allocate(hWu.size() * 2), K, N, DType::BF16);
+        auto dOF = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        auto dOU = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        ctx.copy_sync(dXF.data, hX.data(), dXF.nbytes());
+        ctx.copy_sync(dXU.data, hX.data(), dXU.nbytes());
+        ctx.copy_sync(dWg.data, hWg.data(), dWg.nbytes());
+        ctx.copy_sync(dWu.data, hWu.data(), dWu.nbytes());
+
+        GraphBuilder gbf(ctx, work_f);
+        auto tx = gbf.bind_external(dXF), twg = gbf.bind_external(dWg), twu = gbf.bind_external(dWu);
+        auto g0 = gbf.silu_bf16(gbf.gemm_bf16(tx, twg));
+        auto u0 = gbf.gemm_bf16(tx, twu);
+        gbf.rope_bf16(tx, {}, 1, 0, K, K, 7); // In-place mutates tx BEFORE mul!
+        gbf.mul_bf16(g0, u0, gbf.bind_external(dOF));
+        auto ex_f = gbf.compile(true, true);
+        check_true(ex_f.stats().fused_swiglu_ops == 0, "G-01d: Rejected unsafe SwiGLU deferral across in-place RoPE");
+        ex_f.replay(true);
+
+        GraphBuilder gbu(ctx, work_u);
+        auto ux = gbu.bind_external(dXU), uwg = gbu.bind_external(dWg), uwu = gbu.bind_external(dWu);
+        auto ug0 = gbu.silu_bf16(gbu.gemm_bf16(ux, uwg));
+        auto uu0 = gbu.gemm_bf16(ux, uwu);
+        gbu.rope_bf16(ux, {}, 1, 0, K, K, 7);
+        gbu.mul_bf16(ug0, uu0, gbu.bind_external(dOU));
+        auto ex_u = gbu.compile(false, false);
+        ex_u.replay(true);
+
+        std::vector<bf16> gotF(M * N), gotU(M * N);
+        ctx.copy_sync(gotF.data(), dOF.data, dOF.nbytes());
+        ctx.copy_sync(gotU.data(), dOU.data, dOU.nbytes());
+        int errs = 0;
+        for (size_t i = 0; i < gotF.size(); ++i) {
+            if (std::abs(static_cast<float>(gotF[i]) - static_cast<float>(gotU[i])) > 2e-2f) ++errs;
+        }
+        check_true(errs == 0, "G-01d: SwiGLU + intervening RoPE matches unfused (0 errors)");
+    }
+
+    // --- R-01: Async replay(false) -> immediate update_control & immediate destruction/move-assign ---
+    {
+        DeviceArena io(ctx, 16 * 1024 * 1024);
+        DeviceArena work(ctx, 16 * 1024 * 1024);
+        const int rows = 512, cols = 1024;
+        const size_t n = static_cast<size_t>(rows) * cols;
+        std::vector<float> hx(n, 1.5f), hout(n, 0.0f);
+        auto dX = TensorView::make_2d(io.allocate(n * 4), rows, cols, DType::F32);
+        auto dO = TensorView::make_2d(io.allocate(n * 4), rows, cols, DType::F32);
+        ctx.copy_sync(dX.data, hx.data(), n * 4);
+
+        {
+            GraphBuilder gb(ctx, work);
+            gb.dynamic_scale_step_f32(gb.bind_external(dX), gb.bind_external(dO));
+            ExecutableGraph eg = gb.compile(true, true);
+
+            for (int iter = 1; iter <= 5; ++iter) {
+                GraphControl ctrl{};
+                ctrl.alpha = static_cast<float>(iter) * 0.5f;
+                ctrl.beta = 0.25f;
+                eg.update_control(ctrl);
+                eg.replay(false); // async submission; next update_control / ~ExecutableGraph must sync safely
+            }
+            GraphControl final_ctrl{};
+            final_ctrl.alpha = 3.0f;
+            final_ctrl.beta = -0.5f;
+            eg.update_control(final_ctrl);
+            eg.replay(true);
+            ctx.copy_sync(hout.data(), dO.data, n * 4);
+            int errs = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (std::abs(hout[i] - (1.5f * 3.0f - 0.5f)) > 1e-4f) ++errs;
+            }
+            check_true(errs == 0, "R-01: async replay(false) + update_control synchronization (0 errors)");
+
+            // Immediate destroy while async work is in-flight
+            eg.replay(false);
+        }
+        ctx.sync_all();
+        check_true(true, "R-01: ExecutableGraph destruction after async replay(false) safe");
+    }
+
+    // --- R-02: Persistent ReduceBF16 graphs (two separate graphs + two reduces in one graph) ---
+    {
+        DeviceArena io(ctx, 32 * 1024 * 1024);
+        DeviceArena workA(ctx, 16 * 1024 * 1024);
+        DeviceArena workB(ctx, 16 * 1024 * 1024);
+        DeviceArena workDual(ctx, 16 * 1024 * 1024);
+
+        const int R = 128, C1 = 128, C2 = 2048;
+        std::vector<bf16> hIn1(R * C1), hIn2(R * C2);
+        fill_bf16(hIn1, 741, -1.0f, 1.0f);
+        fill_bf16(hIn2, 742, -1.0f, 1.0f);
+        auto dIn1 = TensorView::make_2d(io.allocate(hIn1.size() * 2), R, C1, DType::BF16);
+        auto dIn2 = TensorView::make_2d(io.allocate(hIn2.size() * 2), R, C2, DType::BF16);
+        auto dOut1 = TensorView::make_1d(io.allocate(C1 * 2), C1, DType::BF16);
+        auto dOut2 = TensorView::make_1d(io.allocate(C2 * 2), C2, DType::BF16);
+        auto dDual1 = TensorView::make_1d(io.allocate(C1 * 2), C1, DType::BF16);
+        auto dDual2 = TensorView::make_1d(io.allocate(C2 * 2), C2, DType::BF16);
+        ctx.copy_sync(dIn1.data, hIn1.data(), dIn1.nbytes());
+        ctx.copy_sync(dIn2.data, hIn2.data(), dIn2.nbytes());
+
+        // Compile Graph A (small reduce), then Graph B (larger reduce), then force Context::scratch_buffer growth.
+        GraphBuilder gbA(ctx, workA);
+        gbA.reduce_bf16(gbA.bind_external(dIn1), 0, ReduceOp::Mean, false, gbA.bind_external(dOut1));
+        auto exA = gbA.compile(true, true);
+
+        GraphBuilder gbB(ctx, workB);
+        gbB.reduce_bf16(gbB.bind_external(dIn2), 0, ReduceOp::Mean, false, gbB.bind_external(dOut2));
+        auto exB = gbB.compile(true, true);
+
+        // Force eager Context::scratch_buffer growth far beyond both graphs
+        (void)ctx.scratch_buffer(4 * 1024 * 1024);
+
+        // Also compile a single graph containing both small and large ReduceBF16
+        GraphBuilder gbD(ctx, workDual);
+        gbD.reduce_bf16(gbD.bind_external(dIn1), 0, ReduceOp::Mean, false, gbD.bind_external(dDual1));
+        gbD.reduce_bf16(gbD.bind_external(dIn2), 0, ReduceOp::Mean, false, gbD.bind_external(dDual2));
+        auto exD = gbD.compile(true, true);
+
+        exB.replay(true);
+        exA.replay(true);
+        exD.replay(true);
+
+        std::vector<bf16> o1(C1), o2(C2), du1(C1), du2(C2);
+        ctx.copy_sync(o1.data(), dOut1.data, dOut1.nbytes());
+        ctx.copy_sync(o2.data(), dOut2.data, dOut2.nbytes());
+        ctx.copy_sync(du1.data(), dDual1.data, dDual1.nbytes());
+        ctx.copy_sync(du2.data(), dDual2.data, dDual2.nbytes());
+        int errs = 0;
+        for (int c = 0; c < C1; ++c) {
+            double s = 0.0;
+            for (int r = 0; r < R; ++r) s += static_cast<float>(hIn1[r * C1 + c]);
+            double ref = s / R;
+            if (std::abs(static_cast<float>(o1[c]) - ref) > 2e-2) ++errs;
+            if (std::abs(static_cast<float>(du1[c]) - ref) > 2e-2) ++errs;
+        }
+        for (int c = 0; c < C2; ++c) {
+            double s = 0.0;
+            for (int r = 0; r < R; ++r) s += static_cast<float>(hIn2[r * C2 + c]);
+            double ref = s / R;
+            if (std::abs(static_cast<float>(o2[c]) - ref) > 2e-2) ++errs;
+            if (std::abs(static_cast<float>(du2[c]) - ref) > 2e-2) ++errs;
+        }
+        check_true(errs == 0, "R-02: Persistent ReduceBF16 graphs immune to scratch growth (0 errors)");
+    }
+
+    // --- G-02 & G-03: One-shot GraphBuilder guard + TensorView/DeviceArena negative input checks ---
+    {
+        DeviceArena arena(ctx, 1024 * 1024, 256);
+        auto dA = TensorView::make_2d(arena.allocate(64 * 64 * 2), 64, 64, DType::BF16);
+        auto dO = TensorView::make_2d(arena.allocate(64 * 64 * 2), 64, 64, DType::BF16);
+
+        GraphBuilder gb(ctx, arena);
+        auto ta = gb.bind_external(dA), to = gb.bind_external(dO);
+        gb.silu_bf16(ta, to);
+        auto ex = gb.compile(true, true);
+        // resolved_tensor remains valid after compile()
+        check_true(gb.resolved_tensor(to).data == dO.data, "G-02: resolved_tensor readable after compile()");
+        bool threw_second_compile = false;
+        try { (void)gb.compile(false, false); } catch (const AurexException&) { threw_second_compile = true; }
+        check_true(threw_second_compile, "G-02: second compile() rejected");
+        bool threw_post_add = false;
+        try { (void)gb.silu_bf16(ta, to); } catch (const AurexException&) { threw_post_add = true; }
+        check_true(threw_post_add, "G-02: op recording after compile() rejected");
+
+        // Negative / invalid TensorView checks
+        TensorView bad_neg = TensorView::make_2d(dA.data, -4, -4, DType::BF16);
+        check_true(!bad_neg.valid() && bad_neg.numel() == 0, "G-03: negative 2D dims rejected");
+        TensorView bad_ndim = dA;
+        bad_ndim.ndim = 5;
+        check_true(!bad_ndim.valid() && bad_ndim.numel() == 0, "G-03: ndim=5 rejected");
+
+        bool threw_bad_align = false;
+        try { (void)arena.allocate(64, 300); } catch (const AurexException&) { threw_bad_align = true; }
+        check_true(threw_bad_align, "G-03: non-power-of-two alignment rejected");
+        bool threw_over_align = false;
+        try { (void)arena.allocate(64, 512); } catch (const AurexException&) { threw_over_align = true; }
+        check_true(threw_over_align, "G-03: alignment > base_alignment rejected");
+        bool threw_overflow = false;
+        try { (void)arena.allocate(SIZE_MAX - 16, 256); } catch (const AurexException&) { threw_overflow = true; }
+        check_true(threw_overflow, "G-03: arena size overflow rejected");
+    }
+
+    std::printf("  [PASS] Test E1 (G-01 / R-01 / R-02 / G-02 / G-03 All Safety & Lifetime Tests PASSED)\n");
+}
+
 } // namespace
 
 int main() {
@@ -971,7 +1333,8 @@ int main() {
         test_b2_grf256_and_tiled_tail(ctx);
         test_c1_tier3_fusion(ctx);
         test_d1_all_modules_graph_integration(ctx);
-        std::printf("\nALL 8 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        test_e1_graph_safety_and_lifetime(ctx);
+        std::printf("\nALL 9 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());

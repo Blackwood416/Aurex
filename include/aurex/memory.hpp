@@ -34,6 +34,7 @@ private:
     ze_context_handle_t ze_ctx_ = nullptr;
     void* base_ = nullptr;
     size_t capacity_ = 0;
+    size_t base_alignment_ = 256;
     size_t offset_ = 0;
     size_t peak_ = 0;
 };

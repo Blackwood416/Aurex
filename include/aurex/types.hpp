@@ -204,17 +204,26 @@ struct TensorView {
     }
 
     int64_t numel() const noexcept {
-        if (ndim <= 0) return 0;
+        if (ndim <= 0 || ndim > 4) return 0;
         int64_t n = 1;
-        for (int i = 0; i < ndim; ++i) n *= shape[i];
+        for (int i = 0; i < ndim; ++i) {
+            if (shape[i] <= 0) return 0;
+            if (n > (INT64_MAX / shape[i])) return 0;
+            n *= shape[i];
+        }
         return n;
     }
 
     size_t nbytes() const noexcept {
-        return static_cast<size_t>(numel()) * dtype_size(dtype);
+        const int64_t n = numel();
+        const size_t es = dtype_size(dtype);
+        if (n <= 0 || es == 0) return 0;
+        const size_t un = static_cast<size_t>(n);
+        if (un > (SIZE_MAX / es)) return 0;
+        return un * es;
     }
 
-    bool valid() const noexcept { return data != nullptr && ndim > 0 && numel() > 0; }
+    bool valid() const noexcept { return data != nullptr && ndim > 0 && ndim <= 4 && numel() > 0 && nbytes() > 0; }
 
     template <typename T>
     T* ptr() const noexcept {

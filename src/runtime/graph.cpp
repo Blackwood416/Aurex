@@ -27,6 +27,13 @@ size_t align256(size_t n) noexcept {
 // --- ExecutableGraph ---
 
 ExecutableGraph::~ExecutableGraph() {
+    if (pending_async_ && ctx_) {
+        try {
+            ctx_->sync_compute();
+        } catch (...) {
+        }
+        pending_async_ = false;
+    }
     if (cmd_list_) {
         (void)zeCommandListDestroy(cmd_list_);
         cmd_list_ = nullptr;
@@ -42,15 +49,24 @@ ExecutableGraph::ExecutableGraph(ExecutableGraph&& other) noexcept
       cmd_list_(other.cmd_list_),
       d_ctrl_(other.d_ctrl_),
       owns_ctrl_(other.owns_ctrl_),
+      pending_async_(other.pending_async_),
       stats_(std::move(other.stats_)) {
     other.ctx_ = nullptr;
     other.cmd_list_ = nullptr;
     other.d_ctrl_ = nullptr;
     other.owns_ctrl_ = false;
+    other.pending_async_ = false;
 }
 
 ExecutableGraph& ExecutableGraph::operator=(ExecutableGraph&& other) noexcept {
     if (this != &other) {
+        if (pending_async_ && ctx_) {
+            try {
+                ctx_->sync_compute();
+            } catch (...) {
+            }
+            pending_async_ = false;
+        }
         if (cmd_list_) (void)zeCommandListDestroy(cmd_list_);
         if (owns_ctrl_ && d_ctrl_ && ctx_) {
             (void)zeMemFree(ctx_->ze_context(), d_ctrl_);
@@ -59,11 +75,13 @@ ExecutableGraph& ExecutableGraph::operator=(ExecutableGraph&& other) noexcept {
         cmd_list_ = other.cmd_list_;
         d_ctrl_ = other.d_ctrl_;
         owns_ctrl_ = other.owns_ctrl_;
+        pending_async_ = other.pending_async_;
         stats_ = std::move(other.stats_);
         other.ctx_ = nullptr;
         other.cmd_list_ = nullptr;
         other.d_ctrl_ = nullptr;
         other.owns_ctrl_ = false;
+        other.pending_async_ = false;
     }
     return *this;
 }
@@ -73,11 +91,16 @@ void ExecutableGraph::replay(bool sync) {
         throw AurexException("Cannot replay empty ExecutableGraph");
     }
     ctx_->execute_command_list(cmd_list_, sync);
+    pending_async_ = !sync;
 }
 
 void ExecutableGraph::update_control(const GraphControl& ctrl) {
     if (!ctx_ || !d_ctrl_) {
         throw AurexException("ExecutableGraph has no control block");
+    }
+    if (pending_async_) {
+        ctx_->sync_compute();
+        pending_async_ = false;
     }
     ctx_->copy_sync(d_ctrl_, &ctrl, sizeof(GraphControl));
 }
@@ -87,9 +110,25 @@ void ExecutableGraph::update_control(const GraphControl& ctrl) {
 GraphBuilder::GraphBuilder(Context& ctx, DeviceArena& arena)
     : ctx_(ctx), arena_(arena) {}
 
+void GraphBuilder::ensure_not_compiled(const char* what) const {
+    if (compiled_) {
+        throw AurexException(std::string("GraphBuilder is one-shot and already compiled (called ") +
+                             what + "); construct a new GraphBuilder for another graph");
+    }
+}
+
 TensorId GraphBuilder::bind_external(const TensorView& view) {
-    if (!view.valid()) {
-        throw AurexException("GraphBuilder::bind_external requires valid TensorView");
+    ensure_not_compiled("bind_external");
+    if (!view.valid() || view.ndim < 1 || view.ndim > 4) {
+        throw AurexException("GraphBuilder::bind_external requires valid 1D-4D TensorView with positive dims");
+    }
+    for (int d = 0; d < view.ndim; ++d) {
+        if (view.shape[d] <= 0) {
+            throw AurexException("GraphBuilder::bind_external requires positive dimensions");
+        }
+    }
+    if (view.nbytes() == 0) {
+        throw AurexException("GraphBuilder::bind_external tensor size overflow or zero bytes");
     }
     TensorDesc desc;
     desc.view = view;
@@ -100,8 +139,11 @@ TensorId GraphBuilder::bind_external(const TensorView& view) {
 }
 
 TensorId GraphBuilder::alloc_virtual_1d(int64_t n, DType dt) {
+    ensure_not_compiled("alloc_virtual_1d");
+    if (n <= 0) throw AurexException("alloc_virtual_1d requires positive dim");
     TensorDesc desc;
     desc.view = TensorView::make_1d(nullptr, n, dt);
+    if (desc.view.nbytes() == 0) throw AurexException("alloc_virtual_1d size overflow");
     desc.is_external = false;
     const int32_t id = static_cast<int32_t>(tensors_.size());
     tensors_.push_back(desc);
@@ -109,8 +151,11 @@ TensorId GraphBuilder::alloc_virtual_1d(int64_t n, DType dt) {
 }
 
 TensorId GraphBuilder::alloc_virtual_2d(int64_t rows, int64_t cols, DType dt) {
+    ensure_not_compiled("alloc_virtual_2d");
+    if (rows <= 0 || cols <= 0) throw AurexException("alloc_virtual_2d requires positive dims");
     TensorDesc desc;
     desc.view = TensorView::make_2d(nullptr, rows, cols, dt);
+    if (desc.view.nbytes() == 0) throw AurexException("alloc_virtual_2d size overflow");
     desc.is_external = false;
     const int32_t id = static_cast<int32_t>(tensors_.size());
     tensors_.push_back(desc);
@@ -118,8 +163,11 @@ TensorId GraphBuilder::alloc_virtual_2d(int64_t rows, int64_t cols, DType dt) {
 }
 
 TensorId GraphBuilder::alloc_virtual_3d(int64_t d0, int64_t d1, int64_t d2, DType dt) {
+    ensure_not_compiled("alloc_virtual_3d");
+    if (d0 <= 0 || d1 <= 0 || d2 <= 0) throw AurexException("alloc_virtual_3d requires positive dims");
     TensorDesc desc;
     desc.view = TensorView::make_3d(nullptr, d0, d1, d2, dt);
+    if (desc.view.nbytes() == 0) throw AurexException("alloc_virtual_3d size overflow");
     desc.is_external = false;
     const int32_t id = static_cast<int32_t>(tensors_.size());
     tensors_.push_back(desc);
@@ -127,8 +175,11 @@ TensorId GraphBuilder::alloc_virtual_3d(int64_t d0, int64_t d1, int64_t d2, DTyp
 }
 
 TensorId GraphBuilder::alloc_virtual_4d(int64_t d0, int64_t d1, int64_t d2, int64_t d3, DType dt) {
+    ensure_not_compiled("alloc_virtual_4d");
+    if (d0 <= 0 || d1 <= 0 || d2 <= 0 || d3 <= 0) throw AurexException("alloc_virtual_4d requires positive dims");
     TensorDesc desc;
     desc.view = TensorView::make_4d(nullptr, d0, d1, d2, d3, dt);
+    if (desc.view.nbytes() == 0) throw AurexException("alloc_virtual_4d size overflow");
     desc.is_external = false;
     const int32_t id = static_cast<int32_t>(tensors_.size());
     tensors_.push_back(desc);
@@ -136,32 +187,38 @@ TensorId GraphBuilder::alloc_virtual_4d(int64_t d0, int64_t d1, int64_t d2, int6
 }
 
 TensorId GraphBuilder::ensure_out_1d(TensorId out, int64_t n, DType dt) {
+    ensure_not_compiled("op recording");
     if (out.valid()) return out;
     return alloc_virtual_1d(n, dt);
 }
 
 TensorId GraphBuilder::ensure_out_2d(TensorId out, int64_t rows, int64_t cols, DType dt) {
+    ensure_not_compiled("op recording");
     if (out.valid()) return out;
     return alloc_virtual_2d(rows, cols, dt);
 }
 
 TensorId GraphBuilder::ensure_out_3d(TensorId out, int64_t d0, int64_t d1, int64_t d2, DType dt) {
+    ensure_not_compiled("op recording");
     if (out.valid()) return out;
     return alloc_virtual_3d(d0, d1, d2, dt);
 }
 
 TensorId GraphBuilder::ensure_out_4d(TensorId out, int64_t d0, int64_t d1, int64_t d2, int64_t d3, DType dt) {
+    ensure_not_compiled("op recording");
     if (out.valid()) return out;
     return alloc_virtual_4d(d0, d1, d2, d3, dt);
 }
 
 TensorId GraphBuilder::ensure_out_like(TensorId out, const TensorView& like, DType dt) {
+    ensure_not_compiled("op recording");
     if (out.valid()) return out;
     TensorDesc desc;
     desc.view = like;
     desc.view.data = nullptr;
     desc.view.dtype = dt;
     desc.view.layout = BLayout::RowMajor;
+    if (desc.view.nbytes() == 0) throw AurexException("ensure_out_like invalid shape or size overflow");
     desc.is_external = false;
     const int32_t id = static_cast<int32_t>(tensors_.size());
     tensors_.push_back(desc);
@@ -353,6 +410,7 @@ TensorId GraphBuilder::rmsnorm_bf16(TensorId x, TensorId weight, float eps, Tens
 
 void GraphBuilder::rope_bf16(TensorId q, TensorId k, int num_heads_q, int num_heads_kv,
                              int head_dim, int rotary_dim, int start_pos, float theta) {
+    ensure_not_compiled("rope_bf16");
     OpNode node;
     node.kind = OpKind::RoPEBF16;
     node.in0 = q;
@@ -820,6 +878,7 @@ static TensorView make_reduced_view_desc(const TensorView& vi, int axis, bool ke
 }
 
 TensorId GraphBuilder::reduce_bf16(TensorId in, int axis, ReduceOp op, bool keepdim, TensorId out) {
+    ensure_not_compiled("reduce_bf16");
     const auto& vi = tensors_.at(in.id).view;
     if (!out.valid()) {
         TensorDesc desc;
@@ -839,6 +898,7 @@ TensorId GraphBuilder::reduce_bf16(TensorId in, int axis, ReduceOp op, bool keep
 }
 
 TensorId GraphBuilder::reduce_f32(TensorId in, int axis, ReduceOp op, bool keepdim, TensorId out) {
+    ensure_not_compiled("reduce_f32");
     const auto& vi = tensors_.at(in.id).view;
     if (!out.valid()) {
         TensorDesc desc;
@@ -1253,6 +1313,7 @@ TensorId GraphBuilder::softmax_f16(TensorId x, TensorId out) {
 
 void GraphBuilder::rope_f16(TensorId q, TensorId k, int num_heads_q, int num_heads_kv,
                             int head_dim, int rotary_dim, int start_pos, float theta) {
+    ensure_not_compiled("rope_f16");
     OpNode node;
     node.kind = OpKind::RoPEF16;
     node.in0 = q;
@@ -1422,15 +1483,117 @@ TensorId GraphBuilder::gemm_w8a8_bf16(TensorId a_q, TensorId a_scales, TensorId 
 }
 
 TensorView GraphBuilder::resolved_tensor(TensorId id) const {
-    return tensors_.at(id.id).view;
+    if (!id.valid() || static_cast<size_t>(id.id) >= tensors_.size()) {
+        throw AurexException("GraphBuilder::resolved_tensor: invalid TensorId");
+    }
+    return tensors_[static_cast<size_t>(id.id)].view;
 }
 
 ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                                         uint64_t* dev_ts_pair) {
+    ensure_not_compiled("compile");
+    compiled_ = true;
     const double t0 = steady_now_us();
 
     GraphStats stats;
     stats.recorded_ops = ops_.size();
+
+    auto tensors_may_alias = [&](TensorId a, TensorId b) -> bool {
+        if (!a.valid() || !b.valid()) return false;
+        if (a.id == b.id) return true;
+        const auto& ta = tensors_[static_cast<size_t>(a.id)];
+        const auto& tb = tensors_[static_cast<size_t>(b.id)];
+        if (ta.is_external && tb.is_external && ta.view.data && tb.view.data) {
+            const uintptr_t pa = reinterpret_cast<uintptr_t>(ta.view.data);
+            const uintptr_t pb = reinterpret_cast<uintptr_t>(tb.view.data);
+            const size_t sa = ta.view.nbytes();
+            const size_t sb = tb.view.nbytes();
+            if (sa > 0 && sb > 0) {
+                return (pa < pb + sb) && (pb < pa + sa);
+            }
+            return pa == pb;
+        }
+        return false;
+    };
+
+    auto op_writes_tid = [&](const OpNode& op, TensorId tid) -> bool {
+        if (!tid.valid()) return false;
+        if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
+            for (auto ot : op.tier3->output_tids) {
+                if (tensors_may_alias(ot, tid)) return true;
+            }
+            return false;
+        }
+        if (tensors_may_alias(op.out, tid)) return true;
+        if ((op.kind == OpKind::RoPEBF16 || op.kind == OpKind::RoPEF16) &&
+            tensors_may_alias(op.in1, tid)) {
+            return true;
+        }
+        if ((op.kind == OpKind::FusedAddRmsNormF32 ||
+             op.kind == OpKind::FusedAddRmsNormBF16 ||
+             op.kind == OpKind::FusedAddRmsNormF16) &&
+            tensors_may_alias(op.in3, tid)) {
+            return true;
+        }
+        return false;
+    };
+
+    auto op_reads_tid = [&](const OpNode& op, TensorId tid) -> bool {
+        if (!tid.valid()) return false;
+        if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
+            for (auto it : op.tier3->input_tids) {
+                if (tensors_may_alias(it, tid)) return true;
+            }
+            return false;
+        }
+        if (tensors_may_alias(op.in0, tid) || tensors_may_alias(op.in1, tid) ||
+            tensors_may_alias(op.in2, tid) || tensors_may_alias(op.in4, tid)) {
+            return true;
+        }
+        const bool in3_is_out = (op.kind == OpKind::FusedAddRmsNormF32 ||
+                                 op.kind == OpKind::FusedAddRmsNormBF16 ||
+                                 op.kind == OpKind::FusedAddRmsNormF16);
+        if (!in3_is_out && tensors_may_alias(op.in3, tid)) return true;
+        for (auto it : op.extra_ins) {
+            if (tensors_may_alias(it, tid)) return true;
+        }
+        return false;
+    };
+
+    auto virtual_producer_idx = [&](TensorId tid) -> int64_t {
+        if (!tid.valid() || tensors_[static_cast<size_t>(tid.id)].is_external) return -1;
+        int64_t prod = -1;
+        for (size_t k = 0; k < ops_.size(); ++k) {
+            if (!ops_[k].alive) continue;
+            if (op_writes_tid(ops_[k], tid)) prod = static_cast<int64_t>(k);
+        }
+        return prod;
+    };
+
+    auto can_absorb_epilogue = [&](size_t head, size_t next_idx,
+                                   TensorId extra_in, TensorId next_out) -> bool {
+        if (extra_in.valid()) {
+            if (!tensors_[static_cast<size_t>(extra_in.id)].is_external) {
+                const int64_t prod = virtual_producer_idx(extra_in);
+                if (prod < 0 || static_cast<size_t>(prod) >= head) {
+                    return false;
+                }
+            }
+            // No op in [head .. next_idx - 1] may write extra_in (or alias it).
+            for (size_t k = head; k < next_idx; ++k) {
+                if (!ops_[k].alive) continue;
+                if (op_writes_tid(ops_[k], extra_in)) return false;
+            }
+        }
+        // Moving write of next_out up to `head` must not conflict with any op in (head .. next_idx).
+        for (size_t k = head + 1; k < next_idx; ++k) {
+            if (!ops_[k].alive) continue;
+            if (op_reads_tid(ops_[k], next_out) || op_writes_tid(ops_[k], next_out)) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     auto recompute_consumers = [&]() {
         for (auto& td : tensors_) td.consumer_count = 0;
@@ -1501,7 +1664,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     auto& next = ops_[next_idx];
                     if (is_bf16_gemm) {
                         if (next.kind == OpKind::BiasAddBF16 && next.in0.id == cur_out.id &&
-                            ops_[i].epilogue == EpilogueKind::None) {
+                            ops_[i].epilogue == EpilogueKind::None &&
+                            can_absorb_epilogue(i, next_idx, next.in1, next.out)) {
                             ops_[i].epilogue = EpilogueKind::Bias;
                             ops_[i].in2 = next.in1;
                             ops_[i].out = next.out;
@@ -1512,7 +1676,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                             recompute_consumers();
                         } else if (next.kind == OpKind::SiLUBF16 && next.in0.id == cur_out.id &&
                                    (ops_[i].epilogue == EpilogueKind::None ||
-                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                                    ops_[i].epilogue == EpilogueKind::Bias) &&
+                                   can_absorb_epilogue(i, next_idx, TensorId{}, next.out)) {
                             ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
                                                    ? EpilogueKind::BiasSiLU
                                                    : EpilogueKind::SiLU;
@@ -1524,7 +1689,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                             recompute_consumers();
                         } else if (next.kind == OpKind::GeluBF16 && next.in0.id == cur_out.id &&
                                    (ops_[i].epilogue == EpilogueKind::None ||
-                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                                    ops_[i].epilogue == EpilogueKind::Bias) &&
+                                   can_absorb_epilogue(i, next_idx, TensorId{}, next.out)) {
                             ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
                                                    ? EpilogueKind::BiasGELU
                                                    : EpilogueKind::GELU;
@@ -1536,7 +1702,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                             recompute_consumers();
                         } else if (next.kind == OpKind::ReLUBF16 && next.in0.id == cur_out.id &&
                                    (ops_[i].epilogue == EpilogueKind::None ||
-                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                                    ops_[i].epilogue == EpilogueKind::Bias) &&
+                                   can_absorb_epilogue(i, next_idx, TensorId{}, next.out)) {
                             ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
                                                    ? EpilogueKind::BiasReLU
                                                    : EpilogueKind::ReLU;
@@ -1551,20 +1718,23 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                                    (ops_[i].epilogue == EpilogueKind::None ||
                                     ops_[i].epilogue == EpilogueKind::Bias)) {
                             TensorId res_id = (next.in0.id == cur_out.id) ? next.in1 : next.in0;
-                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
-                                                   ? EpilogueKind::BiasResidualAdd
-                                                   : EpilogueKind::ResidualAdd;
-                            ops_[i].in3 = res_id;
-                            ops_[i].out = next.out;
-                            tensors_[cur_out.id].eliminated = true;
-                            next.alive = false;
-                            stats.absorbed_epilogues++;
-                            changed = true;
-                            recompute_consumers();
+                            if (can_absorb_epilogue(i, next_idx, res_id, next.out)) {
+                                ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                       ? EpilogueKind::BiasResidualAdd
+                                                       : EpilogueKind::ResidualAdd;
+                                ops_[i].in3 = res_id;
+                                ops_[i].out = next.out;
+                                tensors_[cur_out.id].eliminated = true;
+                                next.alive = false;
+                                stats.absorbed_epilogues++;
+                                changed = true;
+                                recompute_consumers();
+                            }
                         }
                     } else { // is_f16_gemm
                         if (next.kind == OpKind::BiasAddF16 && next.in0.id == cur_out.id &&
-                            ops_[i].epilogue == EpilogueKind::None) {
+                            ops_[i].epilogue == EpilogueKind::None &&
+                            can_absorb_epilogue(i, next_idx, next.in1, next.out)) {
                             ops_[i].epilogue = EpilogueKind::Bias;
                             ops_[i].in2 = next.in1;
                             ops_[i].out = next.out;
@@ -1575,7 +1745,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                             recompute_consumers();
                         } else if (next.kind == OpKind::SiLUF16 && next.in0.id == cur_out.id &&
                                    (ops_[i].epilogue == EpilogueKind::None ||
-                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                                    ops_[i].epilogue == EpilogueKind::Bias) &&
+                                   can_absorb_epilogue(i, next_idx, TensorId{}, next.out)) {
                             ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
                                                    ? EpilogueKind::BiasSiLU
                                                    : EpilogueKind::SiLU;
@@ -1587,7 +1758,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                             recompute_consumers();
                         } else if (next.kind == OpKind::GELUF16 && next.in0.id == cur_out.id &&
                                    (ops_[i].epilogue == EpilogueKind::None ||
-                                    ops_[i].epilogue == EpilogueKind::Bias)) {
+                                    ops_[i].epilogue == EpilogueKind::Bias) &&
+                                   can_absorb_epilogue(i, next_idx, TensorId{}, next.out)) {
                             ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
                                                    ? EpilogueKind::BiasGELU
                                                    : EpilogueKind::GELU;
@@ -1602,16 +1774,18 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                                    (ops_[i].epilogue == EpilogueKind::None ||
                                     ops_[i].epilogue == EpilogueKind::Bias)) {
                             TensorId res_id = (next.in0.id == cur_out.id) ? next.in1 : next.in0;
-                            ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
-                                                   ? EpilogueKind::BiasResidualAdd
-                                                   : EpilogueKind::ResidualAdd;
-                            ops_[i].in3 = res_id;
-                            ops_[i].out = next.out;
-                            tensors_[cur_out.id].eliminated = true;
-                            next.alive = false;
-                            stats.absorbed_epilogues++;
-                            changed = true;
-                            recompute_consumers();
+                            if (can_absorb_epilogue(i, next_idx, res_id, next.out)) {
+                                ops_[i].epilogue = (ops_[i].epilogue == EpilogueKind::Bias)
+                                                       ? EpilogueKind::BiasResidualAdd
+                                                       : EpilogueKind::ResidualAdd;
+                                ops_[i].in3 = res_id;
+                                ops_[i].out = next.out;
+                                tensors_[cur_out.id].eliminated = true;
+                                next.alive = false;
+                                stats.absorbed_epilogues++;
+                                changed = true;
+                                recompute_consumers();
+                            }
                         }
                     }
                 }
@@ -1663,6 +1837,25 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
             const bool up_bias = (ops_[up_idx].epilogue == EpilogueKind::Bias);
             if (gate_bias != up_bias) continue;
 
+            // Verify deferring gate_idx / up_idx to position `m` sees no intervening writes
+            // (or in-place/alias overwrites) to any of their inputs.
+            auto inputs_clobbered_before_m = [&](int branch_idx, bool has_b) -> bool {
+                const auto& b_op = ops_[static_cast<size_t>(branch_idx)];
+                for (size_t k = static_cast<size_t>(branch_idx) + 1; k < m; ++k) {
+                    if (!ops_[k].alive) continue;
+                    if (op_writes_tid(ops_[k], b_op.in0) ||
+                        op_writes_tid(ops_[k], b_op.in1) ||
+                        (has_b && op_writes_tid(ops_[k], b_op.in2))) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (inputs_clobbered_before_m(gate_idx, gate_bias) ||
+                inputs_clobbered_before_m(up_idx, up_bias)) {
+                continue;
+            }
+
             // Fuse into the later position (mul node) so all dependencies are already ready.
             tensors_[ops_[gate_idx].out.id].eliminated = true;
             tensors_[ops_[up_idx].out.id].eliminated = true;
@@ -1679,13 +1872,29 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
         }
 
         // --- Pass 2: Hand-Tuned Domain-I Add + RMSNorm Fusion (F32, BF16 & F16) ---
+        auto can_fuse_add_rmsnorm = [&](size_t add_idx, size_t norm_idx) -> bool {
+            const auto& add_op = ops_[add_idx];
+            const auto& norm_op = ops_[norm_idx];
+            // Weight must be ready before add_idx and must not alias sum_id.
+            if (!can_absorb_epilogue(add_idx, norm_idx, norm_op.in1, norm_op.out)) {
+                return false;
+            }
+            // Norm output must not alias add inputs or sum output inside the fused kernel.
+            if (tensors_may_alias(norm_op.out, add_op.in0) ||
+                tensors_may_alias(norm_op.out, add_op.in1) ||
+                tensors_may_alias(norm_op.out, add_op.out)) {
+                return false;
+            }
+            return true;
+        };
         for (size_t i = 0; i < ops_.size(); ++i) {
             if (!ops_[i].alive) continue;
             if (ops_[i].kind == OpKind::ResidualAddF32) {
                 TensorId sum_id = ops_[i].out;
                 for (size_t j = i + 1; j < ops_.size(); ++j) {
                     if (!ops_[j].alive) continue;
-                    if (ops_[j].kind == OpKind::RmsNormF32 && ops_[j].in0.id == sum_id.id) {
+                    if (ops_[j].kind == OpKind::RmsNormF32 && ops_[j].in0.id == sum_id.id &&
+                        can_fuse_add_rmsnorm(i, j)) {
                         ops_[i].kind = OpKind::FusedAddRmsNormF32;
                         ops_[i].in2 = ops_[j].in1;
                         ops_[i].in3 = sum_id;
@@ -1701,7 +1910,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 TensorId sum_id = ops_[i].out;
                 for (size_t j = i + 1; j < ops_.size(); ++j) {
                     if (!ops_[j].alive) continue;
-                    if (ops_[j].kind == OpKind::RmsNormBF16 && ops_[j].in0.id == sum_id.id) {
+                    if (ops_[j].kind == OpKind::RmsNormBF16 && ops_[j].in0.id == sum_id.id &&
+                        can_fuse_add_rmsnorm(i, j)) {
                         ops_[i].kind = OpKind::FusedAddRmsNormBF16;
                         ops_[i].in2 = ops_[j].in1;
                         ops_[i].in3 = sum_id;
@@ -1717,7 +1927,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 TensorId sum_id = ops_[i].out;
                 for (size_t j = i + 1; j < ops_.size(); ++j) {
                     if (!ops_[j].alive) continue;
-                    if (ops_[j].kind == OpKind::RmsNormF16 && ops_[j].in0.id == sum_id.id) {
+                    if (ops_[j].kind == OpKind::RmsNormF16 && ops_[j].in0.id == sum_id.id &&
+                        can_fuse_add_rmsnorm(i, j)) {
                         ops_[i].kind = OpKind::FusedAddRmsNormF16;
                         ops_[i].in2 = ops_[j].in1;
                         ops_[i].in3 = sum_id;
@@ -1902,8 +2113,9 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 int32_t cluster_red_node_idx = is_red0 ? 0 : -1;
 
                 // Dependency-safe lookahead window: skip unrelated intervening ops up to 16 slots
-                // while tracking their outputs so pulled-in ops never violate topological order.
+                // while tracking their outputs & memory aliases so pulled-in ops never violate order.
                 std::unordered_set<int32_t> skipped_outputs;
+                std::vector<size_t> skipped_op_indices;
                 int skipped_count = 0;
                 constexpr int kMaxLookaheadSkip = 16;
 
@@ -1919,12 +2131,28 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                         } else if (ops_[j].out.valid()) {
                             skipped_outputs.insert(ops_[j].out.id);
                         }
+                        skipped_op_indices.push_back(j);
                         ++skipped_count;
                         ++j;
                     };
 
-                    // Cannot pull in an op that depends on any earlier skipped op (cluster executes at head).
+                    // Cannot pull in an op that depends on or aliases with any earlier skipped op.
                     if (!skipped_outputs.empty() && op_uses_any_tid(ops_[j], skipped_outputs)) {
+                        record_skip();
+                        continue;
+                    }
+                    bool alias_conflict = false;
+                    for (size_t sk : skipped_op_indices) {
+                        if (op_writes_tid(ops_[sk], ops_[j].in0) ||
+                            op_writes_tid(ops_[sk], ops_[j].in1) ||
+                            op_writes_tid(ops_[sk], ops_[j].in2) ||
+                            op_reads_tid(ops_[sk], ops_[j].out) ||
+                            op_writes_tid(ops_[sk], ops_[j].out)) {
+                            alias_conflict = true;
+                            break;
+                        }
+                    }
+                    if (alias_conflict) {
                         record_skip();
                         continue;
                     }
@@ -2171,6 +2399,21 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
             td.view.data = ptr;
             slots.push_back(ArenaSlot{ptr, need, td.last_use});
         }
+    }
+    // Allocate a stable graph-owned Arena scratch slice for any ReduceBF16 atomic path
+    // so closed Command Lists never depend on Context::scratch_buffer().
+    size_t max_reduce_scratch = 0;
+    for (size_t idx : alive_indices) {
+        const auto& op = ops_[idx];
+        if (op.kind == OpKind::ReduceBF16) {
+            const size_t sb = detail::reduce_bf16_scratch_bytes(
+                tensors_[op.in0.id].view, tensors_[op.out.id].view, op.iarg0, op.reduce_op);
+            if (sb > max_reduce_scratch) max_reduce_scratch = sb;
+        }
+    }
+    void* reduce_scratch_ptr = nullptr;
+    if (max_reduce_scratch > 0) {
+        reduce_scratch_ptr = arena_.allocate(align256(max_reduce_scratch), 256);
     }
     stats.arena_bytes_used = arena_.used() - arena_start_used;
 
@@ -2532,7 +2775,9 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 label = detail::append_softmax_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view);
                 break;
             case OpKind::ReduceBF16:
-                label = detail::append_reduce_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view, op.iarg0, op.reduce_op);
+                label = detail::append_reduce_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view,
+                    op.iarg0, op.reduce_op, reduce_scratch_ptr);
                 break;
             case OpKind::ReduceF32:
                 label = detail::append_reduce_f32_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.out.id].view, op.iarg0, op.reduce_op);

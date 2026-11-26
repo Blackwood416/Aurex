@@ -39,6 +39,14 @@ struct GraphStats {
 // Closed native Level Zero Regular Command List + Arena bindings.
 // P14 (docs/100, C0351): single zeCommandQueueExecuteCommandLists dispatch
 // with 0.484 us/edge hardware gap and 1-replay break-even.
+//
+// Lifetime & async contract:
+// - Caller must keep Context, DeviceArena (without reset()), and all bound external
+//   buffers alive while ExecutableGraph may still be replayed.
+// - replay(true) is synchronous with zero extra tracking overhead.
+// - replay(false) submits asynchronously; update_control(), move-assignment, and
+//   ~ExecutableGraph() automatically wait for in-flight compute completion only when
+//   a prior replay(false) is pending.
 class ExecutableGraph {
 public:
     ExecutableGraph() = default;
@@ -66,6 +74,7 @@ private:
     ze_command_list_handle_t cmd_list_ = nullptr;
     GraphControl* d_ctrl_ = nullptr;
     bool owns_ctrl_ = false;
+    bool pending_async_ = false;
     GraphStats stats_;
 };
 
@@ -451,6 +460,7 @@ private:
         std::shared_ptr<Tier3NodePayload> tier3;
     };
 
+    void ensure_not_compiled(const char* what) const;
     TensorId ensure_out_1d(TensorId out, int64_t n, DType dt);
     TensorId ensure_out_2d(TensorId out, int64_t rows, int64_t cols, DType dt);
     TensorId ensure_out_3d(TensorId out, int64_t d0, int64_t d1, int64_t d2, DType dt);
@@ -462,6 +472,7 @@ private:
     std::vector<TensorDesc> tensors_;
     std::vector<OpNode> ops_;
     int32_t dynamic_step_counter_ = 0;
+    bool compiled_ = false;
 };
 
 } // namespace aurex

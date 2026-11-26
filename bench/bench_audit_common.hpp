@@ -67,7 +67,7 @@ inline SampleStats summarize_samples(std::vector<double>& t) {
     if (t.empty()) return {};
     std::sort(t.begin(), t.end());
     SampleStats st;
-    st.median = t[t.size() / 2];
+    st.median = percentile_sorted(t, 0.5);
     st.min_v = t.front();
     st.p25 = percentile_sorted(t, 0.25);
     st.p75 = percentile_sorted(t, 0.75);
@@ -127,6 +127,7 @@ struct ModeTimings {
     int samples = 10;
     int reps = 1;
     bool b_used_graph = false;
+    bool c_used_graph = false;
 };
 
 struct AccuracyStats {
@@ -318,9 +319,10 @@ public:
             out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
-            if (!measure_dnn_mode_c_graph(warmup, nsamples, [&]() {
-                    dnnl::sycl_interop::execute(prim, prof_strm, args);
-                }, out.c_st)) {
+            out.c_used_graph = measure_dnn_mode_c_graph(warmup, nsamples, [&]() {
+                dnnl::sycl_interop::execute(prim, prof_strm, args);
+            }, out.c_st);
+            if (!out.c_used_graph) {
                 out.c_st = measure_sample_stats([&]() {
                     auto ev = dnnl::sycl_interop::execute(prim, prof_strm, args);
                     prof_q.wait();
@@ -362,9 +364,10 @@ public:
             out.b_us = out.b_st.median;
         }
         if (has_mode(cfg.modes, ModeMask::C)) {
-            if (!measure_dnn_mode_c_graph(warmup, nsamples, [&]() {
-                    exec_iter(prof_strm, nullptr);
-                }, out.c_st)) {
+            out.c_used_graph = measure_dnn_mode_c_graph(warmup, nsamples, [&]() {
+                exec_iter(prof_strm, nullptr);
+            }, out.c_st);
+            if (!out.c_used_graph) {
                 std::vector<sycl::event> evs;
                 out.c_st = measure_sample_stats([&]() {
                     evs.clear();
@@ -462,11 +465,13 @@ public:
         out.samples = nsamples;
         out.reps = reps;
 
+        size_t single_lowered = 0;
         if (has_mode(cfg.modes, ModeMask::A)) {
             work.reset();
             GraphBuilder gb(ctx, work);
             emit_once(gb);
             ExecutableGraph ex = gb.compile(true, true, nullptr);
+            single_lowered = ex.stats().lowered_kernels;
             if (!ex.stats().lowered_plan.empty()) path_out = ex.stats().lowered_plan[0];
             out.a_st = measure_wall_stats([&]() { ex.replay(true); }, warmup, nsamples);
             out.a_us = out.a_st.median;
@@ -476,6 +481,12 @@ public:
             GraphBuilder gb(ctx, work);
             for (int r = 0; r < reps; ++r) emit_once(gb);
             ExecutableGraph ex = gb.compile(true, true, nullptr);
+            if (single_lowered > 0 &&
+                ex.stats().lowered_kernels != single_lowered * static_cast<size_t>(reps)) {
+                throw AurexException("measure_aur_graph Mode B lowered_kernels mismatch (expected " +
+                                     std::to_string(single_lowered * static_cast<size_t>(reps)) +
+                                     ", got " + std::to_string(ex.stats().lowered_kernels) + ")");
+            }
             if (path_out.empty() && !ex.stats().lowered_plan.empty()) path_out = ex.stats().lowered_plan[0];
             out.b_st = measure_wall_stats([&]() { ex.replay(true); }, warmup, nsamples)
                            .scaled(static_cast<double>(reps));
@@ -536,11 +547,12 @@ public:
             acc.validated_elems, acc.total_elems, acc.mismatched_elems, acc.nan_inf_count,
             acc.max_abs_err, acc.max_rel_err, acc.rmse);
         std::printf(
-            "      [STAT] w=%d n=%d reps=%d b_mode=%s | "
+            "      [STAT] w=%d n=%d reps=%d b_mode=%s c_mode=%s | "
             "A_iqr: dnn=%.2f%% [%.2f..%.2f] aur=%.2f%% [%.2f..%.2f] | "
             "B_iqr: dnn=%.2f%% aur=%.2f%% | C_iqr: dnn=%.2f%% aur=%.2f%%\n",
             aur.warmup, aur.samples, aur.reps,
             dnn.b_used_graph ? "sycl_graph" : "queue",
+            dnn.c_used_graph ? "sycl_graph" : "sycl_event",
             dnn.a_st.iqr_pct(), dnn.a_st.min_v, dnn.a_st.max_v,
             aur.a_st.iqr_pct(), aur.a_st.min_v, aur.a_st.max_v,
             dnn.b_st.iqr_pct(), aur.b_st.iqr_pct(),
@@ -590,7 +602,7 @@ public:
 
         size_t total_mism = 0, total_nan = 0, total_val = 0, total_all = 0;
         double worst_abs = 0.0, worst_rel = 0.0, worst_rmse = 0.0;
-        int ref_cases = 0, b_graph_cases = 0;
+        int ref_cases = 0, b_graph_cases = 0, c_graph_cases = 0;
         for (const auto& r : rows) {
             total_mism += r.acc.mismatched_elems;
             total_nan += r.acc.nan_inf_count;
@@ -601,6 +613,7 @@ public:
             worst_rmse = std::max(worst_rmse, r.acc.rmse);
             if (r.dnn_is_ref) ++ref_cases;
             if (r.dnn.b_used_graph) ++b_graph_cases;
+            if (r.dnn.c_used_graph) ++c_graph_cases;
         }
         std::printf("\n====================================================================================================\n");
         if (has_mode(cfg.modes, ModeMask::A)) summarize("MODE A (Serialized)", ModeMask::A, false);
@@ -608,6 +621,7 @@ public:
         if (has_mode(cfg.modes, ModeMask::C)) summarize("MODE C (Device Timing)", ModeMask::C, false);
         if (has_mode(cfg.modes, ModeMask::A)) summarize("MODE A Non-Reference", ModeMask::A, true);
         if (has_mode(cfg.modes, ModeMask::B)) std::printf("  MODE B SYCL_GRAPH INIT  : %d/%zu cases via SYCL command_graph\n", b_graph_cases, rows.size());
+        if (has_mode(cfg.modes, ModeMask::C)) std::printf("  MODE C SYCL_GRAPH INIT  : %d/%zu cases via SYCL command_graph\n", c_graph_cases, rows.size());
         if (has_mode(cfg.modes, ModeMask::A)) summarize_iqr("DISPERSION IQR Mode A", ModeMask::A);
         if (has_mode(cfg.modes, ModeMask::B)) summarize_iqr("DISPERSION IQR Mode B", ModeMask::B);
         if (has_mode(cfg.modes, ModeMask::C)) summarize_iqr("DISPERSION IQR Mode C", ModeMask::C);

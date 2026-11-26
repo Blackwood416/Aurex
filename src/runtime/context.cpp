@@ -4,19 +4,81 @@
 
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <variant>
 
 namespace aurex {
 
 namespace {
+std::string to_lower_copy(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
 sycl::device select_arc_device() {
     auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
+    std::vector<sycl::device> l0_devs;
     for (const auto& d : devs) {
         if (d.get_backend() == sycl::backend::ext_oneapi_level_zero) {
-            return d;
+            l0_devs.push_back(d);
         }
     }
-    return sycl::device{sycl::gpu_selector_v};
+    if (l0_devs.empty()) {
+        return sycl::device{sycl::gpu_selector_v};
+    }
+
+    // Optional explicit device index override (AUREX_DEVICE_INDEX=0,1,...)
+    const char* env_idx = nullptr;
+#ifdef _WIN32
+    char* env_buf = nullptr;
+    size_t env_len = 0;
+    if (_dupenv_s(&env_buf, &env_len, "AUREX_DEVICE_INDEX") == 0 && env_buf) {
+        env_idx = env_buf;
+    }
+#else
+    env_idx = std::getenv("AUREX_DEVICE_INDEX");
+#endif
+    if (env_idx && env_idx[0] != '\0') {
+        const long idx = std::strtol(env_idx, nullptr, 10);
+#ifdef _WIN32
+        std::free(env_buf);
+#endif
+        if (idx >= 0 && static_cast<size_t>(idx) < l0_devs.size()) {
+            return l0_devs[static_cast<size_t>(idx)];
+        }
+        throw AurexException("AUREX_DEVICE_INDEX out of range for detected Level Zero GPUs");
+    }
+#ifdef _WIN32
+    if (env_buf) std::free(env_buf);
+#endif
+
+    // Prefer discrete Intel Arc (DG2) GPU with largest global memory when multiple L0 GPUs exist.
+    size_t best_idx = 0;
+    int best_score = -1;
+    uint64_t best_mem = 0;
+    for (size_t i = 0; i < l0_devs.size(); ++i) {
+        const auto& d = l0_devs[i];
+        const std::string name = to_lower_copy(d.get_info<sycl::info::device::name>());
+        const uint64_t mem = d.get_info<sycl::info::device::global_mem_size>();
+        int score = 0;
+        if (name.find("a770") != std::string::npos || name.find("a750") != std::string::npos ||
+            name.find("a580") != std::string::npos || name.find("a380") != std::string::npos ||
+            name.find("dg2") != std::string::npos) {
+            score = 3;
+        } else if (name.find("arc") != std::string::npos) {
+            score = 2;
+        } else if (name.find("intel") != std::string::npos) {
+            score = 1;
+        }
+        if (score > best_score || (score == best_score && mem > best_mem)) {
+            best_score = score;
+            best_mem = mem;
+            best_idx = i;
+        }
+    }
+    return l0_devs[best_idx];
 }
 } // namespace
 
@@ -43,6 +105,12 @@ Context::~Context() {
         scratch_ptr_ = nullptr;
         scratch_bytes_ = 0;
     }
+    if (ze_ctx_) {
+        for (void* p : retired_scratch_ptrs_) {
+            if (p) (void)zeMemFree(ze_ctx_, p);
+        }
+        retired_scratch_ptrs_.clear();
+    }
     if (ze_copy_imm_) {
         (void)zeCommandListDestroy(ze_copy_imm_);
         ze_copy_imm_ = nullptr;
@@ -59,15 +127,16 @@ void* Context::scratch_buffer(size_t bytes) {
         return scratch_ptr_;
     }
     sync_compute();
-    if (scratch_ptr_) {
-        (void)zeMemFree(ze_ctx_, scratch_ptr_);
-        scratch_ptr_ = nullptr;
-        scratch_bytes_ = 0;
-    }
     const size_t alloc_bytes = (bytes + 255u) & ~size_t{255u};
+    void* next_ptr = nullptr;
     ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
-    ze_check(zeMemAllocDevice(ze_ctx_, &mdesc, alloc_bytes, 256, ze_dev_, &scratch_ptr_),
+    ze_check(zeMemAllocDevice(ze_ctx_, &mdesc, alloc_bytes, 256, ze_dev_, &next_ptr),
              "zeMemAllocDevice(Context::scratch_buffer)");
+    // Retain prior scratch chunk until ~Context() so pre-recorded L0 command lists stay valid.
+    if (scratch_ptr_) {
+        retired_scratch_ptrs_.push_back(scratch_ptr_);
+    }
+    scratch_ptr_ = next_ptr;
     scratch_bytes_ = alloc_bytes;
     return scratch_ptr_;
 }

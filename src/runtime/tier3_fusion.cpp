@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace aurex {
@@ -29,6 +32,17 @@ constexpr uint32_t kTier3PointwiseElemsPerItem = 4u;
 double now_ms() {
     using clock = std::chrono::steady_clock;
     return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
+
+std::string unique_temp_suffix() {
+    static std::atomic<uint64_t> seq{0};
+    const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+    const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+    const uint64_t pid = static_cast<uint64_t>(getpid());
+#endif
+    return std::to_string(pid) + "_" + std::to_string(n);
 }
 
 bool is_row_reduction_op(Tier3OpKind k) noexcept {
@@ -1082,9 +1096,10 @@ std::vector<uint8_t> Tier3FusionCompiler::compile_ocl_to_spirv(const std::string
                              std::to_string(rc) + "): " + log_msg);
     }
 
-    // Path 2: Subprocess fallback via ocloc.exe
+    // Path 2: Subprocess fallback via ocloc.exe (PID+seq unique temp dir for multi-process safety)
     namespace fs = std::filesystem;
-    const fs::path tmp_dir = fs::path(cache_dir_) / ("tmp_" + sha256_hex(ocl_src.data(), ocl_src.size()).substr(0, 12));
+    const fs::path tmp_dir = fs::path(cache_dir_) /
+                             ("tmp_" + sha256_hex(ocl_src.data(), ocl_src.size()).substr(0, 12) + "_" + unique_temp_suffix());
     fs::create_directories(tmp_dir);
     const fs::path cl_file = tmp_dir / "kernel.cl";
     {
@@ -1142,7 +1157,11 @@ const Tier3CompiledKernel& Tier3FusionCompiler::compile_or_load(const Tier3Clust
     const fs::path bin_path = fs::path(cache_dir_) / (hash + ".zebin");
 
     ze_module_handle_t mod = nullptr;
+    ze_kernel_handle_t zk = nullptr;
     bool from_disk = false;
+
+    ze_kernel_desc_t kdesc{ZE_STRUCTURE_TYPE_KERNEL_DESC};
+    kdesc.pKernelName = kname.c_str();
 
     // 2. Persistent disk native-binary cache hit (ZE_MODULE_FORMAT_NATIVE, zero JIT!).
     if (fs::exists(bin_path, ec)) {
@@ -1156,8 +1175,16 @@ const Tier3CompiledKernel& Tier3FusionCompiler::compile_or_load(const Tier3Clust
             mdesc.pInputModule = native_bin.data();
             ze_result_t res = zeModuleCreate(ctx_.ze_context(), ctx_.ze_device(), &mdesc, &mod, nullptr);
             if (res == ZE_RESULT_SUCCESS && mod != nullptr) {
-                from_disk = true;
-                stats_.disk_hits++;
+                ze_result_t kres = zeKernelCreate(mod, &kdesc, &zk);
+                if (kres == ZE_RESULT_SUCCESS && zk != nullptr) {
+                    from_disk = true;
+                    stats_.disk_hits++;
+                } else {
+                    (void)zeModuleDestroy(mod);
+                    mod = nullptr;
+                    zk = nullptr;
+                    fs::remove(bin_path, ec);
+                }
             } else {
                 mod = nullptr;
             }
@@ -1188,26 +1215,36 @@ const Tier3CompiledKernel& Tier3FusionCompiler::compile_or_load(const Tier3Clust
         }
         if (blog) zeModuleBuildLogDestroy(blog);
 
-        // Extract and persist driver-native binary for future runs.
+        ze_result_t kres = zeKernelCreate(mod, &kdesc, &zk);
+        if (kres != ZE_RESULT_SUCCESS || !zk) {
+            (void)zeModuleDestroy(mod);
+            ze_check(kres, "zeKernelCreate(tier3)");
+        }
+
+        // Extract and persist driver-native binary for future runs using a unique temp file.
         size_t bin_sz = 0;
         if (zeModuleGetNativeBinary(mod, &bin_sz, nullptr) == ZE_RESULT_SUCCESS && bin_sz > 0) {
             std::vector<uint8_t> native_bin(bin_sz);
             if (zeModuleGetNativeBinary(mod, &bin_sz, native_bin.data()) == ZE_RESULT_SUCCESS) {
-                const fs::path tmp_path = fs::path(cache_dir_) / (hash + ".zebin.tmp");
+                const fs::path tmp_path = fs::path(cache_dir_) / (hash + "." + unique_temp_suffix() + ".zebin.tmp");
                 std::ofstream ofs(tmp_path, std::ios::binary);
                 ofs.write(reinterpret_cast<const char*>(native_bin.data()),
                           static_cast<std::streamsize>(native_bin.size()));
+                ofs.flush();
+                const bool ok = ofs.good();
                 ofs.close();
-                fs::rename(tmp_path, bin_path, ec);
+                if (ok) {
+                    fs::rename(tmp_path, bin_path, ec);
+                    if (ec) {
+                        fs::remove(tmp_path, ec);
+                    }
+                } else {
+                    fs::remove(tmp_path, ec);
+                }
             }
         }
         stats_.jit_compiles++;
     }
-
-    ze_kernel_desc_t kdesc{ZE_STRUCTURE_TYPE_KERNEL_DESC};
-    kdesc.pKernelName = kname.c_str();
-    ze_kernel_handle_t zk = nullptr;
-    ze_check(zeKernelCreate(mod, &kdesc, &zk), "zeKernelCreate(tier3)");
 
     auto entry = std::make_unique<Tier3CompiledKernel>();
     entry->ze_module = mod;

@@ -23,9 +23,9 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     message(FATAL_ERROR "Aurex requires the Intel oneAPI DPC++/C++ Compiler (IntelLLVM)")
 endif()
 
-option(AUREX_BUILD_TESTS "Build Aurex GPU verification tests" ON)
-option(AUREX_BUILD_BENCH "Build Aurex GPU benchmarks" ON)
-option(AUREX_BUILD_ONEDNN_BENCH "Build Aurex vs oneDNN head-to-head benchmark (if oneDNN is found)" ON)
+option(AUREX_BUILD_TESTS "Build Aurex GPU verification tests" ${PROJECT_IS_TOP_LEVEL})
+option(AUREX_BUILD_BENCH "Build Aurex GPU benchmarks" ${PROJECT_IS_TOP_LEVEL})
+option(AUREX_BUILD_ONEDNN_BENCH "Build Aurex vs oneDNN head-to-head benchmark (if oneDNN is found)" ${PROJECT_IS_TOP_LEVEL})
 
 # --- Level Zero SDK discovery ---
 set(AUREX_LEVEL_ZERO_ROOT "" CACHE PATH "Level Zero SDK root directory")
@@ -104,11 +104,11 @@ set(AUREX_SYCL_BACKEND_OPTS
 if(MSVC)
     target_compile_options(aurex PUBLIC
         -fsycl
-        -O2
         /EHsc
         /Qstd=c++20
     )
     target_compile_options(aurex PRIVATE
+        -O2
         -fsycl-device-code-split=per_kernel
     )
     target_link_options(aurex PUBLIC
@@ -116,8 +116,8 @@ if(MSVC)
         "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\""
     )
 else()
-    target_compile_options(aurex PUBLIC -fsycl -O2 -std=c++20)
-    target_compile_options(aurex PRIVATE -fsycl-device-code-split=per_kernel)
+    target_compile_options(aurex PUBLIC -fsycl -std=c++20)
+    target_compile_options(aurex PRIVATE -O2 -fsycl-device-code-split=per_kernel)
     target_link_options(aurex PUBLIC
         -fsycl
         "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\""

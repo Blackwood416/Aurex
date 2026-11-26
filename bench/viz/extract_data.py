@@ -34,7 +34,7 @@ ACC_RE = re.compile(
 )
 
 STAT_RE = re.compile(
-    r"^\s*\[STAT\]\s+w=(\d+)\s+n=(\d+)\s+reps=(\d+)\s+b_mode=(\S+)\s*\|\s*"
+    r"^\s*\[STAT\]\s+w=(\d+)\s+n=(\d+)\s+reps=(\d+)\s+b_mode=(\S+)(?:\s+c_mode=(\S+))?\s*\|\s*"
     r"A_iqr:\s*dnn=([\d.]+)%\s*\[([\d.]+)\.\.([\d.]+)\]\s+aur=([\d.]+)%\s*\[([\d.]+)\.\.([\d.]+)\]\s*\|\s*"
     r"B_iqr:\s*dnn=([\d.]+)%\s+aur=([\d.]+)%\s*\|\s*"
     r"C_iqr:\s*dnn=([\d.]+)%\s+aur=([\d.]+)%\s*$"
@@ -255,16 +255,17 @@ def parse_suite(suite_tag: str, path: str):
                 "samples": int(m_st.group(2)),
                 "reps": int(m_st.group(3)),
                 "dnn_mode_b_method": m_st.group(4),
-                "a_dnn_iqr_pct": float(m_st.group(5)),
-                "a_dnn_min_us": float(m_st.group(6)),
-                "a_dnn_max_us": float(m_st.group(7)),
-                "a_aur_iqr_pct": float(m_st.group(8)),
-                "a_aur_min_us": float(m_st.group(9)),
-                "a_aur_max_us": float(m_st.group(10)),
-                "b_dnn_iqr_pct": float(m_st.group(11)),
-                "b_aur_iqr_pct": float(m_st.group(12)),
-                "c_dnn_iqr_pct": float(m_st.group(13)),
-                "c_aur_iqr_pct": float(m_st.group(14)),
+                "dnn_mode_c_method": m_st.group(5) or "unknown",
+                "a_dnn_iqr_pct": float(m_st.group(6)),
+                "a_dnn_min_us": float(m_st.group(7)),
+                "a_dnn_max_us": float(m_st.group(8)),
+                "a_aur_iqr_pct": float(m_st.group(9)),
+                "a_aur_min_us": float(m_st.group(10)),
+                "a_aur_max_us": float(m_st.group(11)),
+                "b_dnn_iqr_pct": float(m_st.group(12)),
+                "b_aur_iqr_pct": float(m_st.group(13)),
+                "c_dnn_iqr_pct": float(m_st.group(14)),
+                "c_aur_iqr_pct": float(m_st.group(15)),
             }
             rows.append(pending_row)
             pending_row = None

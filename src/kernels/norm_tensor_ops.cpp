@@ -1724,7 +1724,8 @@ template <typename T, int OpKind>
 std::string append_reduce_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const T* in, T* out,
                                   int outer, int reduce_len, int inner,
-                                  const char* dt_tag, const char* op_tag) {
+                                  const char* dt_tag, const char* op_tag,
+                                  void* ext_scratch = nullptr) {
     constexpr uint32_t kWG = 128;
     if (inner == 1) {
         if (outer >= 256 && reduce_len <= 128) {
@@ -1779,7 +1780,9 @@ std::string append_reduce_l0_impl(Context& ctx, ze_command_list_handle_t cmd_lis
         if constexpr (std::is_same_v<T, float>) {
             acc_ptr = out;
         } else {
-            acc_ptr = static_cast<float*>(ctx.scratch_buffer(static_cast<size_t>(total_out) * sizeof(float)));
+            acc_ptr = ext_scratch
+                          ? static_cast<float*>(ext_scratch)
+                          : static_cast<float*>(ctx.scratch_buffer(static_cast<size_t>(total_out) * sizeof(float)));
         }
         ze_check(zeCommandListAppendMemoryFill(
                      cmd_list, acc_ptr, &init_v, sizeof(float),
@@ -3034,16 +3037,37 @@ std::string append_softmax_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_li
     return "softmax_bf16_online";
 }
 
+size_t reduce_bf16_scratch_bytes(const TensorView& in, const TensorView& out,
+                                 int axis, ReduceOp /*op*/) {
+    if (in.ndim <= 0 || in.ndim > 4 || in.dtype != DType::BF16 || out.dtype != DType::BF16) {
+        return 0;
+    }
+    const int ax = (axis < 0) ? (in.ndim + axis) : axis;
+    if (ax < 0 || ax >= in.ndim) return 0;
+    int64_t outer = 1, inner = 1;
+    for (int i = 0; i < ax; ++i) outer *= in.shape[i];
+    const int64_t reduce_len = in.shape[ax];
+    for (int i = ax + 1; i < in.ndim; ++i) inner *= in.shape[i];
+    if (inner <= 1) return 0;
+    const int64_t total_out = outer * inner;
+    // Matches can_row_atomic in append_reduce_l0_impl<bf16> (kAtVecW == 2, total_out <= 1048576).
+    if (reduce_len >= 64 && inner >= 64 && ((inner & 1) == 0) && total_out > 0 && total_out <= 1048576) {
+        return static_cast<size_t>(total_out) * sizeof(float);
+    }
+    return 0;
+}
+
 std::string append_reduce_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& in, const TensorView& out,
-                                  int axis, ReduceOp op) {
+                                  int axis, ReduceOp op,
+                                  void* scratch) {
     int outer = 0, reduce_len = 0, inner = 0;
     validate_reduce(in, out, axis, DType::BF16, "append_reduce_bf16_l0", outer, reduce_len, inner);
     switch (op) {
-        case ReduceOp::Sum:  return append_reduce_l0_impl<bf16, 0>(ctx, cmd_list, in.ptr<bf16>(), out.ptr<bf16>(), outer, reduce_len, inner, "bf16", "sum");
-        case ReduceOp::Mean: return append_reduce_l0_impl<bf16, 1>(ctx, cmd_list, in.ptr<bf16>(), out.ptr<bf16>(), outer, reduce_len, inner, "bf16", "mean");
-        case ReduceOp::Max:  return append_reduce_l0_impl<bf16, 2>(ctx, cmd_list, in.ptr<bf16>(), out.ptr<bf16>(), outer, reduce_len, inner, "bf16", "max");
-        case ReduceOp::Min:  return append_reduce_l0_impl<bf16, 3>(ctx, cmd_list, in.ptr<bf16>(), out.ptr<bf16>(), outer, reduce_len, inner, "bf16", "min");
+        case ReduceOp::Sum:  return append_reduce_l0_impl<bf16, 0>(ctx, cmd_list, in.ptr<bf16>(), out.ptr<bf16>(), outer, reduce_len, inner, "bf16", "sum", scratch);
+        case ReduceOp::Mean: return append_reduce_l0_impl<bf16, 1>(ctx, cmd_list, in.ptr<bf16>(), out.ptr<bf16>(), outer, reduce_len, inner, "bf16", "mean", scratch);
+        case ReduceOp::Max:  return append_reduce_l0_impl<bf16, 2>(ctx, cmd_list, in.ptr<bf16>(), out.ptr<bf16>(), outer, reduce_len, inner, "bf16", "max", scratch);
+        case ReduceOp::Min:  return append_reduce_l0_impl<bf16, 3>(ctx, cmd_list, in.ptr<bf16>(), out.ptr<bf16>(), outer, reduce_len, inner, "bf16", "min", scratch);
     }
     throw AurexException("append_reduce_bf16_l0: unknown ReduceOp");
 }

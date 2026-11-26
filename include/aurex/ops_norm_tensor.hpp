@@ -95,9 +95,14 @@ std::string append_groupnorm_f32_l0(Context& ctx, ze_command_list_handle_t cmd_l
 std::string append_softmax_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                    const TensorView& x, const TensorView& out);
 
+// Returns required temporary F32 scratch bytes for append_reduce_bf16_l0 (0 if none needed).
+size_t reduce_bf16_scratch_bytes(const TensorView& in, const TensorView& out,
+                                 int axis, ReduceOp op);
+
 std::string append_reduce_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& in, const TensorView& out,
-                                  int axis, ReduceOp op);
+                                  int axis, ReduceOp op,
+                                  void* scratch = nullptr);
 
 std::string append_reduce_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                  const TensorView& in, const TensorView& out,

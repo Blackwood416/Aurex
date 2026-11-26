@@ -6,8 +6,19 @@
 namespace aurex {
 
 namespace {
-inline size_t align_up(size_t value, size_t align) noexcept {
+inline bool is_power_of_two(size_t v) noexcept {
+    return v > 0 && (v & (v - 1)) == 0;
+}
+
+inline size_t align_up_checked(size_t value, size_t align, const char* what) {
+    if (align == 0) align = 1;
+    if (!is_power_of_two(align)) {
+        throw AurexException(std::string(what) + ": alignment must be a power of two");
+    }
     if (align <= 1) return value;
+    if (value > SIZE_MAX - (align - 1)) {
+        throw AurexException(std::string(what) + ": alignment rounding overflow");
+    }
     return (value + align - 1) & ~(align - 1);
 }
 } // namespace
@@ -15,13 +26,15 @@ inline size_t align_up(size_t value, size_t align) noexcept {
 // --- DeviceArena ---
 
 DeviceArena::DeviceArena(Context& ctx, size_t capacity_bytes, size_t alignment)
-    : ze_ctx_(ctx.ze_context()), capacity_(align_up(capacity_bytes, alignment)) {
+    : ze_ctx_(ctx.ze_context()),
+      capacity_(align_up_checked(capacity_bytes, alignment, "DeviceArena")),
+      base_alignment_(alignment == 0 ? 1 : alignment) {
     if (capacity_ == 0) {
         throw AurexException("DeviceArena capacity must be positive");
     }
     ze_device_mem_alloc_desc_t desc{
         ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
-    ze_check(zeMemAllocDevice(ze_ctx_, &desc, capacity_, alignment,
+    ze_check(zeMemAllocDevice(ze_ctx_, &desc, capacity_, base_alignment_,
                               ctx.ze_device(), &base_),
              "zeMemAllocDevice(DeviceArena)");
 }
@@ -34,7 +47,19 @@ DeviceArena::~DeviceArena() {
 }
 
 void* DeviceArena::allocate(size_t bytes, size_t align) {
-    const size_t aligned_off = align_up(offset_, align);
+    const size_t eff_align = (align == 0) ? 1 : align;
+    if (!is_power_of_two(eff_align)) {
+        throw AurexException("DeviceArena::allocate alignment must be a power of two");
+    }
+    if (eff_align > base_alignment_) {
+        throw AurexException("DeviceArena::allocate requested alignment (" +
+                             std::to_string(eff_align) + ") exceeds arena base alignment (" +
+                             std::to_string(base_alignment_) + ")");
+    }
+    const size_t aligned_off = align_up_checked(offset_, eff_align, "DeviceArena::allocate");
+    if (bytes > SIZE_MAX - aligned_off) {
+        throw AurexException("DeviceArena::allocate size overflow");
+    }
     const size_t next_off = aligned_off + bytes;
     if (next_off > capacity_) {
         throw AurexException("DeviceArena out of capacity (requested " +

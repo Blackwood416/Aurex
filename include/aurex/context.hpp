@@ -40,6 +40,10 @@ class KernelRegistry;
 class Tier3FusionCompiler;
 
 // Native Level Zero + SYCL execution context tailored for Intel Arc (DG2).
+// Threading & lifetime contract:
+// - Single-threaded graph construction, compilation, and submission per Context.
+// - All ExecutableGraph, DeviceArena, and external USM buffers bound to a Context
+//   must be destroyed (or no longer executed) before ~Context().
 // - Owns a SYCL in-order compute queue (for eager ESIMD/SYCL dispatch and kernel bundles).
 // - Owns a native Level Zero Regular Command Queue on compute_ordinal (ordinal 0)
 //   for zero-tax Regular Command List replay (0.484 us/edge hardware gap).
@@ -93,8 +97,9 @@ public:
     Tier3FusionCompiler& tier3_compiler();
     void dump_kernel_diagnostics() const;
 
-    // Reusable device scratch buffer (256-byte aligned, grows lazily, freed in ~Context).
-    // Safe on A770's serialized single-CCS compute queue.
+    // Reusable device scratch buffer (256-byte aligned, grows lazily).
+    // Previous allocations are retained until ~Context() so any pre-recorded L0 command list
+    // referencing an earlier pointer stays valid for the lifetime of the Context.
     void* scratch_buffer(size_t bytes);
 
 private:
@@ -110,6 +115,7 @@ private:
     std::unique_ptr<Tier3FusionCompiler> tier3_compiler_;
     void* scratch_ptr_ = nullptr;
     size_t scratch_bytes_ = 0;
+    std::vector<void*> retired_scratch_ptrs_;
 };
 
 } // namespace aurex
