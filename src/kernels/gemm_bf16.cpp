@@ -2179,7 +2179,7 @@ void gemm_bf16(Context& ctx, const TensorView& A, const TensorView& B,
     const bool grf256_elig =
         (B.layout == BLayout::RowMajor) &&
         ((M == 64 && N % 64 == 0 && K % 64 == 0) ||
-         (((M >= 128 && M % 128 == 0) || M >= 192) && N >= 128 && N % 128 == 0 && K % 32 == 0));
+         (((M >= 128 && M % 128 == 0) || M >= 192) && N >= 128 && N % 32 == 0 && K % 32 == 0));
     // Use split-barrier multi-resident GRF=256 path (2 WGs/DSS = 64/64 HW threads!) for:
     //   1) M=64 K%64==0 narrow-M (64x4096x4096), odd-M>=192 (300x2560x1024), and non-192-aligned LLM shapes
     //   2) Wide grids (M >= 2048 or M*N >= 1024*3072)
@@ -2281,7 +2281,7 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     const bool grf256_elig =
         (B.layout == BLayout::RowMajor) &&
         ((M == 64 && N % 64 == 0 && K % 64 == 0) ||
-         (((M >= 128 && M % 128 == 0) || M >= 192) && N >= 128 && N % 128 == 0 && K % 32 == 0));
+         (((M >= 128 && M % 128 == 0) || M >= 192) && N >= 128 && N % 32 == 0 && K % 32 == 0));
     const bool prefer_grf256 = grf256_elig && (!aligned_fast || M >= 2048 || (M * N >= 1024LL * 3072LL));
 
     if (B.layout == BLayout::Btile192) {

@@ -38,6 +38,24 @@ void grouped_gemm_bf16(Context& ctx,
                        bool trans_b = true,
                        const TensorView* bias = nullptr);
 
+// Horizontal-fused MoE Grouped SwiGLU GEMM BF16:
+//   For each expert e in [0, num_experts):
+//     Gate = A_e @ W_gate_e^T, Up = A_e @ W_up_e^T   (trans_b = true; W_e is [2*I, K])
+//     Out_e[r, c] = SiLU(Gate[r, c]) * Up[r, c]      (fused in GRF, zero intermediate DRAM traffic)
+//
+// Tensor layouts:
+//   A       : [total_tokens, K] DType::BF16
+//   W       : [num_experts, 2*I, K] DType::BF16 if trans_b == true (rows [0..I-1]=gate, [I..2I-1]=up)
+//             [num_experts, K, 2*I] DType::BF16 if trans_b == false (cols [0..I-1]=gate, [I..2I-1]=up)
+//   offsets : [num_experts + 1] DType::I32 on device
+//   Out     : [total_tokens, I] DType::BF16
+void grouped_swiglu_gemm_bf16(Context& ctx,
+                              const TensorView& A,
+                              const TensorView& W,
+                              const TensorView& offsets,
+                              const TensorView& Out,
+                              bool trans_b = true);
+
 // --- 2. Host Quantization Helpers for W8A16 Grouped Quantization ---
 
 // Symmetric per-group INT8 quantization of row-major weights W[N, K]:

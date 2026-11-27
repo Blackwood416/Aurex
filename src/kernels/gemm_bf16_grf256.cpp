@@ -1238,8 +1238,10 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x128_sb16k_body(
     const size_t n_stride = static_cast<size_t>(N);
     const size_t b_k_step = static_cast<size_t>(kBK32) * n_stride;
     const int a_row0 = bm * kBM_ + tid * 4;
+    const int b_col0 = bn * kBN_ + b_half * 64;
+    const int b_rem = N - b_col0;
     const uint16_t* ap = reinterpret_cast<const uint16_t*>(A) + static_cast<size_t>(a_row0) * k_stride;
-    const uint16_t* bp = reinterpret_cast<const uint16_t*>(B) + static_cast<size_t>(2 * b_i) * n_stride + bn * kBN_ + b_half * 64;
+    const uint16_t* bp = reinterpret_cast<const uint16_t*>(B) + static_cast<size_t>(2 * b_i) * n_stride + b_col0;
 
     constexpr esimd::properties props64{
         esimd::alignment<64>,
@@ -1263,14 +1265,26 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x128_sb16k_body(
                     a_reg[r] = 0;
                 }
             }
+            if (b_rem >= 64) {
+                b_lo64 = esimd::block_load<uint16_t, 64>(bp, props64);
+                b_hi64 = esimd::block_load<uint16_t, 64>(bp + n_stride, props64);
+            } else if (b_rem >= 32) {
+                b_lo64 = 0;
+                b_hi64 = 0;
+                b_lo64.template select<32, 1>(0) = esimd::block_load<uint16_t, 32>(bp, props64);
+                b_hi64.template select<32, 1>(0) = esimd::block_load<uint16_t, 32>(bp + n_stride, props64);
+            } else {
+                b_lo64 = 0;
+                b_hi64 = 0;
+            }
         } else {
             a_reg[0] = esimd::block_load<uint16_t, 32>(ap, props64);
             a_reg[1] = esimd::block_load<uint16_t, 32>(ap + k_stride, props64);
             a_reg[2] = esimd::block_load<uint16_t, 32>(ap + 2 * k_stride, props64);
             a_reg[3] = esimd::block_load<uint16_t, 32>(ap + 3 * k_stride, props64);
+            b_lo64 = esimd::block_load<uint16_t, 64>(bp, props128);
+            b_hi64 = esimd::block_load<uint16_t, 64>(bp + n_stride, props128);
         }
-        b_lo64 = esimd::block_load<uint16_t, 64>(bp, props128);
-        b_hi64 = esimd::block_load<uint16_t, 64>(bp + n_stride, props128);
         ap += kBK32;
         bp += b_k_step;
     };
@@ -1387,6 +1401,9 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x128_sb16k_body(
 
     const int m_base = bm * kBM_ + tid_m * 16;
     const int n_base = bn * kBN_ + tid_n * 32;
+    if constexpr (GuardM) {
+        if (n_base >= N) return;
+    }
     esimd_simd<float, 16> bias0(0.0f), bias1(0.0f);
     if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU ||
                   Epi == EpilogueKind::BiasResidualAdd) {
@@ -1929,7 +1946,7 @@ void launch_mode_eager(Context& ctx, const TensorView& A, const TensorView& B,
         }
     } else {
         const int grid_m = (M + 127) / 128;
-        const int grid_n = N / 128;
+        const int grid_n = (N + 127) / 128;
         const int swz = choose_swizzle_128x128(grid_m, grid_n);
         auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kWG_), sycl::range<1>(kWG_));
         if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
@@ -2225,7 +2242,7 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
         }
     } else {
         const int grid_m = (M + 127) / 128;
-        const int grid_n = N / 128;
+        const int grid_n = (N + 127) / 128;
         wgs = static_cast<uint32_t>(grid_m * grid_n);
         const int swz = choose_swizzle_128x128(grid_m, grid_n);
         const std::string key = "bf16_gemm_grf256_sb16k_128x128g_e" + std::to_string(static_cast<int>(Epi));

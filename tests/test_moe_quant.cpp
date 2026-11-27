@@ -642,6 +642,141 @@ void test_gemm_w8a8(Context& ctx) {
     std::printf("  [PASS] Test 4 (%zu W8A8 GEMM cases: Eager & L0 0 errors)\n", cases.size());
 }
 
+void test_grouped_swiglu_and_n32_gemm(Context& ctx) {
+    std::printf("[Test 5] grouped_swiglu_gemm_bf16 + gemv_w8a16 rows=3 + N%%32==0 GRF256 GEMM...\n");
+    DeviceArena arena(ctx, 128 * 1024 * 1024);
+
+    // 5a: grouped_swiglu_gemm_bf16 (aligned Qwen4Exp shape M=192, I=640, K=256 + odd I=100, K=70 + trans_b=false)
+    struct SwigluCase { const char* name; std::vector<int> counts; int I, K; bool trans_b; };
+    const std::vector<SwigluCase> scases = {
+        {"q4e_m192_i640_k256_nt", {192, 192, 192, 192}, 640, 256, true},
+        {"q4e_m64_i640_k128_nt",  {64, 0, 64, 192},    640, 128, true},
+        {"nn_m128_i128_k128",     {128, 64},           128, 128, false},
+        {"odd_i100_k70_nt",       {13, 0, 71, 5},      100,  70, true},
+        {"odd_i73_k50_nn",        {17, 65},             73,  50, false},
+    };
+    for (const auto& tc : scases) {
+        arena.reset();
+        const int E = static_cast<int>(tc.counts.size());
+        std::vector<int32_t> hOff(E + 1, 0);
+        for (int e = 0; e < E; ++e) hOff[e + 1] = hOff[e] + tc.counts[e];
+        const int T = hOff[E];
+        std::vector<bf16> hA(static_cast<size_t>(T) * tc.K);
+        std::vector<bf16> hW(static_cast<size_t>(E) * 2 * tc.I * tc.K);
+        fill_bf16(hA, 3100 + T);
+        fill_bf16(hW, 3200 + tc.I);
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), T, tc.K, DType::BF16);
+        auto dW = TensorView::make_3d(arena.allocate(hW.size() * 2), E,
+                                      tc.trans_b ? 2 * tc.I : tc.K,
+                                      tc.trans_b ? tc.K : 2 * tc.I, DType::BF16);
+        auto dOff = TensorView::make_1d(arena.allocate(hOff.size() * 4), E + 1, DType::I32);
+        auto dOut = TensorView::make_2d(arena.allocate(static_cast<size_t>(T) * tc.I * 2), T, tc.I, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dOff.data, hOff.data(), dOff.nbytes());
+        grouped_swiglu_gemm_bf16(ctx, dA, dW, dOff, dOut, tc.trans_b);
+        ctx.sycl_queue().wait_and_throw();
+        std::vector<bf16> hOut(static_cast<size_t>(T) * tc.I);
+        ctx.copy_sync(hOut.data(), dOut.data, dOut.nbytes());
+        int errs = 0;
+        for (int e = 0; e < E; ++e) {
+            const bf16* we = hW.data() + static_cast<size_t>(e) * 2 * tc.I * tc.K;
+            for (int r = hOff[e]; r < hOff[e + 1]; ++r) {
+                for (int c = 0; c < tc.I; ++c) {
+                    float g = 0.0f, u = 0.0f;
+                    for (int k = 0; k < tc.K; ++k) {
+                        const float av = static_cast<float>(hA[static_cast<size_t>(r) * tc.K + k]);
+                        const float wg = tc.trans_b
+                            ? static_cast<float>(we[static_cast<size_t>(c) * tc.K + k])
+                            : static_cast<float>(we[static_cast<size_t>(k) * (2 * tc.I) + c]);
+                        const float wu = tc.trans_b
+                            ? static_cast<float>(we[static_cast<size_t>(tc.I + c) * tc.K + k])
+                            : static_cast<float>(we[static_cast<size_t>(k) * (2 * tc.I) + tc.I + c]);
+                        g += av * wg;
+                        u += av * wu;
+                    }
+                    const float ref = (g / (1.0f + std::exp(-g))) * u;
+                    const float got = static_cast<float>(hOut[static_cast<size_t>(r) * tc.I + c]);
+                    const float tol = 3e-2f + 3e-2f * std::abs(ref);
+                    if (!(std::abs(got - ref) <= tol) || std::isnan(got)) ++errs;
+                }
+            }
+        }
+        if (errs != 0) std::fprintf(stderr, "  grouped_swiglu FAIL [%s]: errs=%d\n", tc.name, errs);
+        check_true(errs == 0, "grouped_swiglu_gemm_bf16 0 errors");
+    }
+
+    // 5b: gemv_w8a16_bf16 rows=3 (fast ESIMD + L0)
+    {
+        arena.reset();
+        const int rows = 3, N = 1024, K = 256, gs = 64, ng = K / gs;
+        std::vector<float> hWf(static_cast<size_t>(N) * K);
+        std::vector<bf16> hX(static_cast<size_t>(rows) * K);
+        fill_f32(hWf, 4444, -0.5f, 0.5f);
+        fill_bf16(hX, 5555);
+        std::vector<int8_t> hWq;
+        std::vector<float> hSc;
+        quantize_int8_sym_group_host(hWf.data(), N, K, gs, hWq, hSc);
+        auto dW = TensorView::make_2d(arena.allocate(hWq.size()), N, K, DType::I8);
+        auto dSc = TensorView::make_2d(arena.allocate(hSc.size() * 4), N, ng, DType::F32);
+        auto dX = TensorView::make_2d(arena.allocate(hX.size() * 2), rows, K, DType::BF16);
+        auto dY = TensorView::make_2d(arena.allocate(static_cast<size_t>(rows) * N * 2), rows, N, DType::BF16);
+        ctx.copy_sync(dW.data, hWq.data(), dW.nbytes());
+        ctx.copy_sync(dSc.data, hSc.data(), dSc.nbytes());
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+        gemv_w8a16_bf16(ctx, dW, dSc, dX, dY, gs);
+        ctx.sycl_queue().wait_and_throw();
+        std::vector<bf16> hY(static_cast<size_t>(rows) * N);
+        ctx.copy_sync(hY.data(), dY.data, dY.nbytes());
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    const float w = static_cast<float>(hWq[static_cast<size_t>(n) * K + k]) *
+                                    hSc[static_cast<size_t>(n) * ng + k / gs];
+                    acc += static_cast<float>(hX[static_cast<size_t>(r) * K + k]) * w;
+                }
+                const float got = static_cast<float>(hY[static_cast<size_t>(r) * N + n]);
+                if (!(std::abs(got - acc) <= 4e-2f + 2.5e-2f * std::abs(acc)) || std::isnan(got)) ++errs;
+            }
+        }
+        check_true(errs == 0, "gemv_w8a16 rows=3 0 errors");
+    }
+
+    // 5c: gemm_bf16 N%32==0 && N%128!=0 (Qwen4Exp linear_all_dim style N=352, M=300, K=128)
+    {
+        arena.reset();
+        const int M = 300, N = 352, K = 128;
+        std::vector<bf16> hA(static_cast<size_t>(M) * K), hB(static_cast<size_t>(K) * N);
+        fill_bf16(hA, 7777);
+        fill_bf16(hB, 8888);
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), M, K, DType::BF16);
+        auto dB = TensorView::make_2d(arena.allocate(hB.size() * 2), K, N, DType::BF16);
+        auto dC = TensorView::make_2d(arena.allocate(static_cast<size_t>(M) * N * 2), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        gemm_bf16(ctx, dA, dB, dC);
+        ctx.sycl_queue().wait_and_throw();
+        std::vector<bf16> hC(static_cast<size_t>(M) * N);
+        ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+        int errs = 0;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<float>(hA[static_cast<size_t>(m) * K + k]) *
+                           static_cast<float>(hB[static_cast<size_t>(k) * N + n]);
+                }
+                const float got = static_cast<float>(hC[static_cast<size_t>(m) * N + n]);
+                if (!(std::abs(got - acc) <= 3e-2f + 2.5e-2f * std::abs(acc)) || std::isnan(got)) ++errs;
+            }
+        }
+        check_true(errs == 0, "gemm_bf16 N%32==0 GRF256 0 errors");
+    }
+    std::printf("  [PASS] Test 5 (grouped_swiglu + w8a16 rows=3 + N%%32==0 GRF256: 0 errors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -657,6 +792,7 @@ int main() {
         test_gemv_w8a16(ctx);
         test_gemm_w8a16(ctx);
         test_gemm_w8a8(ctx);
+        test_grouped_swiglu_and_n32_gemm(ctx);
 
         std::printf("\n=== Kernel Hardware Diagnostics ===\n");
         ctx.dump_kernel_diagnostics();
