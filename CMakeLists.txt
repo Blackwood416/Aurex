@@ -104,8 +104,12 @@ set(AUREX_SYCL_BACKEND_OPTS
 
 if(AUREX_SYCL_AOT_DG2)
     set(AUREX_SYCL_TARGET_OPTS -fsycl-targets=spir64_gen)
+    # icx-cl's spir64_gen AOT pipeline does not forward per-kernel grf_size<256>
+    # properties to ocloc, causing ESIMD dpasw GEMM kernels to fall back to 128 GRF
+    # with 4-5 KB scratch spills. Auto-large-GRF restores 256 GRF for XMX GEMMs
+    # while keeping 128 GRF (8 threads/EU) for bandwidth-bound streaming kernels.
     set(AUREX_SYCL_XS_ARG
-        "SHELL:-Xs \"-device dg2 -options \\\"${AUREX_SYCL_BACKEND_OPTS}\\\"\"")
+        "SHELL:-Xs \"-device dg2 -options \\\"-ze-intel-enable-auto-large-GRF-mode ${AUREX_SYCL_BACKEND_OPTS}\\\"\"")
 else()
     set(AUREX_SYCL_TARGET_OPTS)
     set(AUREX_SYCL_XS_ARG
