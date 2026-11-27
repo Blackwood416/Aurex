@@ -3,6 +3,7 @@
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/oneapi/group_local_memory.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +40,8 @@ inline constexpr float kDevNf4Map[16] = {
 // --- 4-bit Weight-Only GEMV (NF4 & Symmetric INT4) ---
 // Y[rows, N] = X[rows, K] @ dequant(W_packed[N, K/2], scales[N, K/group_size])^T
 // High nibble = even index (2*i), low nibble = odd index (2*i+1), exact Aila Bnb4BitLinear layout.
-// SG=16, WG=256 (16 output rows per WG). Processes 8 nibbles (4 packed bytes = uint32_t) per step!
+// SG=16, WG=256 (16 output rows per WG). Keeps NF4 LUT in SLM (group_local_memory_for_overwrite,
+// zero extra L0 ABI args) and uses uint32_t packed loads + next-stride prefetch for full A770 BW.
 template <QuantKind Kind, int StaticRows>
 struct Gemv4BitKernel {
     const uint8_t* W_packed;
@@ -52,7 +54,17 @@ struct Gemv4BitKernel {
     int rows;
 
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto grp = it.get_group();
         auto sg = it.get_sub_group();
+        auto lut_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
+        float* lut = &((*lut_ptr)[0]);
+
+        const int lid = static_cast<int>(it.get_local_id(0));
+        if constexpr (Kind == QuantKind::NF4) {
+            if (lid < 16) lut[lid] = kDevNf4Map[lid];
+            sycl::group_barrier(grp);
+        }
+
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int n = static_cast<int>(it.get_group(0)) * 16 + sg_id;
@@ -60,12 +72,13 @@ struct Gemv4BitKernel {
 
         const int half_k = K / 2;
         const int num_groups = (K + group_size - 1) / group_size;
+        const bool gs64 = (group_size == 64);
         const uint8_t* w_row = W_packed + static_cast<size_t>(n) * half_k;
         const float* s_row = scales + static_cast<size_t>(n) * num_groups;
 
         auto decode_nibble = [&](uint32_t code, float sc) -> float {
             if constexpr (Kind == QuantKind::NF4) {
-                return static_cast<float>(bf16(kDevNf4Map[code] * sc));
+                return static_cast<float>(bf16(lut[code] * sc));
             } else {
                 const float q = static_cast<float>(static_cast<int>(code) - 8);
                 return static_cast<float>(bf16(q * sc));
@@ -82,23 +95,31 @@ struct Gemv4BitKernel {
                 const int nchunks = K / 8;
                 const auto* w32 = reinterpret_cast<const uint32_t*>(w_row);
                 for (int c = lane; c < nchunks; c += 16) {
+                    if (c + 16 < nchunks) {
+                        sycl::ext::oneapi::experimental::prefetch(w32 + c + 16);
+                    }
                     const uint32_t pack = w32[c];
                     const int k0 = c * 8;
-                    const float sc = s_row[k0 / group_size];
-                    float w8[8];
+                    const float sc = s_row[gs64 ? (k0 >> 6) : (k0 / group_size)];
+                    sycl::vec<bf16, 8> xv_arr[StaticRows];
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        xv_arr[r] = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                            X + static_cast<size_t>(r) * K + k0);
+                    }
 #pragma unroll
                     for (int b = 0; b < 4; ++b) {
                         const uint32_t byte_v = (pack >> (b * 8)) & 0xFFu;
-                        w8[2 * b + 0] = decode_nibble((byte_v >> 4) & 0xFu, sc);
-                        w8[2 * b + 1] = decode_nibble(byte_v & 0xFu, sc);
-                    }
+                        const float w_hi = decode_nibble((byte_v >> 4) & 0xFu, sc);
 #pragma unroll
-                    for (int r = 0; r < StaticRows; ++r) {
-                        const auto* xv =
-                            reinterpret_cast<const sycl::vec<bf16, 8>*>(X + static_cast<size_t>(r) * K);
-                        const sycl::vec<float, 8> xf = xv[c].template convert<float>();
+                        for (int r = 0; r < StaticRows; ++r) {
+                            acc[r] = sycl::fma(static_cast<float>(xv_arr[r][2 * b]), w_hi, acc[r]);
+                        }
+                        const float w_lo = decode_nibble(byte_v & 0xFu, sc);
 #pragma unroll
-                        for (int i = 0; i < 8; ++i) acc[r] = sycl::fma(w8[i], xf[i], acc[r]);
+                        for (int r = 0; r < StaticRows; ++r) {
+                            acc[r] = sycl::fma(static_cast<float>(xv_arr[r][2 * b + 1]), w_lo, acc[r]);
+                        }
                     }
                 }
             } else {
@@ -110,8 +131,8 @@ struct Gemv4BitKernel {
 #pragma unroll
                     for (int r = 0; r < StaticRows; ++r) {
                         const bf16* xr = X + static_cast<size_t>(r) * K;
-                        acc[r] = sycl::fma(w0, static_cast<float>(xr[k0]), acc[r]);
-                        acc[r] = sycl::fma(w1, static_cast<float>(xr[k0 + 1]), acc[r]);
+                        acc[r] = sycl::fma(static_cast<float>(xr[k0]), w0, acc[r]);
+                        acc[r] = sycl::fma(static_cast<float>(xr[k0 + 1]), w1, acc[r]);
                     }
                 }
             }
@@ -132,8 +153,8 @@ struct Gemv4BitKernel {
                     const int k0 = byte_idx * 2;
                     const float w0 = decode_nibble((byte_v >> 4) & 0xFu, s_row[k0 / group_size]);
                     const float w1 = decode_nibble(byte_v & 0xFu, s_row[(k0 + 1) / group_size]);
-                    acc = sycl::fma(w0, static_cast<float>(xr[k0]), acc);
-                    acc = sycl::fma(w1, static_cast<float>(xr[k0 + 1]), acc);
+                    acc = sycl::fma(static_cast<float>(xr[k0]), w0, acc);
+                    acc = sycl::fma(static_cast<float>(xr[k0 + 1]), w1, acc);
                 }
                 const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>{});
                 if (lane == 0) Y[static_cast<size_t>(r) * N + n] = bf16(sum);
@@ -142,7 +163,7 @@ struct Gemv4BitKernel {
     }
 };
 
-// Variant accepting custom 16-entry NF4 quant_map buffer from device memory.
+// Variant accepting custom 16-entry NF4 quant_map buffer from device memory (staged in SLM).
 template <int StaticRows>
 struct GemvNf4CustomMapKernel {
     const uint8_t* W_packed;
@@ -156,35 +177,100 @@ struct GemvNf4CustomMapKernel {
     int rows;
 
     [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto grp = it.get_group();
         auto sg = it.get_sub_group();
+        auto lut_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
+        float* lut = &((*lut_ptr)[0]);
+
+        const int lid = static_cast<int>(it.get_local_id(0));
+        if (lid < 16) lut[lid] = qmap[lid];
+        sycl::group_barrier(grp);
+
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int n = static_cast<int>(it.get_group(0)) * 16 + sg_id;
         if (n >= N) return;
 
-        float lut[16];
-#pragma unroll
-        for (int i = 0; i < 16; ++i) lut[i] = qmap[i];
-
         const int half_k = K / 2;
         const int num_groups = (K + group_size - 1) / group_size;
+        const bool gs64 = (group_size == 64);
         const uint8_t* w_row = W_packed + static_cast<size_t>(n) * half_k;
         const float* s_row = scales + static_cast<size_t>(n) * num_groups;
 
-        const int active_rows = (StaticRows > 0) ? ((rows > 0) ? StaticRows : 0) : rows;
-        for (int r = 0; r < active_rows; ++r) {
-            const bf16* xr = X + static_cast<size_t>(r) * K;
-            float acc = 0.0f;
-            for (int byte_idx = lane; byte_idx < half_k; byte_idx += 16) {
-                const uint32_t byte_v = w_row[byte_idx];
-                const int k0 = byte_idx * 2;
-                const float w0 = static_cast<float>(bf16(lut[(byte_v >> 4) & 0xFu] * s_row[k0 / group_size]));
-                const float w1 = static_cast<float>(bf16(lut[byte_v & 0xFu] * s_row[(k0 + 1) / group_size]));
-                acc = sycl::fma(w0, static_cast<float>(xr[k0]), acc);
-                acc = sycl::fma(w1, static_cast<float>(xr[k0 + 1]), acc);
+        if constexpr (StaticRows > 0) {
+            const int active_rows = (rows > 0) ? StaticRows : 0;
+            float acc[StaticRows];
+#pragma unroll
+            for (int r = 0; r < StaticRows; ++r) acc[r] = 0.0f;
+
+            if ((K & 7) == 0 && (group_size & 7) == 0) {
+                const int nchunks = K / 8;
+                const auto* w32 = reinterpret_cast<const uint32_t*>(w_row);
+                for (int c = lane; c < nchunks; c += 16) {
+                    if (c + 16 < nchunks) {
+                        sycl::ext::oneapi::experimental::prefetch(w32 + c + 16);
+                    }
+                    const uint32_t pack = w32[c];
+                    const int k0 = c * 8;
+                    const float sc = s_row[gs64 ? (k0 >> 6) : (k0 / group_size)];
+                    sycl::vec<bf16, 8> xv_arr[StaticRows];
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        xv_arr[r] = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                            X + static_cast<size_t>(r) * K + k0);
+                    }
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        const uint32_t byte_v = (pack >> (b * 8)) & 0xFFu;
+                        const float w_hi = static_cast<float>(bf16(lut[(byte_v >> 4) & 0xFu] * sc));
+#pragma unroll
+                        for (int r = 0; r < StaticRows; ++r) {
+                            acc[r] = sycl::fma(static_cast<float>(xv_arr[r][2 * b]), w_hi, acc[r]);
+                        }
+                        const float w_lo = static_cast<float>(bf16(lut[byte_v & 0xFu] * sc));
+#pragma unroll
+                        for (int r = 0; r < StaticRows; ++r) {
+                            acc[r] = sycl::fma(static_cast<float>(xv_arr[r][2 * b + 1]), w_lo, acc[r]);
+                        }
+                    }
+                }
+            } else {
+                for (int byte_idx = lane; byte_idx < half_k; byte_idx += 16) {
+                    const uint32_t byte_v = w_row[byte_idx];
+                    const int k0 = byte_idx * 2;
+                    const float w0 = static_cast<float>(bf16(lut[(byte_v >> 4) & 0xFu] * s_row[k0 / group_size]));
+                    const float w1 = static_cast<float>(bf16(lut[byte_v & 0xFu] * s_row[(k0 + 1) / group_size]));
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        const bf16* xr = X + static_cast<size_t>(r) * K;
+                        acc[r] = sycl::fma(static_cast<float>(xr[k0]), w0, acc[r]);
+                        acc[r] = sycl::fma(static_cast<float>(xr[k0 + 1]), w1, acc[r]);
+                    }
+                }
             }
-            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>{});
-            if (lane == 0) Y[static_cast<size_t>(r) * N + n] = bf16(sum);
+
+#pragma unroll
+            for (int r = 0; r < StaticRows; ++r) {
+                const float sum = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>{});
+                if (lane == 0 && r < active_rows) {
+                    Y[static_cast<size_t>(r) * N + n] = bf16(sum);
+                }
+            }
+        } else {
+            for (int r = 0; r < rows; ++r) {
+                const bf16* xr = X + static_cast<size_t>(r) * K;
+                float acc = 0.0f;
+                for (int byte_idx = lane; byte_idx < half_k; byte_idx += 16) {
+                    const uint32_t byte_v = w_row[byte_idx];
+                    const int k0 = byte_idx * 2;
+                    const float w0 = static_cast<float>(bf16(lut[(byte_v >> 4) & 0xFu] * s_row[k0 / group_size]));
+                    const float w1 = static_cast<float>(bf16(lut[byte_v & 0xFu] * s_row[(k0 + 1) / group_size]));
+                    acc = sycl::fma(static_cast<float>(xr[k0]), w0, acc);
+                    acc = sycl::fma(static_cast<float>(xr[k0 + 1]), w1, acc);
+                }
+                const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>{});
+                if (lane == 0) Y[static_cast<size_t>(r) * N + n] = bf16(sum);
+            }
         }
     }
 };
@@ -876,10 +962,32 @@ void gemv_nf4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& a
     auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg));
 
     if (quant_map && quant_map->valid()) {
-        ctx.sycl_queue().parallel_for(
-            ndr, GemvNf4CustomMapKernel<0>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
-                                           quant_map->ptr<float>(), x.ptr<bf16>(), y.ptr<bf16>(),
-                                           N, K, group_size, rows});
+        if (rows == 1) {
+            ctx.sycl_queue().parallel_for(
+                ndr, GemvNf4CustomMapKernel<1>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
+                                               quant_map->ptr<float>(), x.ptr<bf16>(), y.ptr<bf16>(),
+                                               N, K, group_size, 1});
+        } else if (rows == 2) {
+            ctx.sycl_queue().parallel_for(
+                ndr, GemvNf4CustomMapKernel<2>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
+                                               quant_map->ptr<float>(), x.ptr<bf16>(), y.ptr<bf16>(),
+                                               N, K, group_size, 2});
+        } else if (rows == 3) {
+            ctx.sycl_queue().parallel_for(
+                ndr, GemvNf4CustomMapKernel<3>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
+                                               quant_map->ptr<float>(), x.ptr<bf16>(), y.ptr<bf16>(),
+                                               N, K, group_size, 3});
+        } else if (rows == 4) {
+            ctx.sycl_queue().parallel_for(
+                ndr, GemvNf4CustomMapKernel<4>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
+                                               quant_map->ptr<float>(), x.ptr<bf16>(), y.ptr<bf16>(),
+                                               N, K, group_size, 4});
+        } else {
+            ctx.sycl_queue().parallel_for(
+                ndr, GemvNf4CustomMapKernel<0>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
+                                               quant_map->ptr<float>(), x.ptr<bf16>(), y.ptr<bf16>(),
+                                               N, K, group_size, rows});
+        }
         return;
     }
     if (rows == 1) {
@@ -890,6 +998,10 @@ void gemv_nf4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& a
         ctx.sycl_queue().parallel_for(
             ndr, Gemv4BitKernel<QuantKind::NF4, 2>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
                                                    x.ptr<bf16>(), y.ptr<bf16>(), N, K, group_size, 2});
+    } else if (rows == 3) {
+        ctx.sycl_queue().parallel_for(
+            ndr, Gemv4BitKernel<QuantKind::NF4, 3>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
+                                                   x.ptr<bf16>(), y.ptr<bf16>(), N, K, group_size, 3});
     } else if (rows == 4) {
         ctx.sycl_queue().parallel_for(
             ndr, Gemv4BitKernel<QuantKind::NF4, 4>{W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
@@ -1047,6 +1159,7 @@ std::string append_gemv_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_l
     }
     if (rows == 1) return append_gemv_4bit_impl<QuantKind::NF4, 1>(ctx, cmd_list, W_packed, absmax, x, y, group_size, 1);
     if (rows == 2) return append_gemv_4bit_impl<QuantKind::NF4, 2>(ctx, cmd_list, W_packed, absmax, x, y, group_size, 2);
+    if (rows == 3) return append_gemv_4bit_impl<QuantKind::NF4, 3>(ctx, cmd_list, W_packed, absmax, x, y, group_size, 3);
     if (rows == 4) return append_gemv_4bit_impl<QuantKind::NF4, 4>(ctx, cmd_list, W_packed, absmax, x, y, group_size, 4);
     return append_gemv_4bit_impl<QuantKind::NF4, 0>(ctx, cmd_list, W_packed, absmax, x, y, group_size, rows);
 }

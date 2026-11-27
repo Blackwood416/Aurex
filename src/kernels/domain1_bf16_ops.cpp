@@ -503,6 +503,9 @@ void gemv_bf16(Context& ctx, const TensorView& W_nk, const TensorView& x,
     } else if (rows == 2) {
         ctx.sycl_queue().parallel_for(
             ndr, GemvBf16Kernel<2>{W_nk.ptr<bf16>(), x.ptr<bf16>(), y.ptr<bf16>(), M, K, 2});
+    } else if (rows == 3) {
+        ctx.sycl_queue().parallel_for(
+            ndr, GemvBf16Kernel<3>{W_nk.ptr<bf16>(), x.ptr<bf16>(), y.ptr<bf16>(), M, K, 3});
     } else if (rows == 4) {
         ctx.sycl_queue().parallel_for(
             ndr, GemvBf16Kernel<4>{W_nk.ptr<bf16>(), x.ptr<bf16>(), y.ptr<bf16>(), M, K, 4});
@@ -677,6 +680,7 @@ std::string append_gemv_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
     if (rows == 1) return append_gemv_bf16_impl<1>(ctx, cmd_list, W_nk, x, y, 1);
     if (rows == 2) return append_gemv_bf16_impl<2>(ctx, cmd_list, W_nk, x, y, 2);
+    if (rows == 3) return append_gemv_bf16_impl<3>(ctx, cmd_list, W_nk, x, y, 3);
     if (rows == 4) return append_gemv_bf16_impl<4>(ctx, cmd_list, W_nk, x, y, 4);
     return append_gemv_bf16_impl<0>(ctx, cmd_list, W_nk, x, y, rows);
 }
