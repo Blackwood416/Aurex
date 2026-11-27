@@ -26,6 +26,13 @@ void gemm_f16(Context& ctx, const TensorView& A, const TensorView& B,
               const TensorView* bias = nullptr,
               const TensorView* residual = nullptr);
 
+// --- FP16 Batched GEMM (3D/4D; C.dtype may be DType::F16 or DType::F32) ---
+//   trans_b == false: C[..., M, N] = A[..., M, K] @ B[..., K, N]
+//   trans_b == true : C[..., M, N] = A[..., M, K] @ B[..., N, K]^T
+void bmm_f16(Context& ctx, const TensorView& A, const TensorView& B,
+             const TensorView& C, bool trans_b = false,
+             bool broadcast_b = false);
+
 // --- FP16 GEMV ---
 // Computes Y[rows, N] = X[rows, K] @ W[N, K]^T (W_nk is [N, K] row-major F16).
 // Supports 1D x[K]/y[N] (rows=1) or 2D X[rows, K]/Y[rows, N] (rows=1..4 static weight reuse).

@@ -93,6 +93,27 @@ Context::Context(const sycl::device& dev)
     init_level_zero();
 }
 
+Context::Context(const sycl::queue& external_queue,
+                 ExternalAllocFn scratch_alloc,
+                 ExternalFreeFn scratch_free,
+                 void* scratch_user_data)
+    : queue_(external_queue),
+      registry_(std::make_unique<detail::KernelRegistry>()),
+      ext_scratch_alloc_(scratch_alloc),
+      ext_scratch_free_(scratch_free),
+      ext_scratch_user_(scratch_user_data) {
+    if (queue_.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+        throw AurexException("Aurex requires the SYCL Level Zero backend");
+    }
+    if (!queue_.is_in_order()) {
+        throw AurexException("Aurex external sycl::queue wrapper requires an in-order queue");
+    }
+    if ((ext_scratch_alloc_ != nullptr) != (ext_scratch_free_ != nullptr)) {
+        throw AurexException("Aurex external scratch alloc and free hooks must both be provided");
+    }
+    init_level_zero();
+}
+
 Context::~Context() {
     try {
         sync_all();
@@ -100,17 +121,21 @@ Context::~Context() {
     }
     tier3_compiler_.reset();
     registry_.reset();
-    if (scratch_ptr_ && ze_ctx_) {
-        (void)zeMemFree(ze_ctx_, scratch_ptr_);
-        scratch_ptr_ = nullptr;
-        scratch_bytes_ = 0;
-    }
-    if (ze_ctx_) {
-        for (void* p : retired_scratch_ptrs_) {
-            if (p) (void)zeMemFree(ze_ctx_, p);
+    auto free_scratch_ptr = [this](void* p) {
+        if (!p) return;
+        if (ext_scratch_free_) {
+            ext_scratch_free_(p, ext_scratch_user_);
+        } else if (ze_ctx_) {
+            (void)zeMemFree(ze_ctx_, p);
         }
-        retired_scratch_ptrs_.clear();
+    };
+    free_scratch_ptr(scratch_ptr_);
+    scratch_ptr_ = nullptr;
+    scratch_bytes_ = 0;
+    for (void* p : retired_scratch_ptrs_) {
+        free_scratch_ptr(p);
     }
+    retired_scratch_ptrs_.clear();
     if (ze_copy_imm_) {
         (void)zeCommandListDestroy(ze_copy_imm_);
         ze_copy_imm_ = nullptr;
@@ -129,9 +154,16 @@ void* Context::scratch_buffer(size_t bytes) {
     sync_compute();
     const size_t alloc_bytes = (bytes + 255u) & ~size_t{255u};
     void* next_ptr = nullptr;
-    ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
-    ze_check(zeMemAllocDevice(ze_ctx_, &mdesc, alloc_bytes, 256, ze_dev_, &next_ptr),
-             "zeMemAllocDevice(Context::scratch_buffer)");
+    if (ext_scratch_alloc_) {
+        next_ptr = ext_scratch_alloc_(alloc_bytes, ext_scratch_user_);
+        if (!next_ptr) {
+            throw AurexException("External scratch allocator returned null");
+        }
+    } else {
+        ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+        ze_check(zeMemAllocDevice(ze_ctx_, &mdesc, alloc_bytes, 256, ze_dev_, &next_ptr),
+                 "zeMemAllocDevice(Context::scratch_buffer)");
+    }
     // Retain prior scratch chunk until ~Context() so pre-recorded L0 command lists stay valid.
     if (scratch_ptr_) {
         retired_scratch_ptrs_.push_back(scratch_ptr_);

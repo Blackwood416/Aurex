@@ -18,6 +18,7 @@ namespace aurex {
 namespace esimd = sycl::ext::intel::esimd;
 template <typename T, int N>
 using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
+using f16 = sycl::half;
 
 namespace {
 
@@ -186,12 +187,12 @@ SYCL_ESIMD_FUNCTION inline uint16_t esimd_lsc_load_scalar_u16(const uint16_t* pt
 //     < 64,  64, 8, 4>: WG=32, TM= 8, TN=16, SLM=16,384 B
 // =========================================================================
 
-template <int BM, int BN, int ThreadsM, int ThreadsN>
+template <typename T, int BM, int BN, int ThreadsM, int ThreadsN>
 struct Conv2dBf16ImGemm1x1Kernel {
-    const bf16* input;
-    const bf16* weight;
-    const bf16* bias;
-    bf16* output;
+    const T* input;
+    const T* weight;
+    const T* bias;
+    T* output;
     int N;
     int C_in;
     int C_out;
@@ -343,11 +344,11 @@ struct Conv2dBf16ImGemm1x1Kernel {
             for (int kstep = 0; kstep < kAKsteps; ++kstep) {
                 const int t0 = (kstep * kBNtiles + tid_n * 2 + 0) * kBOpBytes;
                 const int t1 = (kstep * kBNtiles + tid_n * 2 + 1) * kBOpBytes;
-                esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b_base + t0);
-                esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b_base + t1);
+                esimd_simd<T, 128> b0 = esimd::slm_block_load<T, 128>(b_base + t0);
+                esimd_simd<T, 128> b1 = esimd::slm_block_load<T, 128>(b_base + t1);
 #pragma unroll
                 for (int h = 0; h < kTmHalves; ++h) {
-                    esimd_simd<bf16, 64> a_half = esimd::slm_block_load<bf16, 64>(
+                    esimd_simd<T, 64> a_half = esimd::slm_block_load<T, 64>(
                         a_base + kstep * kAStepBytes + a_tid_off + h * 256);
                     acc[h][0] = esimd::xmx::dpasw<8, 8, float>(acc[h][0], b0, a_half);
                     acc[h][1] = esimd::xmx::dpasw<8, 8, float>(acc[h][1], b1, a_half);
@@ -398,14 +399,14 @@ struct Conv2dBf16ImGemm1x1Kernel {
                     row16.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
                     if (has_bias) {
                         const uint16_t b_raw = esimd_lsc_load_scalar_u16(bias_u16 + r);
-                        row16 += static_cast<float>(sycl::bit_cast<bf16>(b_raw));
+                        row16 += static_cast<float>(sycl::bit_cast<T>(b_raw));
                     }
                     esimd_apply_act<16>(row16, act_kind);
-                    esimd_simd<bf16, 16> out16 = esimd::convert<bf16>(row16);
+                    esimd_simd<T, 16> out16 = esimd::convert<T>(row16);
                     if (same_n16) {
                         const int64_t off = (static_cast<int64_t>(out_n0) * C_out + r) * HW + out_rem0;
                         if ((off & 1) == 0) {
-                            esimd::block_store<bf16, 16>(output + off, out16, kLscBlockStoreProps);
+                            esimd::block_store<T, 16>(output + off, out16, kLscBlockStoreProps);
                             continue;
                         }
                     }
@@ -425,12 +426,12 @@ struct Conv2dBf16ImGemm1x1Kernel {
 //   TM=16, TN=24 (12 dpasw / K=32), SLM <= 40,960 B <= 49,152 B.
 // =========================================================================
 
-template <int BM, int BN, int ThreadsM, int ThreadsN>
+template <typename T, int BM, int BN, int ThreadsM, int ThreadsN>
 struct Conv2dBf16Xmx3x3S1P1Kernel {
-    const bf16* input;
-    const bf16* weight;
-    const bf16* bias;
-    bf16* output;
+    const T* input;
+    const T* weight;
+    const T* bias;
+    T* output;
     int N;
     int C_in;
     int H;
@@ -705,12 +706,12 @@ struct Conv2dBf16Xmx3x3S1P1Kernel {
 #pragma unroll
             for (int kstep = 0; kstep < kAKsteps; ++kstep) {
                 const int tb0 = (kstep * kBNtiles + tid_n * 3) * kBOpBytes;
-                esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b_base + tb0 + 0 * kBOpBytes);
-                esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b_base + tb0 + 1 * kBOpBytes);
-                esimd_simd<bf16, 128> b2 = esimd::slm_block_load<bf16, 128>(b_base + tb0 + 2 * kBOpBytes);
-                esimd_simd<bf16, 64> a0 = esimd::slm_block_load<bf16, 64>(
+                esimd_simd<T, 128> b0 = esimd::slm_block_load<T, 128>(b_base + tb0 + 0 * kBOpBytes);
+                esimd_simd<T, 128> b1 = esimd::slm_block_load<T, 128>(b_base + tb0 + 1 * kBOpBytes);
+                esimd_simd<T, 128> b2 = esimd::slm_block_load<T, 128>(b_base + tb0 + 2 * kBOpBytes);
+                esimd_simd<T, 64> a0 = esimd::slm_block_load<T, 64>(
                     a_base + kstep * kAStepBytes + a_tid_off);
-                esimd_simd<bf16, 64> a1 = esimd::slm_block_load<bf16, 64>(
+                esimd_simd<T, 64> a1 = esimd::slm_block_load<T, 64>(
                     a_base + kstep * kAStepBytes + a_tid_off + 256);
                 acc[1][0] = esimd::xmx::dpasw<8, 8, float>(acc[1][0], b0, a1);
                 acc[0][1] = esimd::xmx::dpasw<8, 8, float>(acc[0][1], b1, a0);
@@ -769,18 +770,18 @@ struct Conv2dBf16Xmx3x3S1P1Kernel {
                     row16.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
                     esimd_simd<float, 8> row8 = acc[h][2].template select<8, 1>(m * 8);
                     if (has_bias) {
-                        const float bv = static_cast<float>(sycl::bit_cast<bf16>(esimd_lsc_load_scalar_u16(bias_u16 + r)));
+                        const float bv = static_cast<float>(sycl::bit_cast<T>(esimd_lsc_load_scalar_u16(bias_u16 + r)));
                         row16 += bv;
                         row8 += bv;
                     }
                     esimd_apply_act<16>(row16, act_kind);
                     esimd_apply_act<8>(row8, act_kind);
-                    esimd_simd<bf16, 16> out16 = esimd::convert<bf16>(row16);
-                    esimd_simd<bf16, 8> out8 = esimd::convert<bf16>(row8);
+                    esimd_simd<T, 16> out16 = esimd::convert<T>(row16);
+                    esimd_simd<T, 8> out8 = esimd::convert<T>(row8);
                     if (same_n24) {
                         const int64_t off = (static_cast<int64_t>(out_n0) * C_out + r) * HW + out_rem0;
-                        esimd::block_store<bf16, 16>(output + off, out16, kLscBlockStoreProps);
-                        esimd::block_store<bf16, 8>(output + off + 16, out8, kLscBlockStoreProps);
+                        esimd::block_store<T, 16>(output + off, out16, kLscBlockStoreProps);
+                        esimd::block_store<T, 8>(output + off + 16, out8, kLscBlockStoreProps);
                     } else {
                         esimd_simd<uint32_t, 16> bo0 = esimd::convert<uint32_t>(out_vb0 + r * HW) * 2u;
                         esimd::scatter<uint16_t, 16>(out_u16, bo0, out16.template bit_cast_view<uint16_t>(), out_m0, kLscStoreProps);
@@ -1595,12 +1596,12 @@ struct Conv1dBf16XmxS1Kernel {
 //   Zero lsc_gather, paired (kw=0,1)/(kw=1,2) single-load reuse, 0-dummy order.
 // =========================================================================
 
-template <int BM, int BN, int ThreadsM, int ThreadsN>
+template <typename T, int BM, int BN, int ThreadsM, int ThreadsN>
 struct Conv2dBf16Xmx3x3S2P1Kernel {
-    const bf16* input;
-    const bf16* weight;
-    const bf16* bias;
-    bf16* output;
+    const T* input;
+    const T* weight;
+    const T* bias;
+    T* output;
     int N;
     int C_in;
     int H;
@@ -1853,12 +1854,12 @@ struct Conv2dBf16Xmx3x3S2P1Kernel {
             const int b_base = a_base + kABufBytes;
             const int b_off0 = (0 * kBNtiles + tid_n * 2) * kBOpBytes;
             const int b_off1 = (1 * kBNtiles + tid_n * 2) * kBOpBytes;
-            esimd_simd<bf16, 128> b00 = esimd::slm_block_load<bf16, 128>(b_base + b_off0);
-            esimd_simd<bf16, 128> b01 = esimd::slm_block_load<bf16, 128>(b_base + b_off0 + kBOpBytes);
-            esimd_simd<bf16, 64> a0 = esimd::slm_block_load<bf16, 64>(a_base + a_tid_off);
-            esimd_simd<bf16, 128> b10 = esimd::slm_block_load<bf16, 128>(b_base + b_off1);
-            esimd_simd<bf16, 128> b11 = esimd::slm_block_load<bf16, 128>(b_base + b_off1 + kBOpBytes);
-            esimd_simd<bf16, 64> a1 = esimd::slm_block_load<bf16, 64>(a_base + kAStepBytes + a_tid_off);
+            esimd_simd<T, 128> b00 = esimd::slm_block_load<T, 128>(b_base + b_off0);
+            esimd_simd<T, 128> b01 = esimd::slm_block_load<T, 128>(b_base + b_off0 + kBOpBytes);
+            esimd_simd<T, 64> a0 = esimd::slm_block_load<T, 64>(a_base + a_tid_off);
+            esimd_simd<T, 128> b10 = esimd::slm_block_load<T, 128>(b_base + b_off1);
+            esimd_simd<T, 128> b11 = esimd::slm_block_load<T, 128>(b_base + b_off1 + kBOpBytes);
+            esimd_simd<T, 64> a1 = esimd::slm_block_load<T, 64>(a_base + kAStepBytes + a_tid_off);
             acc0 = esimd::xmx::dpasw<8, 8, float>(acc0, b00, a0);
             acc1 = esimd::xmx::dpasw<8, 8, float>(acc1, b01, a0);
             acc0 = esimd::xmx::dpasw<8, 8, float>(acc0, b10, a1);
@@ -1906,14 +1907,14 @@ struct Conv2dBf16Xmx3x3S2P1Kernel {
                 row16.template select<8, 1>(8) = acc1.template select<8, 1>(m * 8);
                 if (has_bias) {
                     const uint16_t b_raw = esimd_lsc_load_scalar_u16(bias_u16 + r);
-                    row16 += static_cast<float>(sycl::bit_cast<bf16>(b_raw));
+                    row16 += static_cast<float>(sycl::bit_cast<T>(b_raw));
                 }
                 esimd_apply_act<16>(row16, act_kind);
-                esimd_simd<bf16, 16> out16 = esimd::convert<bf16>(row16);
+                esimd_simd<T, 16> out16 = esimd::convert<T>(row16);
                 if (same_n16) {
                     const int64_t off = (static_cast<int64_t>(out_n0) * C_out + r) * HW_out + out_rem0;
                     if ((off & 1) == 0) {
-                        esimd::block_store<bf16, 16>(output + off, out16, kLscBlockStoreProps);
+                        esimd::block_store<T, 16>(output + off, out16, kLscBlockStoreProps);
                         continue;
                     }
                 }
@@ -1932,12 +1933,12 @@ struct Conv2dBf16Xmx3x3S2P1Kernel {
 //   stride_w==1 and stride_w==2 interior rows, LSC gather/scatter fallback.
 // =========================================================================
 
-template <int BM, int BN, int ThreadsM, int ThreadsN>
+template <typename T, int BM, int BN, int ThreadsM, int ThreadsN>
 struct Conv2dBf16ImGemmGenKernel {
-    const bf16* input;
-    const bf16* weight;
-    const bf16* bias;
-    bf16* output;
+    const T* input;
+    const T* weight;
+    const T* bias;
+    T* output;
     int N;
     int C_in;
     int H;
@@ -2194,11 +2195,11 @@ struct Conv2dBf16ImGemmGenKernel {
             for (int kstep = 0; kstep < kAKsteps; ++kstep) {
                 const int t0 = (kstep * kBNtiles + tid_n * 2 + 0) * kBOpBytes;
                 const int t1 = (kstep * kBNtiles + tid_n * 2 + 1) * kBOpBytes;
-                esimd_simd<bf16, 128> b0 = esimd::slm_block_load<bf16, 128>(b_base + t0);
-                esimd_simd<bf16, 128> b1 = esimd::slm_block_load<bf16, 128>(b_base + t1);
+                esimd_simd<T, 128> b0 = esimd::slm_block_load<T, 128>(b_base + t0);
+                esimd_simd<T, 128> b1 = esimd::slm_block_load<T, 128>(b_base + t1);
 #pragma unroll
                 for (int h = 0; h < kTmHalves; ++h) {
-                    esimd_simd<bf16, 64> a_half = esimd::slm_block_load<bf16, 64>(
+                    esimd_simd<T, 64> a_half = esimd::slm_block_load<T, 64>(
                         a_base + kstep * kAStepBytes + a_tid_off + h * 256);
                     acc[h][0] = esimd::xmx::dpasw<8, 8, float>(acc[h][0], b0, a_half);
                     acc[h][1] = esimd::xmx::dpasw<8, 8, float>(acc[h][1], b1, a_half);
@@ -2249,14 +2250,14 @@ struct Conv2dBf16ImGemmGenKernel {
                     row16.template select<8, 1>(8) = acc[h][1].template select<8, 1>(m * 8);
                     if (has_bias) {
                         const uint16_t b_raw = esimd_lsc_load_scalar_u16(bias_u16 + r);
-                        row16 += static_cast<float>(sycl::bit_cast<bf16>(b_raw));
+                        row16 += static_cast<float>(sycl::bit_cast<T>(b_raw));
                     }
                     esimd_apply_act<16>(row16, act_kind);
-                    esimd_simd<bf16, 16> out16 = esimd::convert<bf16>(row16);
+                    esimd_simd<T, 16> out16 = esimd::convert<T>(row16);
                     if (same_n16) {
                         const int64_t off = (static_cast<int64_t>(out_n0) * C_out + r) * HW_out + out_rem0;
                         if ((off & 1) == 0) {
-                            esimd::block_store<bf16, 16>(output + off, out16, kLscBlockStoreProps);
+                            esimd::block_store<T, 16>(output + off, out16, kLscBlockStoreProps);
                             continue;
                         }
                     }
@@ -2676,6 +2677,9 @@ SYCL_ESIMD_FUNCTION inline esimd_simd<float, N> esimd_load_f32(const T* ptr) {
     if constexpr (std::is_same_v<T, bf16>) {
         esimd_simd<bf16, N> v = esimd::block_load<bf16, N>(ptr, kLscBlockProps);
         return esimd::convert<float>(v);
+    } else if constexpr (std::is_same_v<T, f16>) {
+        esimd_simd<f16, N> v = esimd::block_load<f16, N>(ptr, kLscBlockProps);
+        return esimd::convert<float>(v);
     } else {
         return esimd::block_load<float, N>(ptr, kLscBlockProps);
     }
@@ -2686,6 +2690,9 @@ SYCL_ESIMD_FUNCTION inline void esimd_store_from_f32(T* ptr, esimd_simd<float, N
     if constexpr (std::is_same_v<T, bf16>) {
         esimd_simd<bf16, N> out = esimd::convert<bf16>(v);
         esimd::block_store<bf16, N>(ptr, out, kLscBlockStoreProps);
+    } else if constexpr (std::is_same_v<T, f16>) {
+        esimd_simd<f16, N> out = esimd::convert<f16>(v);
+        esimd::block_store<f16, N>(ptr, out, kLscBlockStoreProps);
     } else {
         esimd::block_store<float, N>(ptr, v, kLscBlockStoreProps);
     }
@@ -2695,6 +2702,9 @@ template <typename T>
 SYCL_ESIMD_FUNCTION inline float esimd_load_scalar_f32(const T* ptr) {
     if constexpr (std::is_same_v<T, bf16>) {
         return static_cast<float>(sycl::bit_cast<bf16>(
+            esimd_lsc_load_scalar_u16(reinterpret_cast<const uint16_t*>(ptr))));
+    } else if constexpr (std::is_same_v<T, f16>) {
+        return static_cast<float>(sycl::bit_cast<f16>(
             esimd_lsc_load_scalar_u16(reinterpret_cast<const uint16_t*>(ptr))));
     } else {
         esimd_simd<uint32_t, 1> off(0u);
@@ -4117,14 +4127,16 @@ inline int select_im_gemm_tile(int M_out, int N_out) noexcept {
     return 0; // 64x64 WG=32
 }
 
-// Helper to dispatch BF16 Conv2D (used by both Eager and L0 paths, and Conv1D XMX path)
-std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list,
-                                 const bf16* in_p, const bf16* w_p, const bf16* b_p, bf16* out_p,
-                                 int N, int C_in, int H, int W, int C_out,
-                                 int KH, int KW, int OH, int OW,
-                                 const Conv2dParams& p, int act_flags) {
+// Helper to dispatch 16-bit (BF16 / F16) Conv2D (used by both Eager and L0 paths, and Conv1D XMX path)
+template <typename T>
+std::string dispatch_conv2d_16bit(Context& ctx, ze_command_list_handle_t cmd_list,
+                                  const T* in_p, const T* w_p, const T* b_p, T* out_p,
+                                  int N, int C_in, int H, int W, int C_out,
+                                  int KH, int KW, int OH, int OW,
+                                  const Conv2dParams& p, int act_flags) {
     const int K_gemm = (C_in / p.groups) * KH * KW;
     const int N_out = N * OH * OW;
+    const char* dt_sfx = std::is_same_v<T, bf16> ? "bf16" : "f16";
 
     // Path B: Depthwise Conv2D specialized path
     if (p.groups == C_in && C_out == C_in && C_in > 1) {
@@ -4135,47 +4147,50 @@ std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list
                 const uint32_t tiles_h = static_cast<uint32_t>((H + 15) >> 4);
                 const uint32_t total_t = static_cast<uint32_t>(N * C_in) * tiles_h * strips_w;
                 const uint32_t wgs = (total_t + 15u) / 16u;
+                const std::string key = std::string("dw_conv2d_3x3s1_esimd_") + dt_sfx;
                 if (cmd_list) {
-                    return launch_l0_1d<DepthwiseConv2d3x3S1EsimdKernel<bf16>>(
-                        ctx, cmd_list, "dw_conv2d_3x3s1_esimd_bf16", 16, wgs,
+                    return launch_l0_1d<DepthwiseConv2d3x3S1EsimdKernel<T>>(
+                        ctx, cmd_list, key, 16, wgs,
                         in_p, w_p, b_p, out_p, N, C_in, H, W, act_flags);
                 }
                 ctx.sycl_queue().parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 16), sycl::range<1>(16)),
-                    DepthwiseConv2d3x3S1EsimdKernel<bf16>{in_p, w_p, b_p, out_p, N, C_in, H, W, act_flags});
-                return "dw_conv2d_3x3s1_esimd_bf16";
+                    DepthwiseConv2d3x3S1EsimdKernel<T>{in_p, w_p, b_p, out_p, N, C_in, H, W, act_flags});
+                return key;
             }
             const uint32_t tiles_w = static_cast<uint32_t>((OW + 31) / 32);
             const uint32_t tiles_h = static_cast<uint32_t>((OH + 7) / 8);
             const uint32_t wgs = static_cast<uint32_t>(N * C_in) * tiles_h * tiles_w;
+            const std::string key = std::string("dw_conv2d_3x3s1_") + dt_sfx;
             if (cmd_list) {
-                return launch_l0_1d<DepthwiseConv2d3x3S1Kernel<bf16>>(
-                    ctx, cmd_list, "dw_conv2d_3x3s1_bf16", 128, wgs,
+                return launch_l0_1d<DepthwiseConv2d3x3S1Kernel<T>>(
+                    ctx, cmd_list, key, 128, wgs,
                     in_p, w_p, b_p, out_p, N, C_in, H, W, OH, OW, p.pad_h, p.pad_w, act_flags);
             }
             ctx.sycl_queue().parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 128), sycl::range<1>(128)),
-                DepthwiseConv2d3x3S1Kernel<bf16>{in_p, w_p, b_p, out_p, N, C_in, H, W, OH, OW,
-                                                 p.pad_h, p.pad_w, act_flags});
-            return "dw_conv2d_3x3s1_bf16";
+                DepthwiseConv2d3x3S1Kernel<T>{in_p, w_p, b_p, out_p, N, C_in, H, W, OH, OW,
+                                             p.pad_h, p.pad_w, act_flags});
+            return key;
         }
         const uint32_t total = static_cast<uint32_t>(N * C_in * OH * OW);
         const uint32_t wgs = (total + 127u) / 128u;
+        const std::string key = std::string("dw_conv2d_gen_") + dt_sfx;
         if (cmd_list) {
-            return launch_l0_1d<DepthwiseConv2dGenKernel<bf16>>(
-                ctx, cmd_list, "dw_conv2d_gen_bf16", 128, wgs,
+            return launch_l0_1d<DepthwiseConv2dGenKernel<T>>(
+                ctx, cmd_list, key, 128, wgs,
                 in_p, w_p, b_p, out_p, N, C_in, H, W, KH, KW, OH, OW,
                 p.stride_h, p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w, act_flags);
         }
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 128), sycl::range<1>(128)),
-            DepthwiseConv2dGenKernel<bf16>{in_p, w_p, b_p, out_p, N, C_in, H, W, KH, KW, OH, OW,
-                                           p.stride_h, p.stride_w, p.pad_h, p.pad_w,
-                                           p.dilation_h, p.dilation_w, act_flags});
-        return "dw_conv2d_gen_bf16";
+            DepthwiseConv2dGenKernel<T>{in_p, w_p, b_p, out_p, N, C_in, H, W, KH, KW, OH, OW,
+                                       p.stride_h, p.stride_w, p.pad_h, p.pad_w,
+                                       p.dilation_h, p.dilation_w, act_flags});
+        return key;
     }
 
-    // Path A: BF16 Implicit-GEMM XMX dpasw<8,8> ESIMD
+    // Path A: 16-bit Implicit-GEMM XMX dpasw<8,8> ESIMD
     if (p.groups == 1 && C_out >= 16 && K_gemm >= 16) {
         const bool is_3x3s1p1 = (KH == 3 && KW == 3 && p.stride_h == 1 && p.stride_w == 1 &&
                                  p.pad_h == 1 && p.pad_w == 1 && p.dilation_h == 1 && p.dilation_w == 1 &&
@@ -4184,27 +4199,29 @@ std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list
             const int wgs128x192 = ((C_out + 127) / 128) * ((N_out + 191) / 192);
             const int wgs64x192 = ((C_out + 63) / 64) * ((N_out + 191) / 192);
             if (C_out >= 128 && wgs128x192 >= 64) {
-                using K = Conv2dBf16Xmx3x3S1P1Kernel<128, 192, 8, 8>;
+                using K = Conv2dBf16Xmx3x3S1P1Kernel<T, 128, 192, 8, 8>;
+                const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_3x3s1_128x192";
                 if (cmd_list) {
-                    return launch_l0_1d<K>(ctx, cmd_list, "conv2d_bf16_xmx_3x3s1_128x192", 64,
+                    return launch_l0_1d<K>(ctx, cmd_list, key, 64,
                                            static_cast<uint32_t>(wgs128x192),
                                            in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, act_flags);
                 }
                 ctx.sycl_queue().parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs128x192) * 64), sycl::range<1>(64)),
                     K{in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, act_flags});
-                return "conv2d_bf16_xmx_3x3s1_128x192";
+                return key;
             } else if (wgs64x192 >= 64) {
-                using K = Conv2dBf16Xmx3x3S1P1Kernel<64, 192, 4, 8>;
+                using K = Conv2dBf16Xmx3x3S1P1Kernel<T, 64, 192, 4, 8>;
+                const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_3x3s1_64x192";
                 if (cmd_list) {
-                    return launch_l0_1d<K>(ctx, cmd_list, "conv2d_bf16_xmx_3x3s1_64x192", 32,
+                    return launch_l0_1d<K>(ctx, cmd_list, key, 32,
                                            static_cast<uint32_t>(wgs64x192),
                                            in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, act_flags);
                 }
                 ctx.sycl_queue().parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs64x192) * 32), sycl::range<1>(32)),
                     K{in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, act_flags});
-                return "conv2d_bf16_xmx_3x3s1_64x192";
+                return key;
             }
         }
         const bool is_3x3s2p1 = (KH == 3 && KW == 3 && p.stride_h == 2 && p.stride_w == 2 &&
@@ -4213,16 +4230,17 @@ std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list
                                  (N == 1 || ((OH * OW) % 32 == 0)));
         if (is_3x3s2p1) {
             const uint32_t wgs = static_cast<uint32_t>(((C_out + 63) / 64) * ((N_out + 63) / 64));
-            using K = Conv2dBf16Xmx3x3S2P1Kernel<64, 64, 8, 4>;
+            using K = Conv2dBf16Xmx3x3S2P1Kernel<T, 64, 64, 8, 4>;
+            const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_3x3s2_64x64";
             if (cmd_list) {
                 return launch_l0_1d<K>(
-                    ctx, cmd_list, "conv2d_bf16_xmx_3x3s2_64x64", 32, wgs,
+                    ctx, cmd_list, key, 32, wgs,
                     in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, OH, OW, act_flags);
             }
             ctx.sycl_queue().parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 32), sycl::range<1>(32)),
                 K{in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, OH, OW, act_flags});
-            return "conv2d_bf16_xmx_3x3s2_64x64";
+            return key;
         }
         const int tile_sel = select_im_gemm_tile(C_out, N_out);
         const bool is_1x1 = (KH == 1 && KW == 1 && p.stride_h == 1 && p.stride_w == 1 &&
@@ -4231,45 +4249,49 @@ std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list
             const int HW = H * W;
             if (tile_sel == 2) {
                 const uint32_t wgs = static_cast<uint32_t>(((C_out + 127) / 128) * ((N_out + 127) / 128));
-                using K = Conv2dBf16ImGemm1x1Kernel<128, 128, 8, 8>;
+                using K = Conv2dBf16ImGemm1x1Kernel<T, 128, 128, 8, 8>;
+                const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_1x1_128x128";
                 if (cmd_list) {
-                    return launch_l0_1d<K>(ctx, cmd_list, "conv2d_bf16_xmx_1x1_128x128", 64, wgs,
+                    return launch_l0_1d<K>(ctx, cmd_list, key, 64, wgs,
                                            in_p, w_p, b_p, out_p, N, C_in, C_out, HW, act_flags);
                 }
                 ctx.sycl_queue().parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 64), sycl::range<1>(64)),
                     K{in_p, w_p, b_p, out_p, N, C_in, C_out, HW, act_flags});
-                return "conv2d_bf16_xmx_1x1_128x128";
+                return key;
             } else if (tile_sel == 1) {
                 const uint32_t wgs = static_cast<uint32_t>(((C_out + 63) / 64) * ((N_out + 127) / 128));
-                using K = Conv2dBf16ImGemm1x1Kernel<64, 128, 4, 8>;
+                using K = Conv2dBf16ImGemm1x1Kernel<T, 64, 128, 4, 8>;
+                const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_1x1_64x128";
                 if (cmd_list) {
-                    return launch_l0_1d<K>(ctx, cmd_list, "conv2d_bf16_xmx_1x1_64x128", 32, wgs,
+                    return launch_l0_1d<K>(ctx, cmd_list, key, 32, wgs,
                                            in_p, w_p, b_p, out_p, N, C_in, C_out, HW, act_flags);
                 }
                 ctx.sycl_queue().parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 32), sycl::range<1>(32)),
                     K{in_p, w_p, b_p, out_p, N, C_in, C_out, HW, act_flags});
-                return "conv2d_bf16_xmx_1x1_64x128";
+                return key;
             } else {
                 const uint32_t wgs = static_cast<uint32_t>(((C_out + 63) / 64) * ((N_out + 63) / 64));
-                using K = Conv2dBf16ImGemm1x1Kernel<64, 64, 8, 4>;
+                using K = Conv2dBf16ImGemm1x1Kernel<T, 64, 64, 8, 4>;
+                const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_1x1_64x64";
                 if (cmd_list) {
-                    return launch_l0_1d<K>(ctx, cmd_list, "conv2d_bf16_xmx_1x1_64x64", 32, wgs,
+                    return launch_l0_1d<K>(ctx, cmd_list, key, 32, wgs,
                                            in_p, w_p, b_p, out_p, N, C_in, C_out, HW, act_flags);
                 }
                 ctx.sycl_queue().parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 32), sycl::range<1>(32)),
                     K{in_p, w_p, b_p, out_p, N, C_in, C_out, HW, act_flags});
-                return "conv2d_bf16_xmx_1x1_64x64";
+                return key;
             }
         } else {
             if (tile_sel == 2) {
                 const uint32_t wgs = static_cast<uint32_t>(((C_out + 127) / 128) * ((N_out + 127) / 128));
-                using K = Conv2dBf16ImGemmGenKernel<128, 128, 8, 8>;
+                using K = Conv2dBf16ImGemmGenKernel<T, 128, 128, 8, 8>;
+                const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_gen_128x128";
                 if (cmd_list) {
                     return launch_l0_1d<K>(
-                        ctx, cmd_list, "conv2d_bf16_xmx_gen_128x128", 64, wgs,
+                        ctx, cmd_list, key, 64, wgs,
                         in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
                         p.stride_h, p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w, act_flags);
                 }
@@ -4277,13 +4299,14 @@ std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 64), sycl::range<1>(64)),
                     K{in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
                       p.stride_h, p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w, act_flags});
-                return "conv2d_bf16_xmx_gen_128x128";
+                return key;
             } else if (tile_sel == 1) {
                 const uint32_t wgs = static_cast<uint32_t>(((C_out + 63) / 64) * ((N_out + 127) / 128));
-                using K = Conv2dBf16ImGemmGenKernel<64, 128, 4, 8>;
+                using K = Conv2dBf16ImGemmGenKernel<T, 64, 128, 4, 8>;
+                const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_gen_64x128";
                 if (cmd_list) {
                     return launch_l0_1d<K>(
-                        ctx, cmd_list, "conv2d_bf16_xmx_gen_64x128", 32, wgs,
+                        ctx, cmd_list, key, 32, wgs,
                         in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
                         p.stride_h, p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w, act_flags);
                 }
@@ -4291,13 +4314,14 @@ std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 32), sycl::range<1>(32)),
                     K{in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
                       p.stride_h, p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w, act_flags});
-                return "conv2d_bf16_xmx_gen_64x128";
+                return key;
             } else {
                 const uint32_t wgs = static_cast<uint32_t>(((C_out + 63) / 64) * ((N_out + 63) / 64));
-                using K = Conv2dBf16ImGemmGenKernel<64, 64, 8, 4>;
+                using K = Conv2dBf16ImGemmGenKernel<T, 64, 64, 8, 4>;
+                const std::string key = std::string("conv2d_") + dt_sfx + "_xmx_gen_64x64";
                 if (cmd_list) {
                     return launch_l0_1d<K>(
-                        ctx, cmd_list, "conv2d_bf16_xmx_gen_64x64", 32, wgs,
+                        ctx, cmd_list, key, 32, wgs,
                         in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
                         p.stride_h, p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w, act_flags);
                 }
@@ -4305,7 +4329,7 @@ std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list
                     sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 32), sycl::range<1>(32)),
                     K{in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
                       p.stride_h, p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w, act_flags});
-                return "conv2d_bf16_xmx_gen_64x64";
+                return key;
             }
         }
     }
@@ -4315,18 +4339,28 @@ std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list
     const int total_oc_blocks = p.groups * ((oc_per_g + 3) / 4);
     const uint32_t total = static_cast<uint32_t>(N * total_oc_blocks * OH * OW);
     const uint32_t wgs = (total + 127u) / 128u;
+    const std::string key = std::string("conv2d_direct_") + dt_sfx;
     if (cmd_list) {
-        return launch_l0_1d<Conv2dDirectKernel<bf16>>(
-            ctx, cmd_list, "conv2d_direct_bf16", 128, wgs,
+        return launch_l0_1d<Conv2dDirectKernel<T>>(
+            ctx, cmd_list, key, 128, wgs,
             in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
             p.stride_h, p.stride_w, p.pad_h, p.pad_w, p.dilation_h, p.dilation_w, p.groups, act_flags);
     }
     ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 128), sycl::range<1>(128)),
-        Conv2dDirectKernel<bf16>{in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
-                                 p.stride_h, p.stride_w, p.pad_h, p.pad_w,
-                                 p.dilation_h, p.dilation_w, p.groups, act_flags});
-    return "conv2d_direct_bf16";
+        Conv2dDirectKernel<T>{in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW,
+                              p.stride_h, p.stride_w, p.pad_h, p.pad_w,
+                              p.dilation_h, p.dilation_w, p.groups, act_flags});
+    return key;
+}
+
+inline std::string dispatch_conv2d_bf16(Context& ctx, ze_command_list_handle_t cmd_list,
+                                        const bf16* in_p, const bf16* w_p, const bf16* b_p, bf16* out_p,
+                                        int N, int C_in, int H, int W, int C_out,
+                                        int KH, int KW, int OH, int OW,
+                                        const Conv2dParams& p, int act_flags) {
+    return dispatch_conv2d_16bit<bf16>(
+        ctx, cmd_list, in_p, w_p, b_p, out_p, N, C_in, H, W, C_out, KH, KW, OH, OW, p, act_flags);
 }
 
 std::string dispatch_conv2d_f32(Context& ctx, ze_command_list_handle_t cmd_list,
@@ -4563,7 +4597,7 @@ std::string dispatch_pool2d_impl(Context& ctx, ze_command_list_handle_t cmd_list
                                  const T* in_p, T* out_p, int NC, int H, int W, int OH, int OW,
                                  PoolKind kind, int kh, int kw, int sh, int sw, int ph, int pw) {
     const int k_int = static_cast<int>(kind);
-    const char* dt_sfx = std::is_same_v<T, bf16> ? "bf16" : "f32";
+    const char* dt_sfx = std::is_same_v<T, bf16> ? "bf16" : (std::is_same_v<T, f16> ? "f16" : "f32");
     const uint32_t total = static_cast<uint32_t>(NC * OH * OW);
     const uint32_t wgs = (total + 127u) / 128u;
 
@@ -4680,8 +4714,22 @@ void conv2d_bf16(Context& ctx, const TensorView& input, const TensorView& weight
                  const Conv2dParams& params) {
     validate_conv2d(input, weight, bias, output, params, DType::BF16);
     const bf16* b_p = (bias && bias->valid()) ? bias->ptr<bf16>() : weight.ptr<bf16>();
-    (void)dispatch_conv2d_bf16(
+    (void)dispatch_conv2d_16bit<bf16>(
         ctx, nullptr, input.ptr<bf16>(), weight.ptr<bf16>(), b_p, output.ptr<bf16>(),
+        static_cast<int>(input.shape[0]), static_cast<int>(input.shape[1]),
+        static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
+        static_cast<int>(weight.shape[0]), static_cast<int>(weight.shape[2]),
+        static_cast<int>(weight.shape[3]), static_cast<int>(output.shape[2]),
+        static_cast<int>(output.shape[3]), params, pack_act_flags(params.act, bias));
+}
+
+void conv2d_f16(Context& ctx, const TensorView& input, const TensorView& weight,
+                const TensorView* bias, const TensorView& output,
+                const Conv2dParams& params) {
+    validate_conv2d(input, weight, bias, output, params, DType::F16);
+    const f16* b_p = (bias && bias->valid()) ? bias->ptr<f16>() : weight.ptr<f16>();
+    (void)dispatch_conv2d_16bit<f16>(
+        ctx, nullptr, input.ptr<f16>(), weight.ptr<f16>(), b_p, output.ptr<f16>(),
         static_cast<int>(input.shape[0]), static_cast<int>(input.shape[1]),
         static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
         static_cast<int>(weight.shape[0]), static_cast<int>(weight.shape[2]),
@@ -4795,6 +4843,18 @@ void pool2d_bf16(Context& ctx, const TensorView& input, const TensorView& output
         kind, kh, kw, stride_h, stride_w, pad_h, pad_w);
 }
 
+void pool2d_f16(Context& ctx, const TensorView& input, const TensorView& output,
+                PoolKind kind, int kh, int kw, int stride_h, int stride_w,
+                int pad_h, int pad_w) {
+    validate_pool2d(input, output, kh, kw, stride_h, stride_w, pad_h, pad_w, DType::F16);
+    (void)dispatch_pool2d_impl<f16>(
+        ctx, nullptr, input.ptr<f16>(), output.ptr<f16>(),
+        static_cast<int>(input.shape[0] * input.shape[1]),
+        static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
+        static_cast<int>(output.shape[2]), static_cast<int>(output.shape[3]),
+        kind, kh, kw, stride_h, stride_w, pad_h, pad_w);
+}
+
 void pool2d_f32(Context& ctx, const TensorView& input, const TensorView& output,
                 PoolKind kind, int kh, int kw, int stride_h, int stride_w,
                 int pad_h, int pad_w) {
@@ -4841,8 +4901,23 @@ std::string append_conv2d_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_lis
                                   const Conv2dParams& params) {
     validate_conv2d(input, weight, bias, output, params, DType::BF16);
     const bf16* b_p = (bias && bias->valid()) ? bias->ptr<bf16>() : weight.ptr<bf16>();
-    return dispatch_conv2d_bf16(
+    return dispatch_conv2d_16bit<bf16>(
         ctx, cmd_list, input.ptr<bf16>(), weight.ptr<bf16>(), b_p, output.ptr<bf16>(),
+        static_cast<int>(input.shape[0]), static_cast<int>(input.shape[1]),
+        static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
+        static_cast<int>(weight.shape[0]), static_cast<int>(weight.shape[2]),
+        static_cast<int>(weight.shape[3]), static_cast<int>(output.shape[2]),
+        static_cast<int>(output.shape[3]), params, pack_act_flags(params.act, bias));
+}
+
+std::string append_conv2d_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                 const TensorView& input, const TensorView& weight,
+                                 const TensorView* bias, const TensorView& output,
+                                 const Conv2dParams& params) {
+    validate_conv2d(input, weight, bias, output, params, DType::F16);
+    const f16* b_p = (bias && bias->valid()) ? bias->ptr<f16>() : weight.ptr<f16>();
+    return dispatch_conv2d_16bit<f16>(
+        ctx, cmd_list, input.ptr<f16>(), weight.ptr<f16>(), b_p, output.ptr<f16>(),
         static_cast<int>(input.shape[0]), static_cast<int>(input.shape[1]),
         static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
         static_cast<int>(weight.shape[0]), static_cast<int>(weight.shape[2]),
@@ -4958,6 +5033,19 @@ std::string append_pool2d_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_lis
     validate_pool2d(input, output, kh, kw, stride_h, stride_w, pad_h, pad_w, DType::BF16);
     return dispatch_pool2d_impl<bf16>(
         ctx, cmd_list, input.ptr<bf16>(), output.ptr<bf16>(),
+        static_cast<int>(input.shape[0] * input.shape[1]),
+        static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
+        static_cast<int>(output.shape[2]), static_cast<int>(output.shape[3]),
+        kind, kh, kw, stride_h, stride_w, pad_h, pad_w);
+}
+
+std::string append_pool2d_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                 const TensorView& input, const TensorView& output,
+                                 PoolKind kind, int kh, int kw, int stride_h, int stride_w,
+                                 int pad_h, int pad_w) {
+    validate_pool2d(input, output, kh, kw, stride_h, stride_w, pad_h, pad_w, DType::F16);
+    return dispatch_pool2d_impl<f16>(
+        ctx, cmd_list, input.ptr<f16>(), output.ptr<f16>(),
         static_cast<int>(input.shape[0] * input.shape[1]),
         static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
         static_cast<int>(output.shape[2]), static_cast<int>(output.shape[3]),

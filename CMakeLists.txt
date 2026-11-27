@@ -105,10 +105,11 @@ if(MSVC)
     target_compile_options(aurex PUBLIC
         -fsycl
         /EHsc
-        /Qstd=c++20
     )
     target_compile_options(aurex PRIVATE
         -O2
+        /Qstd=c++20
+        /fp:precise
         -fsycl-device-code-split=per_kernel
     )
     target_link_options(aurex PUBLIC
@@ -116,8 +117,13 @@ if(MSVC)
         "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\""
     )
 else()
-    target_compile_options(aurex PUBLIC -fsycl -std=c++20)
-    target_compile_options(aurex PRIVATE -O2 -fsycl-device-code-split=per_kernel)
+    target_compile_options(aurex PUBLIC -fsycl)
+    target_compile_options(aurex PRIVATE
+        -O2
+        -std=c++20
+        -fno-fast-math
+        -fsycl-device-code-split=per_kernel
+    )
     target_link_options(aurex PUBLIC
         -fsycl
         "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\""

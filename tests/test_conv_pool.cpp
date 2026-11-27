@@ -28,6 +28,12 @@ void fill_bf16(std::vector<bf16>& v, uint32_t seed, float lo = -0.5f, float hi =
     for (auto& x : v) x = bf16(dist(rng));
 }
 
+void fill_f16(std::vector<f16>& v, uint32_t seed, float lo = -0.5f, float hi = 0.5f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for (auto& x : v) x = static_cast<f16>(dist(rng));
+}
+
 void fill_f32(std::vector<float>& v, uint32_t seed, float lo = -1.0f, float hi = 1.0f) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(lo, hi);
@@ -73,11 +79,15 @@ int compare_vecs(const std::vector<T>& got, const std::vector<double>& ref,
                  const char* tag, bool is_bf16) {
     int errs = 0;
     double max_err = 0.0;
+    const bool is_f16 = std::is_same_v<T, f16>;
     for (size_t i = 0; i < got.size(); ++i) {
         const double g = static_cast<double>(static_cast<float>(got[i]));
-        const double r = is_bf16 ? static_cast<double>(static_cast<float>(bf16(static_cast<float>(ref[i])))) : ref[i];
+        const double r = is_bf16 ? static_cast<double>(static_cast<float>(bf16(static_cast<float>(ref[i]))))
+                                 : (is_f16 ? static_cast<double>(static_cast<float>(static_cast<f16>(static_cast<float>(ref[i]))))
+                                           : ref[i]);
         const double diff = std::abs(g - r);
-        const double tol = is_bf16 ? (3e-2 + 3e-2 * std::abs(r)) : (1e-4 + 1e-4 * std::abs(r));
+        const double tol = is_bf16 ? (3e-2 + 3e-2 * std::abs(r))
+                                   : (is_f16 ? (1e-2 + 1e-2 * std::abs(r)) : (1e-4 + 1e-4 * std::abs(r)));
         max_err = std::max(max_err, diff);
         if (!(diff <= tol) || std::isnan(g)) {
             if (errs < 5) {
@@ -363,6 +373,8 @@ void test_conv2d(Context& ctx, DeviceArena& arena) {
         {"3x3s1_xmx_64x128_gelu",  1,  32, 32, 32,  64, 3, 3, {1,1,1,1,1,1,1,ActKind::GELU}, true},
         {"3x3s1_xmx_128x128_sig",  2,  32, 24, 24, 128, 3, 3, {1,1,1,1,1,1,1,ActKind::Sigmoid}, true},
         {"3x3s2_xmx_64x64_silu",   1,  32, 40, 40,  64, 3, 3, {2,2,1,1,1,1,1,ActKind::SiLU}, true},
+        {"3x3s2_fast_yolo0_silu",  1,   3, 64, 64,  16, 3, 3, {2,2,1,1,1,1,1,ActKind::SiLU}, true},
+        {"3x3s1_yolo_p5_silu",     1,  64, 64, 64,  64, 3, 3, {1,1,1,1,1,1,1,ActKind::SiLU}, true},
         {"3x3s2_xmx_odd_gerf",     2,  19, 17, 23,  37, 3, 3, {2,2,1,1,1,1,1,ActKind::GELUErf}, true},
         {"3x3_dil2_xmx_tanh",      1,  20, 19, 21,  32, 3, 3, {1,1,2,2,2,2,1,ActKind::Tanh}, true},
         {"grouped4_direct",        2,  16, 15, 17,  24, 3, 3, {1,1,1,1,1,1,4,ActKind::ReLU}, true},
@@ -441,8 +453,39 @@ void test_conv2d(Context& ctx, DeviceArena& arena) {
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "conv2d_f32 L0 0 errors");
         }
+
+        // F16 Eager + L0
+        {
+            arena.reset();
+            std::vector<f16> hin(n_in), hw(n_w), hb(c.C_out), hout_e(n_out), hout_l0(n_out);
+            fill_f16(hin, 450 + c.C_out, -0.35f, 0.35f);
+            fill_f16(hw, 550 + c.KW, -0.35f, 0.35f);
+            fill_f16(hb, 650 + c.N, -0.2f, 0.2f);
+            auto ref = ref_conv2d(hin, hw, c.use_bias ? &hb : nullptr,
+                                  c.N, c.C_in, c.H, c.W, c.C_out, c.KH, c.KW, c.p);
+
+            auto din = TensorView::make_4d(arena.allocate(n_in * 2), c.N, c.C_in, c.H, c.W, DType::F16);
+            auto dw = TensorView::make_4d(arena.allocate(n_w * 2), c.C_out, ic_g, c.KH, c.KW, DType::F16);
+            auto db = TensorView::make_1d(arena.allocate(c.C_out * 2), c.C_out, DType::F16);
+            auto dout_e = TensorView::make_4d(arena.allocate(n_out * 2), c.N, c.C_out, OH, OW, DType::F16);
+            auto dout_l0 = TensorView::make_4d(arena.allocate(n_out * 2), c.N, c.C_out, OH, OW, DType::F16);
+            ctx.copy_sync(din.data, hin.data(), din.nbytes());
+            ctx.copy_sync(dw.data, hw.data(), dw.nbytes());
+            ctx.copy_sync(db.data, hb.data(), db.nbytes());
+
+            conv2d_f16(ctx, din, dw, c.use_bias ? &db : nullptr, dout_e, c.p);
+            ctx.sync_compute();
+            ctx.copy_sync(hout_e.data(), dout_e.data, dout_e.nbytes());
+            check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "conv2d_f16 eager 0 errors");
+
+            std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_conv2d_f16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+            });
+            ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
+            check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "conv2d_f16 L0 0 errors");
+        }
     }
-    std::printf("  [PASS] Test 1 (13 Conv2D configs x BF16/F32 x Eager/L0: 0 errors)\n");
+    std::printf("  [PASS] Test 1 (13 Conv2D configs x BF16/F32/F16 x Eager/L0: 0 errors)\n");
 }
 
 void test_conv1d(Context& ctx, DeviceArena& arena) {
@@ -769,8 +812,31 @@ void test_pool2d(Context& ctx, DeviceArena& arena) {
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "pool2d_f32 L0 0 errors");
         }
+        // F16
+        {
+            arena.reset();
+            std::vector<f16> hin(n_in), hout_e(n_out), hout_l0(n_out);
+            fill_f16(hin, 1181 + c.H, -2.0f, 2.0f);
+            auto ref = ref_pool2d(hin, c.N, c.C, c.H, c.W, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
+
+            auto din = TensorView::make_4d(arena.allocate(n_in * 2), c.N, c.C, c.H, c.W, DType::F16);
+            auto dout_e = TensorView::make_4d(arena.allocate(n_out * 2), c.N, c.C, OH, OW, DType::F16);
+            auto dout_l0 = TensorView::make_4d(arena.allocate(n_out * 2), c.N, c.C, OH, OW, DType::F16);
+            ctx.copy_sync(din.data, hin.data(), din.nbytes());
+
+            pool2d_f16(ctx, din, dout_e, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
+            ctx.sync_compute();
+            ctx.copy_sync(hout_e.data(), dout_e.data, dout_e.nbytes());
+            check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "pool2d_f16 eager 0 errors");
+
+            std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_pool2d_f16_l0(ctx, cl, din, dout_l0, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
+            });
+            ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
+            check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "pool2d_f16 L0 0 errors");
+        }
     }
-    std::printf("  [PASS] Test 4 (5 Pool2D configs x BF16/F32 x Eager/L0: 0 errors)\n");
+    std::printf("  [PASS] Test 4 (5 Pool2D configs x BF16/F32/F16 x Eager/L0: 0 errors)\n");
 }
 
 void test_resample2d(Context& ctx, DeviceArena& arena) {

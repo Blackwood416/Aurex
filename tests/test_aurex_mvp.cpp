@@ -663,6 +663,62 @@ void test_7_uncached_doorbell(Context& ctx) {
                 db->gpu_seq, kRounds, max_spins, db->total_spins);
 }
 
+void test_8_external_queue_wrapper(Context& primary_ctx) {
+    std::printf("[Test 8] External sycl::queue wrapper + scratch hook...\n");
+    struct HookState {
+        sycl::queue q;
+        size_t allocs = 0;
+        size_t frees = 0;
+    } state{primary_ctx.sycl_queue(), 0, 0};
+
+    auto alloc_fn = [](size_t bytes, void* user) -> void* {
+        auto* s = static_cast<HookState*>(user);
+        ++s->allocs;
+        return sycl::malloc_device(bytes, s->q);
+    };
+    auto free_fn = [](void* ptr, void* user) {
+        auto* s = static_cast<HookState*>(user);
+        ++s->frees;
+        sycl::free(ptr, s->q);
+    };
+
+    {
+        Context wrapped(primary_ctx.sycl_queue(), alloc_fn, free_fn, &state);
+        check_true(wrapped.ze_context() == primary_ctx.ze_context(),
+                   "Wrapped Context must share ze_context");
+        check_true(wrapped.ze_device() == primary_ctx.ze_device(),
+                   "Wrapped Context must share ze_device");
+        check_true(wrapped.sycl_context() == primary_ctx.sycl_context(),
+                   "Wrapped Context must share sycl::context");
+
+        void* p = wrapped.scratch_buffer(1024);
+        check_true(p != nullptr && state.allocs == 1 && state.frees == 0,
+                   "Wrapped scratch_buffer must route through external allocator");
+        // Verify cross-context USM usage on a tiny GEMM
+        const int M = 16, N = 16, K = 16;
+        void* dA = sycl::malloc_device(M * K * sizeof(bf16), primary_ctx.sycl_queue());
+        void* dB = sycl::malloc_device(K * N * sizeof(bf16), primary_ctx.sycl_queue());
+        void* dC = sycl::malloc_device(M * N * sizeof(bf16), primary_ctx.sycl_queue());
+        primary_ctx.sycl_queue().fill<bf16>(static_cast<bf16*>(dA), bf16(1.0f), M * K);
+        primary_ctx.sycl_queue().fill<bf16>(static_cast<bf16*>(dB), bf16(1.0f), K * N);
+        gemm_bf16(wrapped,
+                  TensorView::make_2d(dA, M, K, DType::BF16),
+                  TensorView::make_2d(dB, K, N, DType::BF16),
+                  TensorView::make_2d(dC, M, N, DType::BF16));
+        wrapped.sync_compute();
+        std::vector<bf16> hC(M * N);
+        primary_ctx.sycl_queue().memcpy(hC.data(), dC, M * N * sizeof(bf16)).wait_and_throw();
+        check_true(std::abs(static_cast<float>(hC[0]) - 16.0f) < 1e-2f,
+                   "Wrapped Context GEMM produced wrong value on shared queue");
+        sycl::free(dA, primary_ctx.sycl_queue());
+        sycl::free(dB, primary_ctx.sycl_queue());
+        sycl::free(dC, primary_ctx.sycl_queue());
+    }
+    check_true(state.allocs == state.frees && state.frees == 1,
+               "Wrapped Context destructor must free external scratch");
+    std::printf("  [PASS] Test 8 (shared ze_context, shared queue, external scratch freed)\n");
+}
+
 } // namespace
 
 int main() {
@@ -675,7 +731,8 @@ int main() {
         test_5_graph_fusion_and_dynamic_replay(ctx);
         test_6_copy_engine_overlap(ctx);
         test_7_uncached_doorbell(ctx);
-        std::printf("\nALL 7 AUREX MVP TESTS PASSED (0 ERRORS)\n");
+        test_8_external_queue_wrapper(ctx);
+        std::printf("\nALL 8 AUREX MVP TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());

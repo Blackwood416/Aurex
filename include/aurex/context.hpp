@@ -52,8 +52,18 @@ class Tier3FusionCompiler;
 //   immune to the UR L0 v2 dual-SYCL overlap collapse.
 class Context {
 public:
+    using ExternalAllocFn = void* (*)(size_t bytes, void* user_data);
+    using ExternalFreeFn = void (*)(void* ptr, void* user_data);
+
     Context();
     explicit Context(const sycl::device& dev);
+    // Wraps an existing external in-order Level Zero SYCL queue without
+    // creating a separate SYCL queue or ze_context. Optional scratch hooks
+    // route Context::scratch_buffer() through the caller's USM ledger.
+    explicit Context(const sycl::queue& external_queue,
+                     ExternalAllocFn scratch_alloc = nullptr,
+                     ExternalFreeFn scratch_free = nullptr,
+                     void* scratch_user_data = nullptr);
     ~Context();
 
     Context(const Context&) = delete;
@@ -116,6 +126,9 @@ private:
     void* scratch_ptr_ = nullptr;
     size_t scratch_bytes_ = 0;
     std::vector<void*> retired_scratch_ptrs_;
+    ExternalAllocFn ext_scratch_alloc_ = nullptr;
+    ExternalFreeFn ext_scratch_free_ = nullptr;
+    void* ext_scratch_user_ = nullptr;
 };
 
 } // namespace aurex

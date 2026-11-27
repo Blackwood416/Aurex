@@ -98,6 +98,10 @@ void conv2d_bf16(Context& ctx, const TensorView& input, const TensorView& weight
                  const TensorView* bias, const TensorView& output,
                  const Conv2dParams& params = {});
 
+void conv2d_f16(Context& ctx, const TensorView& input, const TensorView& weight,
+                const TensorView* bias, const TensorView& output,
+                const Conv2dParams& params = {});
+
 void conv2d_f32(Context& ctx, const TensorView& input, const TensorView& weight,
                 const TensorView* bias, const TensorView& output,
                 const Conv2dParams& params = {});
@@ -134,6 +138,10 @@ void pool2d_bf16(Context& ctx, const TensorView& input, const TensorView& output
                  PoolKind kind, int kh, int kw, int stride_h, int stride_w,
                  int pad_h = 0, int pad_w = 0);
 
+void pool2d_f16(Context& ctx, const TensorView& input, const TensorView& output,
+                PoolKind kind, int kh, int kw, int stride_h, int stride_w,
+                int pad_h = 0, int pad_w = 0);
+
 void pool2d_f32(Context& ctx, const TensorView& input, const TensorView& output,
                 PoolKind kind, int kh, int kw, int stride_h, int stride_w,
                 int pad_h = 0, int pad_w = 0);
@@ -141,6 +149,11 @@ void pool2d_f32(Context& ctx, const TensorView& input, const TensorView& output,
 inline void pool2d_bf16(Context& ctx, const TensorView& input, const TensorView& output,
                         const Pool2dParams& p) {
     pool2d_bf16(ctx, input, output, p.kind, p.kh, p.kw, p.stride_h, p.stride_w, p.pad_h, p.pad_w);
+}
+
+inline void pool2d_f16(Context& ctx, const TensorView& input, const TensorView& output,
+                       const Pool2dParams& p) {
+    pool2d_f16(ctx, input, output, p.kind, p.kh, p.kw, p.stride_h, p.stride_w, p.pad_h, p.pad_w);
 }
 
 inline void pool2d_f32(Context& ctx, const TensorView& input, const TensorView& output,
@@ -165,6 +178,11 @@ std::string append_conv2d_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_lis
                                   const TensorView& input, const TensorView& weight,
                                   const TensorView* bias, const TensorView& output,
                                   const Conv2dParams& params = {});
+
+std::string append_conv2d_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                 const TensorView& input, const TensorView& weight,
+                                 const TensorView* bias, const TensorView& output,
+                                 const Conv2dParams& params = {});
 
 std::string append_conv2d_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                  const TensorView& input, const TensorView& weight,
@@ -205,6 +223,11 @@ std::string append_pool2d_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_lis
                                   const TensorView& input, const TensorView& output,
                                   PoolKind kind, int kh, int kw, int stride_h, int stride_w,
                                   int pad_h = 0, int pad_w = 0);
+
+std::string append_pool2d_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                 const TensorView& input, const TensorView& output,
+                                 PoolKind kind, int kh, int kw, int stride_h, int stride_w,
+                                 int pad_h = 0, int pad_w = 0);
 
 std::string append_pool2d_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                  const TensorView& input, const TensorView& output,

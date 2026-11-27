@@ -625,6 +625,95 @@ void test_eltwise_f16(Context& ctx) {
     std::printf("  [PASS] Test 6 (All 5 FP16 Eltwise ops Eager/L0: 0 errors)\n");
 }
 
+// --- Test 7: FP16 Batched MatMul (3D F16->F16 & F16->F32, trans_b F/T, broadcast_b F/T) ---
+void test_bmm_f16(Context& ctx) {
+    std::printf("[Test 7] FP16 BMM (F16 & F32 out, trans_b F/T, broadcast_b F/T)...\n");
+    DeviceArena arena(ctx, 32 * 1024 * 1024);
+
+    struct BmmCase {
+        const char* name;
+        int B, M, N, K;
+        bool trans_b;
+        bool broadcast_b;
+        DType out_dt;
+    };
+    const BmmCase cases[] = {
+        {"3D NN F16->F32 (YOLO attn)", 8, 400, 400, 32, false, false, DType::F32},
+        {"3D NT F16->F16",             4,  64,  96, 48, true,  false, DType::F16},
+        {"3D NN bcast F16->F32",       6,  45,  37, 29, false, true,  DType::F32},
+        {"3D NT bcast F16->F16",       3,  33,  55, 64, true,  true,  DType::F16},
+    };
+
+    for (const auto& c : cases) {
+        arena.reset();
+        const int b_batches = c.broadcast_b ? 1 : c.B;
+        const size_t nA = static_cast<size_t>(c.B) * c.M * c.K;
+        const size_t nB = static_cast<size_t>(b_batches) * c.K * c.N;
+        const size_t nC = static_cast<size_t>(c.B) * c.M * c.N;
+
+        std::vector<f16> hA(nA), hB(nB);
+        fill_f16(hA, 1201 + c.M, -0.5f, 0.5f);
+        fill_f16(hB, 1301 + c.N, -0.5f, 0.5f);
+
+        auto dA = TensorView::make_3d(arena.allocate(nA * 2), c.B, c.M, c.K, DType::F16);
+        auto dB = c.trans_b
+            ? TensorView::make_3d(arena.allocate(nB * 2), b_batches, c.N, c.K, DType::F16)
+            : TensorView::make_3d(arena.allocate(nB * 2), b_batches, c.K, c.N, DType::F16);
+        const size_t out_elem = (c.out_dt == DType::F32) ? 4 : 2;
+        auto dC = TensorView::make_3d(arena.allocate(nC * out_elem), c.B, c.M, c.N, c.out_dt);
+
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+
+        bmm_f16(ctx, dA, dB, dC, c.trans_b, c.broadcast_b);
+        ctx.sync_compute();
+
+        auto eval_ref = [&](int b, int m, int n) -> double {
+            const int bb = c.broadcast_b ? 0 : b;
+            double acc = 0.0;
+            for (int k = 0; k < c.K; ++k) {
+                const double av = static_cast<float>(hA[(static_cast<size_t>(b) * c.M + m) * c.K + k]);
+                const size_t bi = c.trans_b
+                    ? (static_cast<size_t>(bb) * c.N + n) * c.K + k
+                    : (static_cast<size_t>(bb) * c.K + k) * c.N + n;
+                acc += av * static_cast<float>(hB[bi]);
+            }
+            return acc;
+        };
+
+        int errs = 0;
+        if (c.out_dt == DType::F32) {
+            std::vector<float> hC(nC);
+            ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+            for (int b = 0; b < c.B; ++b) {
+                for (int m = 0; m < c.M; ++m) {
+                    for (int n = 0; n < c.N; ++n) {
+                        const double ref = eval_ref(b, m, n);
+                        const double got = hC[(static_cast<size_t>(b) * c.M + m) * c.N + n];
+                        const double tol = 2e-2 + 1e-2 * std::abs(ref);
+                        if (!(std::abs(got - ref) <= tol) || std::isnan(got)) ++errs;
+                    }
+                }
+            }
+        } else {
+            std::vector<f16> hC(nC);
+            ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+            for (int b = 0; b < c.B; ++b) {
+                for (int m = 0; m < c.M; ++m) {
+                    for (int n = 0; n < c.N; ++n) {
+                        const double ref = eval_ref(b, m, n);
+                        const double got = static_cast<float>(hC[(static_cast<size_t>(b) * c.M + m) * c.N + n]);
+                        const double tol = 2e-2 + 1e-2 * std::abs(ref);
+                        if (!(std::abs(got - ref) <= tol) || std::isnan(got)) ++errs;
+                    }
+                }
+            }
+        }
+        check_true(errs == 0, c.name);
+    }
+    std::printf("  [PASS] Test 7 (4 BMM FP16 configs F16/F32 out: 0 errors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -643,6 +732,7 @@ int main() {
         test_rope_f16(ctx);
         test_sdpa_decode_f16(ctx);
         test_eltwise_f16(ctx);
+        test_bmm_f16(ctx);
 
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / privateMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();

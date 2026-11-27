@@ -3752,6 +3752,93 @@ void gemm_f16(Context& ctx, const TensorView& A, const TensorView& B,
     }
 }
 
+void bmm_f16(Context& ctx, const TensorView& A, const TensorView& B,
+             const TensorView& C, bool trans_b, bool broadcast_b) {
+    if (!A.valid() || !B.valid() || !C.valid()) {
+        throw AurexException("bmm_f16: invalid tensor view");
+    }
+    if (A.dtype != DType::F16 || B.dtype != DType::F16 ||
+        (C.dtype != DType::F16 && C.dtype != DType::F32)) {
+        throw AurexException("bmm_f16: A and B must be F16, C must be F16 or F32");
+    }
+    if ((A.ndim != 3 && A.ndim != 4) || C.ndim != A.ndim) {
+        throw AurexException("bmm_f16: A and C must both be 3D or 4D");
+    }
+
+    const int64_t batch = (A.ndim == 3) ? A.shape[0] : (A.shape[0] * A.shape[1]);
+    const int64_t M = (A.ndim == 3) ? A.shape[1] : A.shape[2];
+    const int64_t K = (A.ndim == 3) ? A.shape[2] : A.shape[3];
+    const int64_t N = (A.ndim == 3) ? C.shape[2] : C.shape[3];
+    if (C.shape[0] != A.shape[0] || C.shape[1] != A.shape[1] ||
+        (A.ndim == 4 && C.shape[2] != A.shape[2])) {
+        throw AurexException("bmm_f16: C batch/M mismatch");
+    }
+
+    const bool is_nt = trans_b || (B.layout == BLayout::ColMajorNT);
+    int64_t b_batch = 1;
+    int64_t b_d0 = 0;
+    int64_t b_d1 = 0;
+    if (B.ndim == 2) {
+        if (!broadcast_b && batch != 1) {
+            throw AurexException("bmm_f16: 2D B requires broadcast_b=true (or batch==1)");
+        }
+        b_d0 = B.shape[0];
+        b_d1 = B.shape[1];
+    } else if (B.ndim == 3) {
+        b_batch = B.shape[0];
+        b_d0 = B.shape[1];
+        b_d1 = B.shape[2];
+    } else if (B.ndim == 4) {
+        b_batch = B.shape[0] * B.shape[1];
+        b_d0 = B.shape[2];
+        b_d1 = B.shape[3];
+    } else {
+        throw AurexException("bmm_f16: unsupported B ndim");
+    }
+    if (b_batch != batch && !(broadcast_b && b_batch == 1)) {
+        throw AurexException("bmm_f16: B batch mismatch");
+    }
+    if (is_nt) {
+        if (b_d0 != N || b_d1 != K) {
+            throw AurexException("bmm_f16 (NT): B shape must be [..., N, K]");
+        }
+    } else {
+        if (b_d0 != K || b_d1 != N) {
+            throw AurexException("bmm_f16 (NN): B shape must be [..., K, N]");
+        }
+    }
+
+    GemmF16Dims d;
+    d.M = static_cast<int>(M);
+    d.N = static_cast<int>(N);
+    d.K = static_cast<int>(K);
+    d.is_nt = is_nt;
+    d.out_f32 = (C.dtype == DType::F32);
+    const int64_t stride_a = M * K;
+    const int64_t stride_b = (b_batch == 1 && (broadcast_b || batch == 1)) ? 0 : (K * N);
+    const int64_t stride_c = M * N;
+    const f16* ap = A.ptr<f16>();
+    const f16* bp = B.ptr<f16>();
+    const BLayout blay = is_nt ? BLayout::ColMajorNT : BLayout::RowMajor;
+    for (int64_t b = 0; b < batch; ++b) {
+        const auto a_slice = TensorView::make_2d(
+            const_cast<f16*>(ap + b * stride_a), M, K, DType::F16);
+        const auto b_slice = TensorView::make_2d(
+            const_cast<f16*>(bp + b * stride_b), b_d0, b_d1, DType::F16, blay);
+        void* c_ptr = d.out_f32
+            ? static_cast<void*>(C.ptr<float>() + b * stride_c)
+            : static_cast<void*>(C.ptr<f16>() + b * stride_c);
+        const auto c_slice = TensorView::make_2d(c_ptr, M, N, C.dtype);
+        if (d.out_f32) {
+            launch_gemm_f16_eager_typed<float>(
+                ctx, a_slice, b_slice, c_slice, EpilogueKind::None, nullptr, nullptr, d);
+        } else {
+            launch_gemm_f16_eager_typed<f16>(
+                ctx, a_slice, b_slice, c_slice, EpilogueKind::None, nullptr, nullptr, d);
+        }
+    }
+}
+
 void gemv_f16(Context& ctx, const TensorView& W_nk, const TensorView& x,
               const TensorView& y) {
     if (!W_nk.valid() || !x.valid() || !y.valid() || W_nk.ndim != 2 ||
