@@ -779,8 +779,12 @@ void test_grouped_swiglu_and_n32_gemm(Context& ctx) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        bool do_bench = false;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--bench") do_bench = true;
+        }
         Context ctx;
         const auto& info = ctx.device_info();
         std::printf("=========================================================================\n");
@@ -793,6 +797,37 @@ int main() {
         test_gemm_w8a16(ctx);
         test_gemm_w8a8(ctx);
         test_grouped_swiglu_and_n32_gemm(ctx);
+
+        if (do_bench) {
+            constexpr int N = 248320, K = 2560, G = 64, NG = K / G;
+            const size_t w_bytes = static_cast<size_t>(N) * K;
+            const size_t s_bytes = static_cast<size_t>(N) * NG * sizeof(float);
+            DeviceArena bench_arena(ctx, w_bytes + s_bytes + 16 * 1024 * 1024);
+            auto dW = TensorView::make_2d(bench_arena.allocate(w_bytes), N, K, DType::I8);
+            auto dS = TensorView::make_2d(bench_arena.allocate(s_bytes), N, NG, DType::F32);
+            auto dX = TensorView::make_2d(bench_arena.allocate(4 * K * 2), 4, K, DType::BF16);
+            auto dY = TensorView::make_2d(bench_arena.allocate(4 * N * 2), 4, N, DType::BF16);
+            ctx.sycl_queue().memset(dW.data, 1, w_bytes);
+            ctx.sycl_queue().memset(dS.data, 0, s_bytes);
+            ctx.sycl_queue().memset(dX.data, 0, 4 * K * 2);
+            ctx.sycl_queue().wait_and_throw();
+            const double bytes_total = static_cast<double>(w_bytes + s_bytes);
+            std::printf("\n=== W8A16 LM Head Bench (N=%d, K=%d, G=%d, %.1f MiB) ===\n",
+                        N, K, G, bytes_total / (1024.0 * 1024.0));
+            for (int rows : {1, 2, 3, 4}) {
+                auto x_v = TensorView::make_2d(dX.data, rows, K, DType::BF16);
+                auto y_v = TensorView::make_2d(dY.data, rows, N, DType::BF16);
+                for (int i = 0; i < 5; ++i) gemv_w8a16_bf16(ctx, dW, dS, x_v, y_v, G);
+                ctx.sycl_queue().wait_and_throw();
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < 30; ++i) gemv_w8a16_bf16(ctx, dW, dS, x_v, y_v, G);
+                ctx.sycl_queue().wait_and_throw();
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 30.0;
+                const double gbps = (bytes_total / 1e9) / (ms / 1e3);
+                std::printf("  rows=%d | %.3f ms (%.1f GB/s)\n", rows, ms, gbps);
+            }
+        }
 
         std::printf("\n=== Kernel Hardware Diagnostics ===\n");
         ctx.dump_kernel_diagnostics();

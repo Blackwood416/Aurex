@@ -1616,20 +1616,117 @@ SYCL_ESIMD_FUNCTION inline void gemv_w8a16_esimd_fast_body(
         }
     };
 
-    esimd_simd<WElT, 64> w_cur = esimd::block_load<WElT, 64>(w_row, props_w64);
-    float s0_cur = 0.0f, s1_cur = 0.0f, z0_cur = 128.0f, z1_cur = 128.0f;
-    load_sz(0, s0_cur, s1_cur, z0_cur, z1_cur);
-    for (int b = 0; b < nblk - 1; ++b) {
-        esimd_simd<WElT, 64> w_nxt =
-            esimd::block_load<WElT, 64>(w_row + ((b + 1) << 6), props_w64);
-        float s0_nxt = 0.0f, s1_nxt = 0.0f, z0_nxt = 128.0f, z1_nxt = 128.0f;
-        load_sz(b + 1, s0_nxt, s1_nxt, z0_nxt, z1_nxt);
-        process_chunk(w_cur, b << 6, s0_cur, s1_cur, z0_cur, z1_cur);
-        w_cur = w_nxt;
-        s0_cur = s0_nxt; s1_cur = s1_nxt;
-        z0_cur = z0_nxt; z1_cur = z1_nxt;
+    if ((K & 255) == 0 && group_size == 64) {
+        constexpr esimd::properties props_s16{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s8{
+            esimd::alignment<8>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_z4{
+            esimd::alignment<4>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+        auto load_w256 = [&](int k) SYCL_ESIMD_FUNCTION -> esimd_simd<WElT, 256> {
+            auto u = esimd::block_load<uint32_t, 64>(
+                reinterpret_cast<const uint32_t*>(w_row + k), props_w64);
+            return u.template bit_cast_view<WElT>().read();
+        };
+        auto load_s4 = [&](int g) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
+            if constexpr (ScaleBf16) {
+                return esimd::convert<float>(esimd::block_load<bf16, 4>(
+                    static_cast<const bf16*>(scales_raw) + s_off + g, props_s8));
+            } else {
+                return esimd::block_load<float, 4>(
+                    static_cast<const float*>(scales_raw) + s_off + g, props_s16);
+            }
+        };
+        auto load_z4 = [&](int g) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
+            if constexpr (HasZp) {
+                return esimd::convert<float>(esimd::block_load<uint8_t, 4>(
+                    zp_u8 + s_off + g, props_z4));
+            } else {
+                return esimd_simd<float, 4>(128.0f);
+            }
+        };
+
+        auto process_256 = [&](esimd_simd<WElT, 256>& w256, int k_base,
+                               const esimd_simd<float, 4>& sc4,
+                               const esimd_simd<float, 4>& zp4) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int k = k_base + (sub << 6);
+                const float s0 = sc4[sub];
+                const float z0 = zp4[sub];
+                esimd_simd<bf16, 64> xrow[StaticRows];
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    xrow[r] = esimd::block_load<bf16, 64>(X + static_cast<size_t>(r) * K + k, props_x64);
+                }
+                esimd_simd<float, 32> w_lo = esimd::convert<float>(w256.template select<32, 1>(sub * 64).read());
+                esimd_simd<float, 32> w_hi = esimd::convert<float>(w256.template select<32, 1>(sub * 64 + 32).read());
+                if constexpr (IsU8) {
+                    w_lo = (w_lo - z0) * s0;
+                    w_hi = (w_hi - z0) * s0;
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<float, 32> xl = esimd::convert<float>(xrow[r].template select<32, 1>(0).read());
+                        esimd_simd<float, 32> xh = esimd::convert<float>(xrow[r].template select<32, 1>(32).read());
+                        acc[r] += w_lo * xl;
+                        acc[r] += w_hi * xh;
+                    }
+                } else if constexpr (StaticRows == 1) {
+                    esimd_simd<float, 32> xl = esimd::convert<float>(xrow[0].template select<32, 1>(0).read());
+                    esimd_simd<float, 32> xh = esimd::convert<float>(xrow[0].template select<32, 1>(32).read());
+                    esimd_simd<float, 32> grp = w_lo * xl + w_hi * xh;
+                    acc[0] += grp * s0;
+                } else {
+                    w_lo *= s0;
+                    w_hi *= s0;
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<float, 32> xl = esimd::convert<float>(xrow[r].template select<32, 1>(0).read());
+                        esimd_simd<float, 32> xh = esimd::convert<float>(xrow[r].template select<32, 1>(32).read());
+                        acc[r] += w_lo * xl;
+                        acc[r] += w_hi * xh;
+                    }
+                }
+            }
+        };
+
+        const int n256 = K >> 8;
+        esimd_simd<WElT, 256> w_cur = load_w256(0);
+        esimd_simd<float, 4> s_cur = load_s4(0);
+        esimd_simd<float, 4> z_cur = load_z4(0);
+        for (int b = 0; b < n256 - 1; ++b) {
+            esimd_simd<WElT, 256> w_nxt = load_w256((b + 1) << 8);
+            esimd_simd<float, 4> s_nxt = load_s4((b + 1) << 2);
+            esimd_simd<float, 4> z_nxt = load_z4((b + 1) << 2);
+            process_256(w_cur, b << 8, s_cur, z_cur);
+            w_cur = w_nxt;
+            s_cur = s_nxt;
+            z_cur = z_nxt;
+        }
+        process_256(w_cur, (n256 - 1) << 8, s_cur, z_cur);
+    } else {
+        esimd_simd<WElT, 64> w_cur = esimd::block_load<WElT, 64>(w_row, props_w64);
+        float s0_cur = 0.0f, s1_cur = 0.0f, z0_cur = 128.0f, z1_cur = 128.0f;
+        load_sz(0, s0_cur, s1_cur, z0_cur, z1_cur);
+        for (int b = 0; b < nblk - 1; ++b) {
+            esimd_simd<WElT, 64> w_nxt =
+                esimd::block_load<WElT, 64>(w_row + ((b + 1) << 6), props_w64);
+            float s0_nxt = 0.0f, s1_nxt = 0.0f, z0_nxt = 128.0f, z1_nxt = 128.0f;
+            load_sz(b + 1, s0_nxt, s1_nxt, z0_nxt, z1_nxt);
+            process_chunk(w_cur, b << 6, s0_cur, s1_cur, z0_cur, z1_cur);
+            w_cur = w_nxt;
+            s0_cur = s0_nxt; s1_cur = s1_nxt;
+            z0_cur = z0_nxt; z1_cur = z1_nxt;
+        }
+        process_chunk(w_cur, (nblk - 1) << 6, s0_cur, s1_cur, z0_cur, z1_cur);
     }
-    process_chunk(w_cur, (nblk - 1) << 6, s0_cur, s1_cur, z0_cur, z1_cur);
 
 #pragma unroll
     for (int r = 0; r < StaticRows; ++r) {
