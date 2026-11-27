@@ -26,6 +26,7 @@ endif()
 option(AUREX_BUILD_TESTS "Build Aurex GPU verification tests" ${PROJECT_IS_TOP_LEVEL})
 option(AUREX_BUILD_BENCH "Build Aurex GPU benchmarks" ${PROJECT_IS_TOP_LEVEL})
 option(AUREX_BUILD_ONEDNN_BENCH "Build Aurex vs oneDNN head-to-head benchmark (if oneDNN is found)" ${PROJECT_IS_TOP_LEVEL})
+option(AUREX_SYCL_AOT_DG2 "Compile Aurex SYCL/ESIMD kernels AOT for Intel Arc DG2 (A770)" OFF)
 
 # --- Level Zero SDK discovery ---
 set(AUREX_LEVEL_ZERO_ROOT "" CACHE PATH "Level Zero SDK root directory")
@@ -101,9 +102,20 @@ target_include_directories(aurex SYSTEM PUBLIC "${AUREX_L0_INCLUDE_DIR}")
 set(AUREX_SYCL_BACKEND_OPTS
     "-Xfinalizer -SBIDBundle -Xfinalizer -SWSBDepReduction -Xfinalizer -nopresched -Xfinalizer -twoSrcBundleBCR")
 
+if(AUREX_SYCL_AOT_DG2)
+    set(AUREX_SYCL_TARGET_OPTS -fsycl-targets=spir64_gen)
+    set(AUREX_SYCL_XS_ARG
+        "SHELL:-Xs \"-device dg2 -options \\\"${AUREX_SYCL_BACKEND_OPTS}\\\"\"")
+else()
+    set(AUREX_SYCL_TARGET_OPTS)
+    set(AUREX_SYCL_XS_ARG
+        "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\"")
+endif()
+
 if(MSVC)
     target_compile_options(aurex PUBLIC
         -fsycl
+        ${AUREX_SYCL_TARGET_OPTS}
         /EHsc
     )
     target_compile_options(aurex PRIVATE
@@ -114,10 +126,14 @@ if(MSVC)
     )
     target_link_options(aurex PUBLIC
         -fsycl
-        "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\""
+        ${AUREX_SYCL_TARGET_OPTS}
+        "${AUREX_SYCL_XS_ARG}"
     )
 else()
-    target_compile_options(aurex PUBLIC -fsycl)
+    target_compile_options(aurex PUBLIC
+        -fsycl
+        ${AUREX_SYCL_TARGET_OPTS}
+    )
     target_compile_options(aurex PRIVATE
         -O2
         -std=c++20
@@ -126,7 +142,8 @@ else()
     )
     target_link_options(aurex PUBLIC
         -fsycl
-        "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\""
+        ${AUREX_SYCL_TARGET_OPTS}
+        "${AUREX_SYCL_XS_ARG}"
     )
 endif()
 
