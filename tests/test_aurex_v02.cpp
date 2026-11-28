@@ -1651,6 +1651,204 @@ void test_f2_dynamic_decode_graph(Context& ctx) {
                 g.stats().arena_bytes_used);
 }
 
+// --- Test F3: Hybrid Decode Graph (Grouped GDN + Gated Full-Attn Partial RoPE + Fused BF16 SwiGLU GEMV, 4 steps, 0 rebuilds) ---
+void test_f3_hybrid_decode_graph(Context& ctx) {
+    std::printf("[Test F3] Hybrid Decode Graph (Grouped GDN + Gated FullAttn PartialRoPE + GemvBf16GateUpSwiGLU, 4 steps, 0 rebuilds)...\n");
+    constexpr int V = 16, H = 128, FF = 256, MaxSeq = 16;
+    // Layer 0: Grouped DeltaNet (q_heads=1, v_heads=2, head_dim=128, kernel=4, conv_rows=3)
+    constexpr int LqH = 1, LvH = 2, LD = 128;
+    constexpr int LQkvD = (2 * LqH + LvH) * LD; // 512
+    constexpr int LZD = LvH * LD;               // 256
+    constexpr int LAllD = LQkvD + LZD + 2 * LvH; // 772
+    // Layer 1: Gated Full Attention (Hq=2, Hkv=1, D=256, rotary_dim=64)
+    constexpr int FHq = 2, FHkv = 1, FD = 256, FRot = 64;
+    constexpr int FQD = FHq * FD, FKVD = FHkv * FD;
+    constexpr int FQkvD = 2 * FQD + 2 * FKVD; // 1536
+    constexpr float eps = 1e-6f;
+    constexpr float theta = 10000000.0f;
+
+    DeviceArena arena(ctx, 16 * 1024 * 1024, 256);
+    std::vector<bf16> hEmbed(V * H), hLn0a(H), hLn0b(H), hLn1a(H), hLn1b(H), hLnF(H);
+    std::vector<bf16> hWlinAll(LAllD * H), hWlinO(H * LZD), hWgu0(2 * FF * H), hWd0(H * FF);
+    std::vector<bf16> hConvW(LQkvD * 4), hDtBias(LvH);
+    std::vector<float> hNormW(LD), hALog(LvH);
+    std::vector<bf16> hWqkv(FQkvD * H), hWo(H * FQD), hQN(FD), hKN(FD), hWgu1(2 * FF * H), hWd1(H * FF), hWlm(V * H);
+
+    fill_bf16(hEmbed, 2001, -0.3f, 0.3f);
+    fill_bf16(hLn0a, 2002, 0.8f, 1.2f);
+    fill_bf16(hLn0b, 2003, 0.8f, 1.2f);
+    fill_bf16(hLn1a, 2004, 0.8f, 1.2f);
+    fill_bf16(hLn1b, 2005, 0.8f, 1.2f);
+    fill_bf16(hLnF, 2006, 0.8f, 1.2f);
+    fill_bf16(hWlinAll, 2007, -0.12f, 0.12f);
+    fill_bf16(hWlinO, 2008, -0.12f, 0.12f);
+    fill_bf16(hWgu0, 2009, -0.12f, 0.12f);
+    fill_bf16(hWd0, 2010, -0.12f, 0.12f);
+    fill_bf16(hConvW, 2011, -0.25f, 0.25f);
+    fill_bf16(hDtBias, 2012, -0.5f, 0.5f);
+    fill_f32(hNormW, 2013, 0.8f, 1.2f);
+    fill_f32(hALog, 2014, -1.0f, 0.5f);
+    fill_bf16(hWqkv, 2015, -0.12f, 0.12f);
+    fill_bf16(hWo, 2016, -0.12f, 0.12f);
+    fill_bf16(hQN, 2017, 0.8f, 1.2f);
+    fill_bf16(hKN, 2018, 0.8f, 1.2f);
+    fill_bf16(hWgu1, 2019, -0.12f, 0.12f);
+    fill_bf16(hWd1, 2020, -0.12f, 0.12f);
+    fill_bf16(hWlm, 2021, -0.12f, 0.12f);
+
+    auto up2d = [&](const std::vector<bf16>& h, int64_t r, int64_t c, BLayout lay = BLayout::RowMajor) {
+        auto v = TensorView::make_2d(arena.allocate(h.size() * 2), r, c, DType::BF16, lay);
+        ctx.copy_sync(v.data, h.data(), v.nbytes());
+        return v;
+    };
+    auto up1d_bf16 = [&](const std::vector<bf16>& h) {
+        auto v = TensorView::make_1d(arena.allocate(h.size() * 2), static_cast<int64_t>(h.size()), DType::BF16);
+        ctx.copy_sync(v.data, h.data(), v.nbytes());
+        return v;
+    };
+    auto up1d_f32 = [&](const std::vector<float>& h) {
+        auto v = TensorView::make_1d(arena.allocate(h.size() * 4), static_cast<int64_t>(h.size()), DType::F32);
+        ctx.copy_sync(v.data, h.data(), v.nbytes());
+        return v;
+    };
+
+    auto dEmbed = up2d(hEmbed, V, H);
+    auto dLn0a = up1d_bf16(hLn0a), dLn0b = up1d_bf16(hLn0b);
+    auto dLn1a = up1d_bf16(hLn1a), dLn1b = up1d_bf16(hLn1b), dLnF = up1d_bf16(hLnF);
+    auto dWlinAll = up2d(hWlinAll, LAllD, H, BLayout::ColMajorNT);
+    auto dWlinO = up2d(hWlinO, H, LZD, BLayout::ColMajorNT);
+    auto dWgu0 = up2d(hWgu0, 2 * FF, H, BLayout::ColMajorNT);
+    auto dWd0 = up2d(hWd0, H, FF, BLayout::ColMajorNT);
+    auto dConvW = up2d(hConvW, LQkvD, 4);
+    auto dNormW = up1d_f32(hNormW), dALog = up1d_f32(hALog), dDtBias = up1d_bf16(hDtBias);
+    auto dWqkv = up2d(hWqkv, FQkvD, H, BLayout::ColMajorNT);
+    auto dWo = up2d(hWo, H, FQD, BLayout::ColMajorNT);
+    auto dQN = up1d_bf16(hQN), dKN = up1d_bf16(hKN);
+    auto dWgu1 = up2d(hWgu1, 2 * FF, H, BLayout::ColMajorNT);
+    auto dWd1 = up2d(hWd1, H, FF, BLayout::ColMajorNT);
+    auto dWlm = up2d(hWlm, V, H, BLayout::ColMajorNT);
+
+    // Graph-owned persistent states vs Eager reference states
+    auto alloc_zero = [&](size_t bytes) {
+        void* p = arena.allocate(bytes, 256);
+        ctx.sycl_queue().memset(p, 0, bytes);
+        return p;
+    };
+    auto dTok = TensorView::make_1d(arena.allocate(4), 1, DType::I32);
+    auto dStateG = TensorView::make_3d(alloc_zero(static_cast<size_t>(LvH) * LD * LD * 4), LvH, LD, LD, DType::F32);
+    auto dConvSG = TensorView::make_2d(alloc_zero(static_cast<size_t>(3) * LQkvD * 4), 3, LQkvD, DType::F32);
+    auto dKcG = TensorView::make_3d(alloc_zero(static_cast<size_t>(FHkv) * MaxSeq * FD * 2), FHkv, MaxSeq, FD, DType::BF16);
+    auto dVcG = TensorView::make_3d(alloc_zero(static_cast<size_t>(FHkv) * MaxSeq * FD * 2), FHkv, MaxSeq, FD, DType::BF16);
+    auto dLogitsG = TensorView::make_2d(arena.allocate(V * 2), 1, V, DType::BF16);
+
+    auto dStateE = TensorView::make_3d(alloc_zero(static_cast<size_t>(LvH) * LD * LD * 4), LvH, LD, LD, DType::F32);
+    auto dConvSE = TensorView::make_2d(alloc_zero(static_cast<size_t>(3) * LQkvD * 4), 3, LQkvD, DType::F32);
+    auto dKcE = TensorView::make_3d(alloc_zero(static_cast<size_t>(FHkv) * MaxSeq * FD * 2), FHkv, MaxSeq, FD, DType::BF16);
+    auto dVcE = TensorView::make_3d(alloc_zero(static_cast<size_t>(FHkv) * MaxSeq * FD * 2), FHkv, MaxSeq, FD, DType::BF16);
+    auto dHidE = TensorView::make_2d(arena.allocate(H * 2), 1, H, DType::BF16);
+    auto dNormE = TensorView::make_2d(arena.allocate(H * 2), 1, H, DType::BF16);
+    auto dLinAllE = TensorView::make_2d(arena.allocate(LAllD * 2), 1, LAllD, DType::BF16);
+    auto dLinOutE = TensorView::make_2d(arena.allocate(LZD * 2), 1, LZD, DType::BF16);
+    auto dResTmpE = TensorView::make_2d(arena.allocate(H * 2), 1, H, DType::BF16);
+    auto dActE = TensorView::make_2d(arena.allocate(FF * 2), 1, FF, DType::BF16);
+    auto dFQkvE = TensorView::make_2d(arena.allocate(FQkvD * 2), 1, FQkvD, DType::BF16);
+    auto dQE = TensorView::make_2d(arena.allocate(FQD * 2), 1, FQD, DType::BF16);
+    auto dGateE = TensorView::make_2d(arena.allocate(FQD * 2), 1, FQD, DType::BF16);
+    auto dAttnE = TensorView::make_2d(arena.allocate(FQD * 2), 1, FQD, DType::BF16);
+    auto dLogitsE = TensorView::make_2d(arena.allocate(V * 2), 1, V, DType::BF16);
+    ctx.sycl_queue().wait_and_throw();
+
+    // Compile Hybrid Graph
+    DeviceArena work(ctx, 4 * 1024 * 1024, 256);
+    GraphBuilder gb(ctx, work);
+    auto tEmbed = gb.bind_external(dEmbed), tTok = gb.bind_external(dTok);
+    auto tLn0a = gb.bind_external(dLn0a), tLn0b = gb.bind_external(dLn0b);
+    auto tLn1a = gb.bind_external(dLn1a), tLn1b = gb.bind_external(dLn1b), tLnF = gb.bind_external(dLnF);
+    auto tWlinAll = gb.bind_external(dWlinAll), tWlinO = gb.bind_external(dWlinO);
+    auto tWgu0 = gb.bind_external(dWgu0), tWd0 = gb.bind_external(dWd0);
+    auto tConvW = gb.bind_external(dConvW), tNormW = gb.bind_external(dNormW);
+    auto tALog = gb.bind_external(dALog), tDtBias = gb.bind_external(dDtBias);
+    auto tState = gb.bind_external(dStateG), tConvS = gb.bind_external(dConvSG);
+    auto tWqkv = gb.bind_external(dWqkv), tWo = gb.bind_external(dWo);
+    auto tQN = gb.bind_external(dQN), tKN = gb.bind_external(dKN);
+    auto tKc = gb.bind_external(dKcG), tVc = gb.bind_external(dVcG);
+    auto tWgu1 = gb.bind_external(dWgu1), tWd1 = gb.bind_external(dWd1), tWlm = gb.bind_external(dWlm);
+    auto tLogits = gb.bind_external(dLogitsG);
+
+    auto tHidden = gb.embedding_lookup_bf16(tEmbed, tTok);
+    auto tNorm = gb.rmsnorm_bf16(tHidden, tLn0a, eps);
+    // Layer 0: DeltaNet + FFN
+    auto tLinAll = gb.gemv_bf16(tWlinAll, tNorm);
+    auto tLinOut = gb.gdn_decode_bf16_ctrl(tLinAll, tConvW, tNormW, tALog, tDtBias, tState, tConvS, LqH, LvH, eps);
+    auto tO0 = gb.gemv_bf16(tWlinO, tLinOut);
+    tNorm = gb.fused_add_rmsnorm_bf16(tHidden, tO0, tLn0b, eps, tHidden);
+    auto tAct0 = gb.gemv_bf16_gate_up_swiglu(tWgu0, tNorm);
+    auto tDown0 = gb.gemv_bf16(tWd0, tAct0);
+    tNorm = gb.fused_add_rmsnorm_bf16(tHidden, tDown0, tLn1a, eps, tHidden);
+    // Layer 1: Gated Full Attention (Partial RoPE) + FFN
+    auto tFQkv = gb.gemv_bf16(tWqkv, tNorm);
+    auto tGate = gb.alloc_virtual_2d(1, FQD, DType::BF16);
+    auto tQ = gb.decode_prepare_qgkv_partial_bf16_ctrl(
+        tFQkv, tQN, tKN, tKc, tVc, tGate, FHq, FHkv, FD, FRot, theta, eps);
+    auto tAttn = gb.sdpa_decode_bf16_ctrl(tQ, tKc, tVc, FHq, FHkv, MaxSeq);
+    auto tGated = gb.sigmoid_mul_bf16(tAttn, tGate, tAttn);
+    auto tO1 = gb.gemv_bf16(tWo, tGated);
+    tNorm = gb.fused_add_rmsnorm_bf16(tHidden, tO1, tLn1b, eps, tHidden);
+    auto tAct1 = gb.gemv_bf16_gate_up_swiglu(tWgu1, tNorm);
+    auto tDown1 = gb.gemv_bf16(tWd1, tAct1);
+    tNorm = gb.fused_add_rmsnorm_bf16(tHidden, tDown1, tLnF, eps, tHidden);
+    gb.gemv_bf16(tWlm, tNorm, tLogits);
+
+    ExecutableGraph g = gb.compile(true, false);
+    check_true(g.device_control_ptr() != nullptr, "F3: Hybrid GraphControl allocated");
+
+    // Step through 4 autoregressive positions (wraps conv_head 0->1->2->0!) and verify BITWISE match vs eager!
+    const int32_t tokens[4] = {1, 5, 9, 13};
+    for (int step = 0; step < 4; ++step) {
+        const int conv_head = step % 3;
+        ctx.copy_sync(dTok.data, &tokens[step], sizeof(int32_t));
+        GraphControl ctrl{};
+        ctrl.step = step;
+        ctrl.seq_len = step + 1;
+        ctrl.slots[0] = conv_head;
+        g.update_control(ctrl);
+        g.replay(true);
+
+        // Eager reference using symmetric Aurex eager APIs
+        ctx.copy_sync(dHidE.data, hEmbed.data() + static_cast<size_t>(tokens[step]) * H, H * sizeof(bf16));
+        rmsnorm_bf16(ctx, dHidE, dLn0a, dNormE, eps);
+        gemv_bf16(ctx, dWlinAll, dNormE, dLinAllE);
+        gdn_decode_bf16(ctx, dLinAllE, dConvW, dNormW, dALog, dDtBias, dStateE, dConvSE, dLinOutE, conv_head, LqH, LvH, eps);
+        gemv_bf16(ctx, dWlinO, dLinOutE, dResTmpE);
+        fused_add_rmsnorm_bf16(ctx, dHidE, dResTmpE, dLn0b, dHidE, dNormE, eps);
+        gemv_bf16_gate_up_swiglu(ctx, dWgu0, dNormE, dActE);
+        gemv_bf16(ctx, dWd0, dActE, dResTmpE);
+        fused_add_rmsnorm_bf16(ctx, dHidE, dResTmpE, dLn1a, dHidE, dNormE, eps);
+        gemv_bf16(ctx, dWqkv, dNormE, dFQkvE);
+        decode_prepare_qgkv_partial_bf16(ctx, dFQkvE, dQN, dKN, dKcE, dVcE, dQE, dGateE, step, FHq, FHkv, FD, FRot, theta, eps);
+        sdpa_decode_bf16(ctx, dQE, dKcE, dVcE, dAttnE, FHq, FHkv, step + 1, MaxSeq);
+        sigmoid_mul_bf16(ctx, dAttnE, dGateE, dAttnE);
+        gemv_bf16(ctx, dWo, dAttnE, dResTmpE);
+        fused_add_rmsnorm_bf16(ctx, dHidE, dResTmpE, dLn1b, dHidE, dNormE, eps);
+        gemv_bf16_gate_up_swiglu(ctx, dWgu1, dNormE, dActE);
+        gemv_bf16(ctx, dWd1, dActE, dResTmpE);
+        fused_add_rmsnorm_bf16(ctx, dHidE, dResTmpE, dLnF, dHidE, dNormE, eps);
+        gemv_bf16(ctx, dWlm, dNormE, dLogitsE);
+        ctx.sycl_queue().wait_and_throw();
+
+        std::vector<bf16> hG(V), hE(V);
+        ctx.copy_sync(hG.data(), dLogitsG.data, dLogitsG.nbytes());
+        ctx.copy_sync(hE.data(), dLogitsE.data, dLogitsE.nbytes());
+        int errs = 0;
+        for (int v = 0; v < V; ++v) {
+            if (hG[v] != hE[v]) ++errs;
+        }
+        check_true(errs == 0, "F3: Hybrid decode graph step logits BITWISE match eager");
+    }
+    std::printf("  [PASS] Test F3 (Hybrid 4-step Grouped GDN + Gated FullAttn Decode Graph: 0 bitwise errors, arena=%zu B)\n",
+                g.stats().arena_bytes_used);
+}
+
 } // namespace
 
 int main() {
@@ -1671,7 +1869,8 @@ int main() {
         test_e1_graph_safety_and_lifetime(ctx);
         test_f1_custom_l0_and_packed_swiglu(ctx);
         test_f2_dynamic_decode_graph(ctx);
-        std::printf("\nALL 11 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        test_f3_hybrid_decode_graph(ctx);
+        std::printf("\nALL 12 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());

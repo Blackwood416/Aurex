@@ -150,6 +150,24 @@ public:
                                           int head_dim, float eps,
                                           TensorId q_out = {});
 
+    TensorId decode_prepare_qgkv_partial_bf16_ctrl(TensorId full_qkv, TensorId q_norm,
+                                                   TensorId k_norm, TensorId k_cache,
+                                                   TensorId v_cache, TensorId gate_out,
+                                                   int num_heads_q, int num_heads_kv,
+                                                   int head_dim, int rotary_dim,
+                                                   float theta, float eps,
+                                                   TensorId q_out = {});
+
+    TensorId gdn_decode_bf16_ctrl(TensorId linear_all, TensorId conv_w,
+                                  TensorId norm_w, TensorId a_log, TensorId dt_bias,
+                                  TensorId state, TensorId conv_state,
+                                  int q_heads, int v_heads, float eps,
+                                  float scale = 0.0f, TensorId out = {});
+
+    TensorId sigmoid_mul_bf16(TensorId x, TensorId gate, TensorId out = {});
+
+    TensorId gemv_bf16_gate_up_swiglu(TensorId w_nk, TensorId x, TensorId out = {});
+
     TensorId sdpa_decode_bf16(TensorId q, TensorId k_cache, TensorId v_cache,
                               int num_heads, int num_kv_heads, int seq_len,
                               int max_seq_len = 0, float scale = 0.0f,
@@ -467,6 +485,10 @@ private:
         SwiGLUGemmPackedBF16,
         EmbeddingLookupBF16,
         DecodePrepareQkvBF16Ctrl,
+        DecodePrepareQgkvPartialBF16Ctrl,
+        GdnDecodeBF16Ctrl,
+        SigmoidMulBF16,
+        GemvBF16GateUpSwiGLU,
         SdpaDecodeBF16Ctrl,
         FusedGateUpSwiGLUBF16,
         CustomL0Node,

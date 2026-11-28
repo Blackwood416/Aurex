@@ -448,6 +448,78 @@ TensorId GraphBuilder::decode_prepare_qkv_bf16_ctrl(TensorId qkv, TensorId q_nor
     return q_out;
 }
 
+TensorId GraphBuilder::decode_prepare_qgkv_partial_bf16_ctrl(
+    TensorId full_qkv, TensorId q_norm, TensorId k_norm,
+    TensorId k_cache, TensorId v_cache, TensorId gate_out,
+    int num_heads_q, int num_heads_kv, int head_dim, int rotary_dim,
+    float theta, float eps, TensorId q_out) {
+    q_out = ensure_out_2d(q_out, 1, static_cast<int64_t>(num_heads_q) * head_dim, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::DecodePrepareQgkvPartialBF16Ctrl;
+    node.in0 = full_qkv;
+    node.in1 = q_norm;
+    node.in2 = k_norm;
+    node.extra_ins = {k_cache, v_cache, gate_out};
+    node.out = q_out;
+    node.iarg0 = num_heads_q;
+    node.iarg1 = num_heads_kv;
+    node.iarg2 = head_dim;
+    node.iarg3 = rotary_dim;
+    node.param0 = theta;
+    node.eps = eps;
+    ops_.push_back(std::move(node));
+    return q_out;
+}
+
+TensorId GraphBuilder::gdn_decode_bf16_ctrl(
+    TensorId linear_all, TensorId conv_w, TensorId norm_w,
+    TensorId a_log, TensorId dt_bias, TensorId state, TensorId conv_state,
+    int q_heads, int v_heads, float eps, float scale, TensorId out) {
+    out = ensure_out_2d(out, 1, static_cast<int64_t>(v_heads) * 128, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GdnDecodeBF16Ctrl;
+    node.in0 = linear_all;
+    node.in1 = conv_w;
+    node.in2 = norm_w;
+    node.in3 = a_log;
+    node.in4 = dt_bias;
+    node.extra_ins = {state, conv_state};
+    node.out = out;
+    node.iarg0 = q_heads;
+    node.iarg1 = v_heads;
+    node.eps = eps;
+    node.param0 = scale;
+    ops_.push_back(std::move(node));
+    return out;
+}
+
+TensorId GraphBuilder::sigmoid_mul_bf16(TensorId x, TensorId gate, TensorId out) {
+    const auto& vx = tensors_.at(x.id).view;
+    out = ensure_out_like(out, vx, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::SigmoidMulBF16;
+    node.in0 = x;
+    node.in1 = gate;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemv_bf16_gate_up_swiglu(TensorId w_nk, TensorId x, TensorId out) {
+    const auto& vw = tensors_.at(w_nk.id).view;
+    const auto& vx = tensors_.at(x.id).view;
+    const int64_t ff_dim = vw.shape[0] / 2;
+    out = (vx.ndim == 1) ? ensure_out_1d(out, ff_dim, DType::BF16)
+                         : ensure_out_2d(out, vx.shape[0], ff_dim, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GemvBF16GateUpSwiGLU;
+    node.in0 = w_nk;
+    node.in1 = x;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
 TensorId GraphBuilder::sdpa_decode_bf16_ctrl(TensorId q, TensorId k_cache, TensorId v_cache,
                                              int num_heads, int num_kv_heads,
                                              int max_seq_len, float scale, TensorId out) {
@@ -1695,7 +1767,9 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
             tensors_may_alias(op.in3, tid)) {
             return true;
         }
-        if (op.kind == OpKind::DecodePrepareQkvBF16Ctrl) {
+        if (op.kind == OpKind::DecodePrepareQkvBF16Ctrl ||
+            op.kind == OpKind::DecodePrepareQgkvPartialBF16Ctrl ||
+            op.kind == OpKind::GdnDecodeBF16Ctrl) {
             for (auto kt : op.extra_ins) {
                 if (tensors_may_alias(kt, tid)) return true;
             }
@@ -2622,6 +2696,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
         const auto kind = ops_[idx].kind;
         if (kind == OpKind::DynamicScaleStepF32 ||
             kind == OpKind::DecodePrepareQkvBF16Ctrl ||
+            kind == OpKind::DecodePrepareQgkvPartialBF16Ctrl ||
+            kind == OpKind::GdnDecodeBF16Ctrl ||
             kind == OpKind::SdpaDecodeBF16Ctrl) {
             needs_ctrl = true;
             break;
@@ -2735,6 +2811,32 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     tensors_[op.in3.id].view, tensors_[op.extra_ins[0].id].view,
                     tensors_[op.extra_ins[1].id].view, tensors_[op.out.id].view,
                     exec.d_ctrl_, op.iarg0, op.iarg1, op.iarg2, op.eps);
+                break;
+            case OpKind::DecodePrepareQgkvPartialBF16Ctrl:
+                label = detail::append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.in2.id].view,
+                    tensors_[op.extra_ins[0].id].view, tensors_[op.extra_ins[1].id].view,
+                    tensors_[op.out.id].view, tensors_[op.extra_ins[2].id].view,
+                    exec.d_ctrl_, op.iarg0, op.iarg1, op.iarg2, op.iarg3, op.param0, op.eps);
+                break;
+            case OpKind::GdnDecodeBF16Ctrl:
+                label = detail::append_gdn_decode_bf16_ctrl_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.in2.id].view,
+                    tensors_[op.in3.id].view, tensors_[op.in4.id].view,
+                    tensors_[op.extra_ins[0].id].view, tensors_[op.extra_ins[1].id].view,
+                    tensors_[op.out.id].view, exec.d_ctrl_, op.iarg0, op.iarg1, op.eps, op.param0);
+                break;
+            case OpKind::SigmoidMulBF16:
+                label = detail::append_sigmoid_mul_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.out.id].view);
+                break;
+            case OpKind::GemvBF16GateUpSwiGLU:
+                label = detail::append_gemv_bf16_gate_up_swiglu_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.out.id].view);
                 break;
             case OpKind::SdpaDecodeBF16Ctrl:
                 label = detail::append_sdpa_decode_bf16_ctrl_l0(

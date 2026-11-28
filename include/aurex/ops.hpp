@@ -110,11 +110,36 @@ void decode_prepare_qkv_bf16(Context& ctx, const TensorView& qkv,
                              int start_pos, int num_heads_q, int num_heads_kv,
                              int head_dim, float eps);
 
+// Single-token fused gated-Q/K RMSNorm + partial RoPE + KV-cache scatter (Qwen3.5 Hybrid).
+void decode_prepare_qgkv_partial_bf16(Context& ctx, const TensorView& full_qkv,
+                                      const TensorView& q_norm, const TensorView& k_norm,
+                                      const TensorView& k_cache, const TensorView& v_cache,
+                                      const TensorView& q_out, const TensorView& gate_out,
+                                      int start_pos, int num_heads_q, int num_heads_kv,
+                                      int head_dim, int rotary_dim, float theta, float eps);
+
+// Single-token Gated DeltaNet recurrent decode (head_dim=128, kernel=4, conv_rows=3, SiLU gate).
+void gdn_decode_bf16(Context& ctx, const TensorView& linear_all,
+                     const TensorView& conv_w, const TensorView& norm_w,
+                     const TensorView& a_log, const TensorView& dt_bias,
+                     const TensorView& state, const TensorView& conv_state,
+                     const TensorView& out,
+                     int conv_head, int q_heads, int v_heads,
+                     float eps, float scale = 0.0f);
+
+// bf16 Sigmoid-gated multiply: out[i] = x[i] * sigmoid(gate[i]) (in-place safe out == x).
+void sigmoid_mul_bf16(Context& ctx, const TensorView& x, const TensorView& gate,
+                      const TensorView& out);
+
 // bf16 GEMV aligned with Aila ops::bf16_gemv_bf16:
 // Y[rows, M] = X[rows, K] @ W[M, K]^T (W is [out_features, in_features] row-major, zero transpose).
 // Supports 1D x[K]/y[M] (rows=1) or 2D X[rows, K]/Y[rows, M] (optimized for rows=1..4 weight reuse).
 void gemv_bf16(Context& ctx, const TensorView& W_nk, const TensorView& x,
                const TensorView& y);
+
+// Fused bf16 Gate+Up GEMV + SwiGLU (rows = 1..4): W_nk is [2*ff_dim, K] ColMajorNT.
+void gemv_bf16_gate_up_swiglu(Context& ctx, const TensorView& W_nk, const TensorView& x,
+                              const TensorView& y);
 
 // --- INT4 / NF4 Weight-Only Quantization Helpers & Operators (Aila Bnb4BitLinear compatible) ---
 

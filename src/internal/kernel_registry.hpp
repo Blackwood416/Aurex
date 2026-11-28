@@ -179,6 +179,30 @@ std::string append_fused_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_ha
                                                 const TensorView& gate_up,
                                                 const TensorView& out);
 
+std::string append_sigmoid_mul_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& x, const TensorView& gate,
+                                       const TensorView& out);
+
+std::string append_gemv_bf16_gate_up_swiglu_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                               const TensorView& W_nk, const TensorView& x,
+                                               const TensorView& y);
+
+std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& full_qkv, const TensorView& q_norm, const TensorView& k_norm,
+    const TensorView& k_cache, const TensorView& v_cache,
+    const TensorView& q_out, const TensorView& gate_out,
+    const GraphControl* d_ctrl,
+    int num_heads_q, int num_heads_kv, int head_dim, int rotary_dim,
+    float theta, float eps);
+
+std::string append_gdn_decode_bf16_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& linear_all, const TensorView& conv_w,
+    const TensorView& norm_w, const TensorView& a_log, const TensorView& dt_bias,
+    const TensorView& state, const TensorView& conv_state, const TensorView& out,
+    const GraphControl* d_ctrl, int q_heads, int v_heads, float eps, float scale);
+
 std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& Q,
                                         const TensorView& K,
