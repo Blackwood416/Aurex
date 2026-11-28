@@ -275,12 +275,13 @@ struct GemvNf4CustomMapKernel {
     }
 };
 
+template <int ReuseRows>
 struct GemvNf4GateUpSwiGLUKernel {
     const uint8_t* W_packed; // [2 * ff_dim, K / 2]
     const float* scales;     // [2 * ff_dim, K / group_size]
     const float* qmap;       // [16] or nullptr (uses kDevNf4Map)
-    const bf16* X;           // [K]
-    bf16* Y;                 // [ff_dim]
+    const bf16* X;           // [ReuseRows, K]
+    bf16* Y;                 // [ReuseRows, ff_dim]
     int ff_dim;
     int K;
     int group_size;
@@ -304,8 +305,13 @@ struct GemvNf4GateUpSwiGLUKernel {
         const int packed_bytes_per_block = group_size / 2;
         const bool bs64 = (packed_bytes_per_block == 32);
 
-        float gate_acc = 0.0f;
-        float up_acc = 0.0f;
+        float gate_acc[ReuseRows];
+        float up_acc[ReuseRows];
+#pragma unroll
+        for (int r = 0; r < ReuseRows; ++r) {
+            gate_acc[r] = 0.0f;
+            up_acc[r] = 0.0f;
+        }
         if (row < ff_dim) {
             const uint8_t* gate_packed = W_packed + static_cast<size_t>(row) * half_k;
             const uint8_t* up_packed = W_packed + static_cast<size_t>(ff_dim + row) * half_k;
@@ -324,17 +330,32 @@ struct GemvNf4GateUpSwiGLUKernel {
                 const int blk_off = bs64 ? (byte_offset >> 5) : (byte_offset / packed_bytes_per_block);
                 const float ga = gate_scales[blk_off];
                 const float ua = up_scales[blk_off];
-                const sycl::vec<bf16, 8> xv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(X + byte_offset * 2);
+                sycl::vec<bf16, 8> xv[ReuseRows];
+#pragma unroll
+                for (int r = 0; r < ReuseRows; ++r) {
+                    xv[r] = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                        X + static_cast<size_t>(r) * K + byte_offset * 2);
+                }
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const uint8_t gb = static_cast<uint8_t>(g4 >> (k * 8));
                     const uint8_t ub = static_cast<uint8_t>(u4 >> (k * 8));
-                    const float x0 = static_cast<float>(xv[k * 2]);
-                    gate_acc = sycl::fma(x0, lut[gb >> 4] * ga, gate_acc);
-                    up_acc = sycl::fma(x0, lut[ub >> 4] * ua, up_acc);
-                    const float x1 = static_cast<float>(xv[k * 2 + 1]);
-                    gate_acc = sycl::fma(x1, lut[gb & 0xFu] * ga, gate_acc);
-                    up_acc = sycl::fma(x1, lut[ub & 0xFu] * ua, up_acc);
+                    const float gw_hi = lut[gb >> 4] * ga;
+                    const float uw_hi = lut[ub >> 4] * ua;
+#pragma unroll
+                    for (int r = 0; r < ReuseRows; ++r) {
+                        const float x0 = static_cast<float>(xv[r][k * 2]);
+                        gate_acc[r] = sycl::fma(x0, gw_hi, gate_acc[r]);
+                        up_acc[r] = sycl::fma(x0, uw_hi, up_acc[r]);
+                    }
+                    const float gw_lo = lut[gb & 0xFu] * ga;
+                    const float uw_lo = lut[ub & 0xFu] * ua;
+#pragma unroll
+                    for (int r = 0; r < ReuseRows; ++r) {
+                        const float x1 = static_cast<float>(xv[r][k * 2 + 1]);
+                        gate_acc[r] = sycl::fma(x1, gw_lo, gate_acc[r]);
+                        up_acc[r] = sycl::fma(x1, uw_lo, up_acc[r]);
+                    }
                 }
             }
             for (; byte_offset < half_k; byte_offset += 16) {
@@ -344,19 +365,35 @@ struct GemvNf4GateUpSwiGLUKernel {
                 const float ga = gate_scales[blk_off];
                 const float ua = up_scales[blk_off];
                 const int ii = byte_offset * 2;
-                const float x0 = static_cast<float>(X[ii]);
-                const float x1 = static_cast<float>(X[ii + 1]);
-                gate_acc = sycl::fma(x0, lut[gb >> 4] * ga, gate_acc);
-                gate_acc = sycl::fma(x1, lut[gb & 0xFu] * ga, gate_acc);
-                up_acc = sycl::fma(x0, lut[ub >> 4] * ua, up_acc);
-                up_acc = sycl::fma(x1, lut[ub & 0xFu] * ua, up_acc);
+                const float gw_hi = lut[gb >> 4] * ga;
+                const float gw_lo = lut[gb & 0xFu] * ga;
+                const float uw_hi = lut[ub >> 4] * ua;
+                const float uw_lo = lut[ub & 0xFu] * ua;
+#pragma unroll
+                for (int r = 0; r < ReuseRows; ++r) {
+                    const bf16* xr = X + static_cast<size_t>(r) * K;
+                    const float x0 = static_cast<float>(xr[ii]);
+                    const float x1 = static_cast<float>(xr[ii + 1]);
+                    gate_acc[r] = sycl::fma(x0, gw_hi, gate_acc[r]);
+                    gate_acc[r] = sycl::fma(x1, gw_lo, gate_acc[r]);
+                    up_acc[r] = sycl::fma(x0, uw_hi, up_acc[r]);
+                    up_acc[r] = sycl::fma(x1, uw_lo, up_acc[r]);
+                }
             }
         }
-        const float gate_sum = sycl::reduce_over_group(sg, gate_acc, sycl::plus<float>{});
-        const float up_sum = sycl::reduce_over_group(sg, up_acc, sycl::plus<float>{});
+        float gate_sum[ReuseRows];
+        float up_sum[ReuseRows];
+#pragma unroll
+        for (int r = 0; r < ReuseRows; ++r) {
+            gate_sum[r] = sycl::reduce_over_group(sg, gate_acc[r], sycl::plus<float>{});
+            up_sum[r] = sycl::reduce_over_group(sg, up_acc[r], sycl::plus<float>{});
+        }
         if (lane == 0 && row < ff_dim) {
-            const float silu_gate = gate_sum / (1.0f + sycl::native::exp(-gate_sum));
-            Y[row] = bf16(silu_gate * up_sum);
+#pragma unroll
+            for (int r = 0; r < ReuseRows; ++r) {
+                const float silu_gate = gate_sum[r] / (1.0f + sycl::native::exp(-gate_sum[r]));
+                Y[static_cast<size_t>(r) * ff_dim + row] = bf16(silu_gate * up_sum[r]);
+            }
         }
     }
 };
@@ -1099,6 +1136,43 @@ void gemv_nf4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& a
     }
 }
 
+void gemv_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, const TensorView& absmax,
+                                  const TensorView& x, const TensorView& y,
+                                  int group_size, const TensorView* quant_map) {
+    if (!W_packed.valid() || !absmax.valid() || !x.valid() || !y.valid() ||
+        W_packed.dtype != DType::U8 || absmax.dtype != DType::F32 ||
+        x.dtype != DType::BF16 || y.dtype != DType::BF16) {
+        throw AurexException("gemv_nf4_gate_up_swiglu_bf16 requires U8 W_packed, F32 absmax, BF16 x/y");
+    }
+    const int ff_dim = static_cast<int>(W_packed.shape[0] / 2);
+    const int K = static_cast<int>(W_packed.shape[1]) * 2;
+    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    const uint8_t* wp = W_packed.ptr<uint8_t>();
+    const float* sp = absmax.ptr<float>();
+    const float* qp = (quant_map && quant_map->valid()) ? quant_map->ptr<float>() : nullptr;
+    const bf16* xp = x.ptr<bf16>();
+    bf16* yp = y.ptr<bf16>();
+    constexpr int wg = 256;
+    const int wgs = (ff_dim + 15) / 16;
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg));
+    if (rows == 1) {
+        ctx.sycl_queue().parallel_for(ndr, GemvNf4GateUpSwiGLUKernel<1>{wp, sp, qp, xp, yp, ff_dim, K, group_size});
+    } else if (rows == 2) {
+        ctx.sycl_queue().parallel_for(ndr, GemvNf4GateUpSwiGLUKernel<2>{wp, sp, qp, xp, yp, ff_dim, K, group_size});
+    } else if (rows == 3) {
+        ctx.sycl_queue().parallel_for(ndr, GemvNf4GateUpSwiGLUKernel<3>{wp, sp, qp, xp, yp, ff_dim, K, group_size});
+    } else if (rows == 4) {
+        ctx.sycl_queue().parallel_for(ndr, GemvNf4GateUpSwiGLUKernel<4>{wp, sp, qp, xp, yp, ff_dim, K, group_size});
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            ctx.sycl_queue().parallel_for(
+                ndr, GemvNf4GateUpSwiGLUKernel<1>{
+                         wp, sp, qp, xp + static_cast<size_t>(r) * K,
+                         yp + static_cast<size_t>(r) * ff_dim, ff_dim, K, group_size});
+        }
+    }
+}
+
 void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
                     const TensorView& x, const TensorView& y, int group_size) {
     if (!W_packed.valid() || !scales.valid() || !x.valid() || !y.valid() ||
@@ -1267,11 +1341,6 @@ std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
                                                    const TensorView& W_packed, const TensorView& absmax,
                                                    const TensorView& x, const TensorView& y,
                                                    int group_size, const TensorView* quant_map) {
-    if (false) {
-        ctx.sycl_queue().parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
-            GemvNf4GateUpSwiGLUKernel{nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 64});
-    }
     const uint8_t* wp = W_packed.ptr<uint8_t>();
     const float* sp = absmax.ptr<float>();
     const float* qp = (quant_map && quant_map->valid()) ? quant_map->ptr<float>() : nullptr;
@@ -1281,7 +1350,7 @@ std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
     const int K = static_cast<int>(W_packed.shape[1]) * 2;
     ze_kernel_handle_t zk =
         ctx.kernel_registry()
-            .get_or_load<GemvNf4GateUpSwiGLUKernel>(ctx, "gemv_nf4_gate_up_swiglu", 8)
+            .get_or_load<GemvNf4GateUpSwiGLUKernel<1>>(ctx, "gemv_nf4_gate_up_swiglu_r1", 8)
             .ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4_gu arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4_gu arg1");

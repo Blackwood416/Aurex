@@ -100,6 +100,16 @@ void rope_bf16(Context& ctx, const TensorView& q, const TensorView* k,
                int head_dim, int rotary_dim,
                int start_pos, float theta = 1000000.0f);
 
+// Single-token fused QK-RMSNorm + RoPE + KV-cache scatter (bitwise symmetric with GraphBuilder::decode_prepare_qkv_bf16_ctrl).
+// q_out may alias qkv[0..num_heads_q*head_dim) in-place.
+void decode_prepare_qkv_bf16(Context& ctx, const TensorView& qkv,
+                             const TensorView& q_norm, const TensorView& k_norm,
+                             const TensorView& rope_freq,
+                             const TensorView& k_cache, const TensorView& v_cache,
+                             const TensorView& q_out,
+                             int start_pos, int num_heads_q, int num_heads_kv,
+                             int head_dim, float eps);
+
 // bf16 GEMV aligned with Aila ops::bf16_gemv_bf16:
 // Y[rows, M] = X[rows, K] @ W[M, K]^T (W is [out_features, in_features] row-major, zero transpose).
 // Supports 1D x[K]/y[M] (rows=1) or 2D X[rows, K]/Y[rows, M] (optimized for rows=1..4 weight reuse).
@@ -123,6 +133,13 @@ void quantize_int4_sym_host(const float* w_nk, int N, int K, int group_size,
 void gemv_nf4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& absmax,
                    const TensorView& x, const TensorView& y,
                    int group_size = 64, const TensorView* quant_map = nullptr);
+
+// Fused Weight-only NF4 Gate+Up GEMV + SwiGLU (rows = 1..4):
+// W_packed: [2*ff_dim, K/2] U8, absmax: [2*ff_dim, K/group_size] F32,
+// x: [rows, K] or [K] BF16, y: [rows, ff_dim] or [ff_dim] BF16.
+void gemv_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, const TensorView& absmax,
+                                  const TensorView& x, const TensorView& y,
+                                  int group_size = 64, const TensorView* quant_map = nullptr);
 
 void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
                     const TensorView& x, const TensorView& y,

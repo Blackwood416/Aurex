@@ -829,7 +829,7 @@ struct EmbeddingLookupBf16Kernel {
     }
 };
 
-struct DecodePrepareQkvBf16CtrlKernel {
+struct DecodePrepareQkvBf16Kernel {
     const bf16* qkv;
     const bf16* q_norm;
     const bf16* k_norm;
@@ -837,7 +837,7 @@ struct DecodePrepareQkvBf16CtrlKernel {
     bf16* q_out;
     bf16* k_cache;
     bf16* v_cache;
-    const GraphControl* ctrl;
+    int start_pos;
     int num_heads_q;
     int num_heads_kv;
     int head_dim;
@@ -848,7 +848,6 @@ struct DecodePrepareQkvBf16CtrlKernel {
         const int head = static_cast<int>(it.get_group(0));
         const int lid = static_cast<int>(it.get_local_id(0));
         const int half_dim = head_dim >> 1;
-        const int start_pos = ctrl->step;
         const float pos_f = static_cast<float>(start_pos);
         auto sg = it.get_sub_group();
 
@@ -905,6 +904,28 @@ struct DecodePrepareQkvBf16CtrlKernel {
             v_dst[d] = v_in[d];
             v_dst[d + half_dim] = v_in[d + half_dim];
         }
+    }
+};
+
+struct DecodePrepareQkvBf16CtrlKernel {
+    const bf16* qkv;
+    const bf16* q_norm;
+    const bf16* k_norm;
+    const float* rope_freq;
+    bf16* q_out;
+    bf16* k_cache;
+    bf16* v_cache;
+    const GraphControl* ctrl;
+    int num_heads_q;
+    int num_heads_kv;
+    int head_dim;
+    int max_seq_len;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        DecodePrepareQkvBf16Kernel{
+            qkv, q_norm, k_norm, rope_freq, q_out, k_cache, v_cache,
+            ctrl->step, num_heads_q, num_heads_kv, head_dim, max_seq_len, eps}(it);
     }
 };
 
@@ -1023,5 +1044,35 @@ std::string append_fused_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_ha
     return "fused_gate_up_swiglu_bf16";
 }
 
+void run_decode_prepare_qkv_bf16_eager(Context& ctx, const TensorView& qkv,
+                                       const TensorView& q_norm, const TensorView& k_norm,
+                                       const TensorView& rope_freq,
+                                       const TensorView& k_cache, const TensorView& v_cache,
+                                       const TensorView& q_out,
+                                       int start_pos, int num_heads_q, int num_heads_kv,
+                                       int head_dim, float eps) {
+    const int max_seq_len = static_cast<int>(k_cache.shape[k_cache.ndim - 2]);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_heads_q) * 16), sycl::range<1>(16)),
+        DecodePrepareQkvBf16Kernel{
+            qkv.ptr<bf16>(), q_norm.ptr<bf16>(), k_norm.ptr<bf16>(),
+            rope_freq.ptr<float>(), q_out.ptr<bf16>(),
+            k_cache.ptr<bf16>(), v_cache.ptr<bf16>(),
+            start_pos, num_heads_q, num_heads_kv, head_dim, max_seq_len, eps});
+}
+
 } // namespace detail
+
+void decode_prepare_qkv_bf16(Context& ctx, const TensorView& qkv,
+                             const TensorView& q_norm, const TensorView& k_norm,
+                             const TensorView& rope_freq,
+                             const TensorView& k_cache, const TensorView& v_cache,
+                             const TensorView& q_out,
+                             int start_pos, int num_heads_q, int num_heads_kv,
+                             int head_dim, float eps) {
+    detail::run_decode_prepare_qkv_bf16_eager(
+        ctx, qkv, q_norm, k_norm, rope_freq, k_cache, v_cache, q_out,
+        start_pos, num_heads_q, num_heads_kv, head_dim, eps);
+}
+
 } // namespace aurex
