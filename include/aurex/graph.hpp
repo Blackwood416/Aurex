@@ -189,6 +189,10 @@ public:
                            int group_size = 64, TensorId quant_map = {},
                            TensorId out = {});
 
+    TensorId gemv_nf4_gate_up_swiglu_bf16(TensorId w_packed, TensorId absmax, TensorId x,
+                                          int group_size = 64, TensorId quant_map = {},
+                                          TensorId out = {});
+
     TensorId gemv_int4_bf16(TensorId w_packed, TensorId scales, TensorId x,
                             int group_size = 64, TensorId out = {});
 
@@ -369,6 +373,7 @@ private:
         RoPEBF16,
         GemvBF16,
         GemvNF4BF16,
+        GemvNF4GateUpSwiGLUBF16,
         GemvINT4BF16,
         GemmNF4BF16,
         GemmINT4BF16,

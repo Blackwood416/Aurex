@@ -565,6 +565,25 @@ TensorId GraphBuilder::gemv_nf4_bf16(TensorId w_packed, TensorId absmax, TensorI
     return out;
 }
 
+TensorId GraphBuilder::gemv_nf4_gate_up_swiglu_bf16(TensorId w_packed, TensorId absmax, TensorId x,
+                                                    int group_size, TensorId quant_map, TensorId out) {
+    const auto& vw = tensors_.at(w_packed.id).view;
+    const auto& vx = tensors_.at(x.id).view;
+    const int64_t ff_dim = vw.shape[0] / 2;
+    out = (vx.ndim == 1) ? ensure_out_1d(out, ff_dim, DType::BF16)
+                         : ensure_out_2d(out, vx.shape[0], ff_dim, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GemvNF4GateUpSwiGLUBF16;
+    node.in0 = w_packed;
+    node.in1 = absmax;
+    node.in2 = x;
+    node.in3 = quant_map;
+    node.out = out;
+    node.iarg0 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
 TensorId GraphBuilder::gemv_int4_bf16(TensorId w_packed, TensorId scales, TensorId x,
                                       int group_size, TensorId out) {
     const auto& vw = tensors_.at(w_packed.id).view;
@@ -2762,6 +2781,14 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
             case OpKind::GemvNF4BF16: {
                 const TensorView* qm = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
                 label = detail::append_gemv_nf4_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.in2.id].view,
+                    tensors_[op.out.id].view, op.iarg0, qm);
+                break;
+            }
+            case OpKind::GemvNF4GateUpSwiGLUBF16: {
+                const TensorView* qm = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;
+                label = detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(
                     ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
                     tensors_[op.in1.id].view, tensors_[op.in2.id].view,
                     tensors_[op.out.id].view, op.iarg0, qm);

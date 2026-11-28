@@ -216,6 +216,11 @@ std::string append_gemv_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_l
                                     const TensorView& x, const TensorView& y,
                                     int group_size, const TensorView* quant_map);
 
+std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                   const TensorView& W_packed, const TensorView& absmax,
+                                                   const TensorView& x, const TensorView& y,
+                                                   int group_size, const TensorView* quant_map);
+
 std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& W_packed, const TensorView& scales,
                                      const TensorView& x, const TensorView& y,

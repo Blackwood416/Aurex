@@ -275,6 +275,92 @@ struct GemvNf4CustomMapKernel {
     }
 };
 
+struct GemvNf4GateUpSwiGLUKernel {
+    const uint8_t* W_packed; // [2 * ff_dim, K / 2]
+    const float* scales;     // [2 * ff_dim, K / group_size]
+    const float* qmap;       // [16] or nullptr (uses kDevNf4Map)
+    const bf16* X;           // [K]
+    bf16* Y;                 // [ff_dim]
+    int ff_dim;
+    int K;
+    int group_size;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        auto lut_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
+        float* lut = &((*lut_ptr)[0]);
+
+        const int lid = static_cast<int>(it.get_local_id(0));
+        if (lid < 16) lut[lid] = qmap ? qmap[lid] : kDevNf4Map[lid];
+        sycl::group_barrier(grp);
+
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int row = static_cast<int>(it.get_group(0)) * 16 + sg_id;
+
+        const int half_k = K / 2;
+        const int num_groups = K / group_size;
+        const int packed_bytes_per_block = group_size / 2;
+        const bool bs64 = (packed_bytes_per_block == 32);
+
+        float gate_acc = 0.0f;
+        float up_acc = 0.0f;
+        if (row < ff_dim) {
+            const uint8_t* gate_packed = W_packed + static_cast<size_t>(row) * half_k;
+            const uint8_t* up_packed = W_packed + static_cast<size_t>(ff_dim + row) * half_k;
+            const float* gate_scales = scales + static_cast<size_t>(row) * num_groups;
+            const float* up_scales = scales + static_cast<size_t>(ff_dim + row) * num_groups;
+
+            constexpr int stride = 16 * 4;
+            int byte_offset = lane * 4;
+            for (; byte_offset + 3 < half_k; byte_offset += stride) {
+                if (byte_offset + stride + 3 < half_k) {
+                    sycl::ext::oneapi::experimental::prefetch(gate_packed + byte_offset + stride);
+                    sycl::ext::oneapi::experimental::prefetch(up_packed + byte_offset + stride);
+                }
+                const uint32_t g4 = *reinterpret_cast<const uint32_t*>(gate_packed + byte_offset);
+                const uint32_t u4 = *reinterpret_cast<const uint32_t*>(up_packed + byte_offset);
+                const int blk_off = bs64 ? (byte_offset >> 5) : (byte_offset / packed_bytes_per_block);
+                const float ga = gate_scales[blk_off];
+                const float ua = up_scales[blk_off];
+                const sycl::vec<bf16, 8> xv = *reinterpret_cast<const sycl::vec<bf16, 8>*>(X + byte_offset * 2);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint8_t gb = static_cast<uint8_t>(g4 >> (k * 8));
+                    const uint8_t ub = static_cast<uint8_t>(u4 >> (k * 8));
+                    const float x0 = static_cast<float>(xv[k * 2]);
+                    gate_acc = sycl::fma(x0, lut[gb >> 4] * ga, gate_acc);
+                    up_acc = sycl::fma(x0, lut[ub >> 4] * ua, up_acc);
+                    const float x1 = static_cast<float>(xv[k * 2 + 1]);
+                    gate_acc = sycl::fma(x1, lut[gb & 0xFu] * ga, gate_acc);
+                    up_acc = sycl::fma(x1, lut[ub & 0xFu] * ua, up_acc);
+                }
+            }
+            for (; byte_offset < half_k; byte_offset += 16) {
+                const uint8_t gb = gate_packed[byte_offset];
+                const uint8_t ub = up_packed[byte_offset];
+                const int blk_off = byte_offset / packed_bytes_per_block;
+                const float ga = gate_scales[blk_off];
+                const float ua = up_scales[blk_off];
+                const int ii = byte_offset * 2;
+                const float x0 = static_cast<float>(X[ii]);
+                const float x1 = static_cast<float>(X[ii + 1]);
+                gate_acc = sycl::fma(x0, lut[gb >> 4] * ga, gate_acc);
+                gate_acc = sycl::fma(x1, lut[gb & 0xFu] * ga, gate_acc);
+                up_acc = sycl::fma(x0, lut[ub >> 4] * ua, up_acc);
+                up_acc = sycl::fma(x1, lut[ub & 0xFu] * ua, up_acc);
+            }
+        }
+        const float gate_sum = sycl::reduce_over_group(sg, gate_acc, sycl::plus<float>{});
+        const float up_sum = sycl::reduce_over_group(sg, up_acc, sycl::plus<float>{});
+        if (lane == 0 && row < ff_dim) {
+            const float silu_gate = gate_sum / (1.0f + sycl::native::exp(-gate_sum));
+            Y[row] = bf16(silu_gate * up_sum);
+        }
+    }
+};
+
 // --- Tier-2 Prologue-Fused ESIMD XMX dpasw<8,8> Weight-Only 4-Bit GEMM ---
 // C[M, N] = A[M, K] @ dequant(W_packed[N, K/2], scales[N, K/group_size])^T
 // Geometry: BM=64, BN=64, BK=32, WG=32 (8x4), TM=8, TN=16 -> 2 dpasw accumulators/thread (16 GRFs!).
@@ -1124,44 +1210,93 @@ void gemm_int4_bf16(Context& ctx, const TensorView& A,
 
 namespace detail {
 
+template <int StaticRows>
+static std::string append_gemv_nf4_cmap_impl(Context& ctx, ze_command_list_handle_t cmd_list,
+                                             const TensorView& W_packed, const TensorView& absmax,
+                                             const TensorView& quant_map, const TensorView& x,
+                                             const TensorView& y, int group_size, int rows) {
+    const uint8_t* wp = W_packed.ptr<uint8_t>();
+    const float* sp = absmax.ptr<float>();
+    const float* qp = quant_map.ptr<float>();
+    const bf16* xp = x.ptr<bf16>();
+    bf16* yp = y.ptr<bf16>();
+    const int N = static_cast<int>(W_packed.shape[0]);
+    const int K = static_cast<int>(W_packed.shape[1]) * 2;
+    const std::string key = "gemv_nf4_cmap_r" + std::to_string(StaticRows);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<GemvNf4CustomMapKernel<StaticRows>>(ctx, key, 9)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4c arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4c arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4c arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4c arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4c arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "nf4c arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4c arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4c arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(rows), &rows), "nf4c arg8");
+    const uint32_t wgs = static_cast<uint32_t>((N + 15) / 16);
+    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4c)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(nf4c)");
+    return key;
+}
+
 std::string append_gemv_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                     const TensorView& W_packed, const TensorView& absmax,
                                     const TensorView& x, const TensorView& y,
                                     int group_size, const TensorView* quant_map) {
     const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
     if (quant_map && quant_map->valid()) {
-        const uint8_t* wp = W_packed.ptr<uint8_t>();
-        const float* sp = absmax.ptr<float>();
-        const float* qp = quant_map->ptr<float>();
-        const bf16* xp = x.ptr<bf16>();
-        bf16* yp = y.ptr<bf16>();
-        const int N = static_cast<int>(W_packed.shape[0]);
-        const int K = static_cast<int>(W_packed.shape[1]) * 2;
-        ze_kernel_handle_t zk =
-            ctx.kernel_registry()
-                .get_or_load<GemvNf4CustomMapKernel<0>>(ctx, "gemv_nf4_cmap", 9)
-                .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4c arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4c arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4c arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4c arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4c arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "nf4c arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4c arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4c arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(rows), &rows), "nf4c arg8");
-        const uint32_t wgs = static_cast<uint32_t>((N + 15) / 16);
-        ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4c)");
-        ze_group_count_t d{wgs, 1, 1};
-        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-                 "append(nf4c)");
-        return "gemv_nf4_cmap";
+        if (rows == 1) return append_gemv_nf4_cmap_impl<1>(ctx, cmd_list, W_packed, absmax, *quant_map, x, y, group_size, 1);
+        if (rows == 2) return append_gemv_nf4_cmap_impl<2>(ctx, cmd_list, W_packed, absmax, *quant_map, x, y, group_size, 2);
+        if (rows == 3) return append_gemv_nf4_cmap_impl<3>(ctx, cmd_list, W_packed, absmax, *quant_map, x, y, group_size, 3);
+        if (rows == 4) return append_gemv_nf4_cmap_impl<4>(ctx, cmd_list, W_packed, absmax, *quant_map, x, y, group_size, 4);
+        return append_gemv_nf4_cmap_impl<0>(ctx, cmd_list, W_packed, absmax, *quant_map, x, y, group_size, rows);
     }
     if (rows == 1) return append_gemv_4bit_impl<QuantKind::NF4, 1>(ctx, cmd_list, W_packed, absmax, x, y, group_size, 1);
     if (rows == 2) return append_gemv_4bit_impl<QuantKind::NF4, 2>(ctx, cmd_list, W_packed, absmax, x, y, group_size, 2);
     if (rows == 3) return append_gemv_4bit_impl<QuantKind::NF4, 3>(ctx, cmd_list, W_packed, absmax, x, y, group_size, 3);
     if (rows == 4) return append_gemv_4bit_impl<QuantKind::NF4, 4>(ctx, cmd_list, W_packed, absmax, x, y, group_size, 4);
     return append_gemv_4bit_impl<QuantKind::NF4, 0>(ctx, cmd_list, W_packed, absmax, x, y, group_size, rows);
+}
+
+std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                   const TensorView& W_packed, const TensorView& absmax,
+                                                   const TensorView& x, const TensorView& y,
+                                                   int group_size, const TensorView* quant_map) {
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            GemvNf4GateUpSwiGLUKernel{nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 64});
+    }
+    const uint8_t* wp = W_packed.ptr<uint8_t>();
+    const float* sp = absmax.ptr<float>();
+    const float* qp = (quant_map && quant_map->valid()) ? quant_map->ptr<float>() : nullptr;
+    const bf16* xp = x.ptr<bf16>();
+    bf16* yp = y.ptr<bf16>();
+    const int ff_dim = static_cast<int>(W_packed.shape[0] / 2);
+    const int K = static_cast<int>(W_packed.shape[1]) * 2;
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<GemvNf4GateUpSwiGLUKernel>(ctx, "gemv_nf4_gate_up_swiglu", 8)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4_gu arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4_gu arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4_gu arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4_gu arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4_gu arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(ff_dim), &ff_dim), "nf4_gu arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4_gu arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4_gu arg7");
+    const uint32_t wgs = static_cast<uint32_t>((ff_dim + 15) / 16);
+    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4_gu)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(nf4_gu)");
+    return "gemv_nf4_gate_up_swiglu";
 }
 
 std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
