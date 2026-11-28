@@ -10,11 +10,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace aurex {
+
+// Callback invoked during GraphBuilder::compile() Pass 4 to append custom native
+// Level Zero commands directly into the graph's Regular Command List.
+// `in_ptrs` and `out_ptrs` contain the resolved device USM pointers for the
+// corresponding `inputs` / `outputs` TensorIds (including Arena-allocated virtual tensors).
+using CustomL0Callback = std::function<void(
+    ze_command_list_handle_t cmd_list,
+    const std::vector<void*>& in_ptrs,
+    const std::vector<void*>& out_ptrs)>;
 
 // Virtual tensor handle produced inside a GraphBuilder.
 struct TensorId {
@@ -121,6 +131,10 @@ public:
                               TensorId out = {}, TensorId bias_gate = {},
                               TensorId bias_up = {});
 
+    TensorId swiglu_gemm_packed_bf16(TensorId a, TensorId w_gate_up,
+                                     TensorId out = {},
+                                     TensorId bias_gate_up = {});
+
     TensorId gemm_int8(TensorId a, TensorId b, TensorId out = {},
                        EpilogueKind epi = EpilogueKind::None,
                        TensorId bias = {}, TensorId residual = {});
@@ -140,6 +154,12 @@ public:
 
     TensorId rmsnorm_bf16(TensorId x, TensorId weight, float eps = 1e-6f,
                           TensorId out = {});
+
+    // Explicit fused ResidualAdd + RMSNorm: y_sum_out = x + residual; norm_out = rmsnorm(y_sum_out, weight).
+    // Supports in-place y_sum_out == x.
+    TensorId fused_add_rmsnorm_bf16(TensorId x, TensorId residual, TensorId weight,
+                                    float eps, TensorId y_sum_out,
+                                    TensorId norm_out = {});
 
     void rope_bf16(TensorId q, TensorId k, int num_heads_q, int num_heads_kv,
                    int head_dim, int rotary_dim, int start_pos,
@@ -299,6 +319,15 @@ public:
     // Dynamic control-block-driven vector step (zero-rebuild dynamic replay).
     TensorId dynamic_scale_step_f32(TensorId x, TensorId out = {});
 
+    // Records a custom native Level Zero node as a strict fusion barrier.
+    // Passes 1-2.5 never fuse or reorder across it; Pass 3 tracks liveness and
+    // allocates DeviceArena storage for any virtual TensorIds in `inputs`/`outputs`;
+    // Pass 4 resolves all pointers and invokes `callback(cmd_list, in_ptrs, out_ptrs)`.
+    void custom_l0_node(const std::vector<TensorId>& inputs,
+                        const std::vector<TensorId>& outputs,
+                        CustomL0Callback callback,
+                        std::string label = "custom_l0");
+
     // Compiles, fuses, assigns arena memory, and closes the native L0 Regular Command List.
     // Optional `dev_ts_pair` (2x uint64_t USM pointers) brackets lowered kernels with L0 global timestamps.
     ExecutableGraph compile(bool enable_fusion = true, bool enable_tier3_jit = true,
@@ -412,6 +441,8 @@ private:
         GemmW8A16BF16,
         GemmW8A8BF16,
         DynamicScaleStepF32,
+        SwiGLUGemmPackedBF16,
+        CustomL0Node,
         Tier3FusedCluster,
     };
 
@@ -428,6 +459,13 @@ private:
         Tier3ClusterSpec spec;
         std::vector<TensorId> input_tids;
         std::vector<TensorId> output_tids;
+    };
+
+    struct CustomL0NodePayload {
+        std::vector<TensorId> input_tids;
+        std::vector<TensorId> output_tids;
+        std::string label;
+        CustomL0Callback callback;
     };
 
     struct OpNode {
@@ -458,6 +496,7 @@ private:
         std::vector<TensorId> extra_ins;
         std::vector<int32_t> iparams;
         std::shared_ptr<Tier3NodePayload> tier3;
+        std::shared_ptr<CustomL0NodePayload> custom_l0;
     };
 
     void ensure_not_compiled(const char* what) const;

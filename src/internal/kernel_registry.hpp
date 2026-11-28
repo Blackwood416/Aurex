@@ -129,6 +129,12 @@ std::string append_swiglu_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cm
                                        const TensorView* bias_gate,
                                        const TensorView* bias_up);
 
+std::string append_swiglu_gemm_packed_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                              const TensorView& A,
+                                              const TensorView& W_gate_up,
+                                              const TensorView& Out,
+                                              const TensorView* bias_gate_up);
+
 std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& A, const TensorView& B,
                                 const TensorView& C, EpilogueKind epi,

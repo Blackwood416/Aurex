@@ -1316,6 +1316,152 @@ void test_e1_graph_safety_and_lifetime(Context& ctx) {
     std::printf("  [PASS] Test E1 (G-01 / R-01 / R-02 / G-02 / G-03 All Safety & Lifetime Tests PASSED)\n");
 }
 
+// --- Test F1: CustomL0Node + SwiGLUGemmPackedBF16 + explicit FusedAddRmsNormBF16 (WP-4.1) ---
+void test_f1_custom_l0_and_packed_swiglu(Context& ctx) {
+    std::printf("[Test F1] CustomL0Node (barrier + Arena liveness + multi-replay) + SwiGLUGemmPackedBF16 + FusedAddRmsNormBF16...\n");
+    DeviceArena arena(ctx, 32 * 1024 * 1024, 256);
+
+    // 1. CustomL0Node between GEMM (virtual out) -> CustomL0Node (L0 memcpy into virtual out) -> RMSNorm
+    {
+        constexpr int M = 64, K = 64, N = 64;
+        std::vector<bf16> hA(M * K), hB(K * N), hW(N), hRef(M * N), hGot(M * N);
+        fill_bf16(hA, 701, -0.4f, 0.4f);
+        fill_bf16(hB, 702, -0.4f, 0.4f);
+        fill_bf16(hW, 703, 0.5f, 1.5f);
+
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), M, K, DType::BF16);
+        auto dB = TensorView::make_2d(arena.allocate(hB.size() * 2), K, N, DType::BF16);
+        auto dW = TensorView::make_1d(arena.allocate(hW.size() * 2), N, DType::BF16);
+        auto dRef = TensorView::make_2d(arena.allocate(hRef.size() * 2), M, N, DType::BF16);
+        auto dTmpRef = TensorView::make_2d(arena.allocate(hRef.size() * 2), M, N, DType::BF16);
+        auto dOut = TensorView::make_2d(arena.allocate(hGot.size() * 2), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+
+        // Eager reference: gemm -> rmsnorm
+        gemm_bf16(ctx, dA, dB, dTmpRef);
+        rmsnorm_bf16(ctx, dTmpRef, dW, dRef, 1e-6f);
+        ctx.sycl_queue().wait_and_throw();
+        ctx.copy_sync(hRef.data(), dRef.data, dRef.nbytes());
+
+        // Graph with CustomL0Node bridging virtual Arena tensors (tMid -> tCopy) via L0 memcpy
+        DeviceArena work(ctx, 4 * 1024 * 1024, 256);
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA);
+        auto tB = gb.bind_external(dB);
+        auto tW = gb.bind_external(dW);
+        auto tOut = gb.bind_external(dOut);
+        auto tMid = gb.gemm_bf16(tA, tB); // virtual arena tensor
+        auto tCopy = gb.alloc_virtual_2d(M, N, DType::BF16);
+        int callback_invocations = 0;
+        gb.custom_l0_node(
+            {tMid}, {tCopy},
+            [&](ze_command_list_handle_t cl, const std::vector<void*>& ins, const std::vector<void*>& outs) {
+                ++callback_invocations;
+                check_true(ins.size() == 1 && outs.size() == 1 && ins[0] != nullptr && outs[0] != nullptr,
+                           "F1: CustomL0Node resolved non-null Arena pointers");
+                check_true(ins[0] != outs[0], "F1: CustomL0Node input and output Arena slots must be disjoint");
+                const ze_result_t zr = zeCommandListAppendMemoryCopy(
+                    cl, outs[0], ins[0], static_cast<size_t>(M) * N * sizeof(bf16), nullptr, 0, nullptr);
+                check_true(zr == ZE_RESULT_SUCCESS, "F1: zeCommandListAppendMemoryCopy succeeded");
+            },
+            "custom_l0_copy");
+        gb.rmsnorm_bf16(tCopy, tW, 1e-6f, tOut);
+
+        ExecutableGraph g = gb.compile(true, true);
+        check_true(callback_invocations == 1, "F1: CustomL0Node callback invoked exactly once during compile");
+        check_true(g.stats().lowered_kernels == 3, "F1: CustomL0Node preserved as barrier (3 lowered kernels)");
+
+        // Replay twice to verify zero-callback static command list replay
+        g.replay(true);
+        g.replay(true);
+        check_true(callback_invocations == 1, "F1: replay must not re-invoke host callback");
+
+        ctx.copy_sync(hGot.data(), dOut.data, dOut.nbytes());
+        int errs = 0;
+        for (size_t i = 0; i < hRef.size(); ++i) {
+            if (std::abs(static_cast<float>(hGot[i]) - static_cast<float>(hRef[i])) > 1e-2f) ++errs;
+        }
+        check_true(errs == 0, "F1: CustomL0Node graph output matches eager reference");
+    }
+
+    // 2. GraphBuilder::swiglu_gemm_packed_bf16 vs eager swiglu_gemm_packed_bf16
+    {
+        constexpr int M = 128, K = 128, N = 128;
+        std::vector<bf16> hA(M * K), hWgu(K * 2 * N), hRef(M * N), hGot(M * N);
+        fill_bf16(hA, 801, -0.3f, 0.3f);
+        fill_bf16(hWgu, 802, -0.3f, 0.3f);
+
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), M, K, DType::BF16);
+        auto dWgu = TensorView::make_2d(arena.allocate(hWgu.size() * 2), K, 2 * N, DType::BF16);
+        auto dRef = TensorView::make_2d(arena.allocate(hRef.size() * 2), M, N, DType::BF16);
+        auto dGot = TensorView::make_2d(arena.allocate(hGot.size() * 2), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dWgu.data, hWgu.data(), dWgu.nbytes());
+
+        swiglu_gemm_packed_bf16(ctx, dA, dWgu, dRef);
+        ctx.sycl_queue().wait_and_throw();
+        ctx.copy_sync(hRef.data(), dRef.data, dRef.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024, 256);
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA), tW = gb.bind_external(dWgu), tO = gb.bind_external(dGot);
+        gb.swiglu_gemm_packed_bf16(tA, tW, tO);
+        ExecutableGraph g = gb.compile(true, true);
+        g.replay(true);
+        ctx.copy_sync(hGot.data(), dGot.data, dGot.nbytes());
+
+        int errs = 0;
+        for (size_t i = 0; i < hRef.size(); ++i) {
+            if (std::abs(static_cast<float>(hGot[i]) - static_cast<float>(hRef[i])) > 1e-2f) ++errs;
+        }
+        check_true(errs == 0, "F1: GraphBuilder::swiglu_gemm_packed_bf16 matches eager");
+    }
+
+    // 3. Explicit GraphBuilder::fused_add_rmsnorm_bf16 (in-place y_sum_out == x)
+    {
+        constexpr int R = 4, C = 256;
+        std::vector<bf16> hX(R * C), hRes(R * C), hW(C), hSumRef(R * C), hNormRef(R * C), hSumGot(R * C), hNormGot(R * C);
+        fill_bf16(hX, 901, -0.5f, 0.5f);
+        fill_bf16(hRes, 902, -0.5f, 0.5f);
+        fill_bf16(hW, 903, 0.5f, 1.5f);
+
+        auto dX1 = TensorView::make_2d(arena.allocate(hX.size() * 2), R, C, DType::BF16);
+        auto dX2 = TensorView::make_2d(arena.allocate(hX.size() * 2), R, C, DType::BF16);
+        auto dRes = TensorView::make_2d(arena.allocate(hRes.size() * 2), R, C, DType::BF16);
+        auto dW = TensorView::make_1d(arena.allocate(hW.size() * 2), C, DType::BF16);
+        auto dNormRef = TensorView::make_2d(arena.allocate(hNormRef.size() * 2), R, C, DType::BF16);
+        auto dNormGot = TensorView::make_2d(arena.allocate(hNormGot.size() * 2), R, C, DType::BF16);
+        ctx.copy_sync(dX1.data, hX.data(), dX1.nbytes());
+        ctx.copy_sync(dX2.data, hX.data(), dX2.nbytes());
+        ctx.copy_sync(dRes.data, hRes.data(), dRes.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+
+        fused_add_rmsnorm_bf16(ctx, dX1, dRes, dW, dX1, dNormRef, 1e-6f);
+        ctx.sycl_queue().wait_and_throw();
+        ctx.copy_sync(hSumRef.data(), dX1.data, dX1.nbytes());
+        ctx.copy_sync(hNormRef.data(), dNormRef.data, dNormRef.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024, 256);
+        GraphBuilder gb(ctx, work);
+        auto tX = gb.bind_external(dX2), tRes = gb.bind_external(dRes), tW = gb.bind_external(dW), tN = gb.bind_external(dNormGot);
+        gb.fused_add_rmsnorm_bf16(tX, tRes, tW, 1e-6f, tX, tN);
+        ExecutableGraph g = gb.compile(true, true);
+        g.replay(true);
+        ctx.copy_sync(hSumGot.data(), dX2.data, dX2.nbytes());
+        ctx.copy_sync(hNormGot.data(), dNormGot.data, dNormGot.nbytes());
+
+        int errs = 0;
+        for (size_t i = 0; i < hSumRef.size(); ++i) {
+            if (hSumGot[i] != hSumRef[i] || hNormGot[i] != hNormRef[i]) ++errs;
+        }
+        check_true(errs == 0, "F1: GraphBuilder::fused_add_rmsnorm_bf16 bitwise matches eager");
+    }
+
+    std::printf("  [PASS] Test F1 (CustomL0Node + SwiGLUGemmPackedBF16 + FusedAddRmsNormBF16: 0 errors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1334,7 +1480,8 @@ int main() {
         test_c1_tier3_fusion(ctx);
         test_d1_all_modules_graph_integration(ctx);
         test_e1_graph_safety_and_lifetime(ctx);
-        std::printf("\nALL 9 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        test_f1_custom_l0_and_packed_swiglu(ctx);
+        std::printf("\nALL 10 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());

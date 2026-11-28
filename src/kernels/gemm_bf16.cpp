@@ -2345,23 +2345,10 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     return std::string("gemm_bf16_esimd_tiled_tail[") + epilogue_name(epi) + "]";
 }
 
-std::string append_swiglu_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                       const TensorView& A,
-                                       const TensorView& W_gate,
-                                       const TensorView& W_up,
-                                       const TensorView& Out,
-                                       const TensorView* bias_gate,
-                                       const TensorView* bias_up) {
-    const int M = static_cast<int>(A.shape[0]);
-    const int K = static_cast<int>(A.shape[1]);
-    const int N = static_cast<int>(W_gate.shape[1]);
-    const int stride_b = N;
-    const bf16* a_ptr = A.ptr<bf16>();
-    const bf16* wg_ptr = W_gate.ptr<bf16>();
-    const bf16* wu_ptr = W_up.ptr<bf16>();
-    bf16* o_ptr = Out.ptr<bf16>();
-    const bf16* bg_ptr = (bias_gate && bias_gate->valid()) ? bias_gate->ptr<bf16>() : nullptr;
-    const bf16* bu_ptr = (bias_up && bias_up->valid()) ? bias_up->ptr<bf16>() : nullptr;
+static std::string append_swiglu_gemm_bf16_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                   const bf16* a_ptr, const bf16* wg_ptr, const bf16* wu_ptr,
+                                                   bf16* o_ptr, const bf16* bg_ptr, const bf16* bu_ptr,
+                                                   int M, int N, int K, int stride_b) {
     const bool has_bias = (bg_ptr != nullptr && bu_ptr != nullptr);
     const bool aligned256 =
         (M % 256 == 0) && (N % kSBN == 0) && (K % kSBK == 0) &&
@@ -2469,6 +2456,46 @@ std::string append_swiglu_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cm
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
              "append(swiglu_tail)");
     return "swiglu_gemm_bf16_esimd_tail";
+}
+
+std::string append_swiglu_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& A,
+                                       const TensorView& W_gate,
+                                       const TensorView& W_up,
+                                       const TensorView& Out,
+                                       const TensorView* bias_gate,
+                                       const TensorView* bias_up) {
+    const int M = static_cast<int>(A.shape[0]);
+    const int K = static_cast<int>(A.shape[1]);
+    const int N = static_cast<int>(W_gate.shape[1]);
+    const bf16* bg_ptr = (bias_gate && bias_gate->valid()) ? bias_gate->ptr<bf16>() : nullptr;
+    const bf16* bu_ptr = (bias_up && bias_up->valid()) ? bias_up->ptr<bf16>() : nullptr;
+    return append_swiglu_gemm_bf16_l0_impl(ctx, cmd_list, A.ptr<bf16>(), W_gate.ptr<bf16>(),
+                                           W_up.ptr<bf16>(), Out.ptr<bf16>(), bg_ptr, bu_ptr,
+                                           M, N, K, N);
+}
+
+std::string append_swiglu_gemm_packed_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                              const TensorView& A,
+                                              const TensorView& W_gate_up,
+                                              const TensorView& Out,
+                                              const TensorView* bias_gate_up) {
+    if (!A.valid() || !W_gate_up.valid() || !Out.valid() ||
+        A.dtype != DType::BF16 || W_gate_up.dtype != DType::BF16 || Out.dtype != DType::BF16) {
+        throw AurexException("append_swiglu_gemm_packed_bf16_l0 requires valid BF16 tensors");
+    }
+    const int M = static_cast<int>(A.shape[0]);
+    const int K = static_cast<int>(A.shape[1]);
+    const int N = static_cast<int>(Out.shape[1]);
+    if (W_gate_up.shape[0] != K || W_gate_up.shape[1] != 2 * N || Out.shape[0] != M) {
+        throw AurexException("append_swiglu_gemm_packed_bf16_l0 requires W_gate_up[K, 2*N]");
+    }
+    const bf16* wg = W_gate_up.ptr<bf16>();
+    const bf16* wu = wg + N;
+    const bf16* bg = (bias_gate_up && bias_gate_up->valid()) ? bias_gate_up->ptr<bf16>() : nullptr;
+    const bf16* bu = bg ? (bg + N) : nullptr;
+    return append_swiglu_gemm_bf16_l0_impl(ctx, cmd_list, A.ptr<bf16>(), wg, wu,
+                                           Out.ptr<bf16>(), bg, bu, M, N, K, 2 * N);
 }
 
 } // namespace detail

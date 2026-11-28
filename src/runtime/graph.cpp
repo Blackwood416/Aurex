@@ -326,6 +326,24 @@ TensorId GraphBuilder::swiglu_gemm_bf16(TensorId a, TensorId w_gate, TensorId w_
     return out;
 }
 
+TensorId GraphBuilder::swiglu_gemm_packed_bf16(TensorId a, TensorId w_gate_up,
+                                               TensorId out, TensorId bias_gate_up) {
+    const auto& va = tensors_.at(a.id).view;
+    const auto& wgu = tensors_.at(w_gate_up.id).view;
+    if (wgu.ndim != 2 || (wgu.shape[1] & 1) != 0) {
+        throw AurexException("GraphBuilder::swiglu_gemm_packed_bf16 requires 2D W_gate_up[K, 2*N]");
+    }
+    out = ensure_out_2d(out, va.shape[0], wgu.shape[1] / 2, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::SwiGLUGemmPackedBF16;
+    node.in0 = a;
+    node.in1 = w_gate_up;
+    node.in2 = bias_gate_up;
+    node.out = out;
+    ops_.push_back(node);
+    return out;
+}
+
 TensorId GraphBuilder::gemm_int8(TensorId a, TensorId b, TensorId out,
                                  EpilogueKind epi, TensorId bias, TensorId residual) {
     const auto& va = tensors_.at(a.id).view;
@@ -406,6 +424,23 @@ TensorId GraphBuilder::rmsnorm_bf16(TensorId x, TensorId weight, float eps, Tens
     node.eps = eps;
     ops_.push_back(node);
     return out;
+}
+
+TensorId GraphBuilder::fused_add_rmsnorm_bf16(TensorId x, TensorId residual, TensorId weight,
+                                              float eps, TensorId y_sum_out, TensorId norm_out) {
+    const auto& vx = tensors_.at(x.id).view;
+    y_sum_out = ensure_out_like(y_sum_out, vx, DType::BF16);
+    norm_out = ensure_out_like(norm_out, vx, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::FusedAddRmsNormBF16;
+    node.in0 = x;
+    node.in1 = residual;
+    node.in2 = weight;
+    node.in3 = y_sum_out;
+    node.out = norm_out;
+    node.eps = eps;
+    ops_.push_back(node);
+    return norm_out;
 }
 
 void GraphBuilder::rope_bf16(TensorId q, TensorId k, int num_heads_q, int num_heads_kv,
@@ -1482,6 +1517,36 @@ TensorId GraphBuilder::gemm_w8a8_bf16(TensorId a_q, TensorId a_scales, TensorId 
     return out;
 }
 
+void GraphBuilder::custom_l0_node(const std::vector<TensorId>& inputs,
+                                  const std::vector<TensorId>& outputs,
+                                  CustomL0Callback callback,
+                                  std::string label) {
+    ensure_not_compiled("custom_l0_node");
+    if (!callback) {
+        throw AurexException("GraphBuilder::custom_l0_node requires a non-empty callback");
+    }
+    for (auto tid : inputs) {
+        if (!tid.valid() || static_cast<size_t>(tid.id) >= tensors_.size()) {
+            throw AurexException("GraphBuilder::custom_l0_node: invalid input TensorId");
+        }
+    }
+    for (auto tid : outputs) {
+        if (!tid.valid() || static_cast<size_t>(tid.id) >= tensors_.size()) {
+            throw AurexException("GraphBuilder::custom_l0_node: invalid output TensorId");
+        }
+    }
+    auto payload = std::make_shared<CustomL0NodePayload>();
+    payload->input_tids = inputs;
+    payload->output_tids = outputs;
+    payload->label = label.empty() ? std::string("custom_l0") : std::move(label);
+    payload->callback = std::move(callback);
+
+    OpNode node;
+    node.kind = OpKind::CustomL0Node;
+    node.custom_l0 = std::move(payload);
+    ops_.push_back(std::move(node));
+}
+
 TensorView GraphBuilder::resolved_tensor(TensorId id) const {
     if (!id.valid() || static_cast<size_t>(id.id) >= tensors_.size()) {
         throw AurexException("GraphBuilder::resolved_tensor: invalid TensorId");
@@ -1524,6 +1589,12 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
             }
             return false;
         }
+        if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
+            for (auto ot : op.custom_l0->output_tids) {
+                if (tensors_may_alias(ot, tid)) return true;
+            }
+            return false;
+        }
         if (tensors_may_alias(op.out, tid)) return true;
         if ((op.kind == OpKind::RoPEBF16 || op.kind == OpKind::RoPEF16) &&
             tensors_may_alias(op.in1, tid)) {
@@ -1542,6 +1613,12 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
         if (!tid.valid()) return false;
         if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
             for (auto it : op.tier3->input_tids) {
+                if (tensors_may_alias(it, tid)) return true;
+            }
+            return false;
+        }
+        if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
+            for (auto it : op.custom_l0->input_tids) {
                 if (tensors_may_alias(it, tid)) return true;
             }
             return false;
@@ -1605,6 +1682,12 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 }
                 continue;
             }
+            if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
+                for (auto tid : op.custom_l0->input_tids) {
+                    if (tid.valid()) tensors_[tid.id].consumer_count++;
+                }
+                continue;
+            }
             if (op.in0.valid()) tensors_[op.in0.id].consumer_count++;
             if (op.in1.valid()) tensors_[op.in1.id].consumer_count++;
             if (op.in2.valid()) tensors_[op.in2.id].consumer_count++;
@@ -1620,6 +1703,12 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
     // --- Pass 1: Epilogue Absorption + Horizontal Dual-Tile SwiGLU GEMM Fusion ---
     if (enable_fusion) {
         auto op_uses_tid = [](const OpNode& op, int32_t tid_val) -> bool {
+            if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
+                for (auto tid : op.custom_l0->input_tids) {
+                    if (tid.id == tid_val) return true;
+                }
+                return false;
+            }
             if (op.in0.id == tid_val || op.in1.id == tid_val ||
                 op.in2.id == tid_val || op.in3.id == tid_val || op.in4.id == tid_val) {
                 return true;
@@ -2073,6 +2162,10 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     for (auto tid : op.tier3->input_tids) if (hit(tid)) return true;
                     return false;
                 }
+                if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
+                    for (auto tid : op.custom_l0->input_tids) if (hit(tid)) return true;
+                    return false;
+                }
                 if (hit(op.in0) || hit(op.in1) || hit(op.in2) || hit(op.in3) || hit(op.in4)) return true;
                 for (auto tid : op.extra_ins) if (hit(tid)) return true;
                 return false;
@@ -2124,6 +2217,10 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     if (!ops_[j].alive) {
                         ++j;
                         continue;
+                    }
+                    // CustomL0Node is a strict fusion barrier: never pull ops across it.
+                    if (ops_[j].kind == OpKind::CustomL0Node) {
+                        break;
                     }
                     auto record_skip = [&]() {
                         if (ops_[j].kind == OpKind::Tier3FusedCluster && ops_[j].tier3) {
@@ -2229,6 +2326,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                         };
                         if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
                             for (auto tid : op.tier3->input_tids) bump(tid);
+                        } else if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
+                            for (auto tid : op.custom_l0->input_tids) bump(tid);
                         } else {
                             bump(op.in0); bump(op.in1); bump(op.in2); bump(op.in3); bump(op.in4);
                             for (auto tid : op.extra_ins) bump(tid);
@@ -2355,6 +2454,9 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
         if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
             for (auto tid : op.tier3->input_tids) mark_use(tid, step);
             for (auto tid : op.tier3->output_tids) mark_use(tid, step);
+        } else if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
+            for (auto tid : op.custom_l0->input_tids) mark_use(tid, step);
+            for (auto tid : op.custom_l0->output_tids) mark_use(tid, step);
         } else {
             mark_use(op.in0, step);
             mark_use(op.in1, step);
@@ -2500,6 +2602,13 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
                     tensors_[op.in1.id].view, tensors_[op.in2.id].view,
                     tensors_[op.out.id].view, bg, bu);
+                break;
+            }
+            case OpKind::SwiGLUGemmPackedBF16: {
+                const TensorView* bgu = op.in2.valid() ? &tensors_[op.in2.id].view : nullptr;
+                label = detail::append_swiglu_gemm_packed_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.out.id].view, bgu);
                 break;
             }
             case OpKind::GemmINT8: {
@@ -2933,6 +3042,20 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
             case OpKind::GemmW8A8BF16: {
                 const TensorView* b_ptr = op.in4.valid() ? &tensors_[op.in4.id].view : nullptr;
                 label = detail::append_gemm_w8a8_bf16_l0(ctx_, exec.cmd_list_, tensors_[op.in0.id].view, tensors_[op.in1.id].view, tensors_[op.in2.id].view, tensors_[op.in3.id].view, tensors_[op.out.id].view, b_ptr);
+                break;
+            }
+            case OpKind::CustomL0Node: {
+                std::vector<void*> in_ptrs, out_ptrs;
+                in_ptrs.reserve(op.custom_l0->input_tids.size());
+                out_ptrs.reserve(op.custom_l0->output_tids.size());
+                for (auto tid : op.custom_l0->input_tids) {
+                    in_ptrs.push_back(tensors_[tid.id].view.data);
+                }
+                for (auto tid : op.custom_l0->output_tids) {
+                    out_ptrs.push_back(tensors_[tid.id].view.data);
+                }
+                op.custom_l0->callback(exec.cmd_list_, in_ptrs, out_ptrs);
+                label = op.custom_l0->label;
                 break;
             }
             case OpKind::Tier3FusedCluster: {
