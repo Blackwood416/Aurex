@@ -813,5 +813,215 @@ std::string append_scale_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     return "scale_f32";
 }
 
+namespace {
+
+struct EmbeddingLookupBf16Kernel {
+    const bf16* table;
+    const int32_t* token_id;
+    bf16* out;
+    int hidden;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int i = static_cast<int>(it.get_global_linear_id());
+        if (i >= hidden) return;
+        const int tid = token_id[0];
+        out[i] = table[static_cast<size_t>(tid) * static_cast<size_t>(hidden) + static_cast<size_t>(i)];
+    }
+};
+
+struct DecodePrepareQkvBf16CtrlKernel {
+    const bf16* qkv;
+    const bf16* q_norm;
+    const bf16* k_norm;
+    const float* rope_freq;
+    bf16* q_out;
+    bf16* k_cache;
+    bf16* v_cache;
+    const GraphControl* ctrl;
+    int num_heads_q;
+    int num_heads_kv;
+    int head_dim;
+    int max_seq_len;
+    float eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        const int head = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int half_dim = head_dim >> 1;
+        const int start_pos = ctrl->step;
+        const float pos_f = static_cast<float>(start_pos);
+        auto sg = it.get_sub_group();
+
+        const bf16* q_in = qkv + static_cast<size_t>(head) * head_dim;
+        bf16* q_dst = q_out + static_cast<size_t>(head) * head_dim;
+
+        float sum_sq = 0.0f;
+        for (int d = lid; d < half_dim; d += 16) {
+            const float x0 = static_cast<float>(q_in[d]);
+            const float x1 = static_cast<float>(q_in[d + half_dim]);
+            sum_sq += x0 * x0 + x1 * x1;
+        }
+        const float q_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+        const float q_inv_rms = sycl::rsqrt(q_sum / static_cast<float>(head_dim) + eps);
+
+        for (int d = lid; d < half_dim; d += 16) {
+            const float v0 = static_cast<float>(bf16(static_cast<float>(q_in[d]) * q_inv_rms * static_cast<float>(q_norm[d])));
+            const float v1 = static_cast<float>(bf16(static_cast<float>(q_in[d + half_dim]) * q_inv_rms * static_cast<float>(q_norm[d + half_dim])));
+            const float angle = pos_f * rope_freq[d];
+            const float c = sycl::native::cos(angle);
+            const float s = sycl::native::sin(angle);
+            q_dst[d] = bf16(v0 * c - v1 * s);
+            q_dst[d + half_dim] = bf16(v1 * c + v0 * s);
+        }
+
+        if (head >= num_heads_kv) return;
+
+        const size_t q_dim = static_cast<size_t>(num_heads_q) * head_dim;
+        const size_t kv_dim = static_cast<size_t>(num_heads_kv) * head_dim;
+        const bf16* k_in = qkv + q_dim + static_cast<size_t>(head) * head_dim;
+        const bf16* v_in = qkv + q_dim + kv_dim + static_cast<size_t>(head) * head_dim;
+        const size_t cache_base = (static_cast<size_t>(head) * static_cast<size_t>(max_seq_len) +
+                                   static_cast<size_t>(start_pos)) * static_cast<size_t>(head_dim);
+        bf16* k_dst = k_cache + cache_base;
+        bf16* v_dst = v_cache + cache_base;
+
+        sum_sq = 0.0f;
+        for (int d = lid; d < half_dim; d += 16) {
+            const float x0 = static_cast<float>(k_in[d]);
+            const float x1 = static_cast<float>(k_in[d + half_dim]);
+            sum_sq += x0 * x0 + x1 * x1;
+        }
+        const float k_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+        const float k_inv_rms = sycl::rsqrt(k_sum / static_cast<float>(head_dim) + eps);
+
+        for (int d = lid; d < half_dim; d += 16) {
+            const float v0 = static_cast<float>(bf16(static_cast<float>(k_in[d]) * k_inv_rms * static_cast<float>(k_norm[d])));
+            const float v1 = static_cast<float>(bf16(static_cast<float>(k_in[d + half_dim]) * k_inv_rms * static_cast<float>(k_norm[d + half_dim])));
+            const float angle = pos_f * rope_freq[d];
+            const float c = sycl::native::cos(angle);
+            const float s = sycl::native::sin(angle);
+            k_dst[d] = bf16(v0 * c - v1 * s);
+            k_dst[d + half_dim] = bf16(v1 * c + v0 * s);
+            v_dst[d] = v_in[d];
+            v_dst[d + half_dim] = v_in[d + half_dim];
+        }
+    }
+};
+
+struct FusedGateUpSwiGLUBf16Kernel {
+    const bf16* gate_up;
+    bf16* out;
+    int ff_dim;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int i = static_cast<int>(it.get_global_linear_id());
+        if (i >= ff_dim) return;
+        const float g = static_cast<float>(gate_up[i]);
+        const float u = static_cast<float>(gate_up[ff_dim + i]);
+        const float silu_g = g / (1.0f + sycl::native::exp(-g));
+        out[i] = bf16(silu_g * u);
+    }
+};
+
+} // namespace
+
+std::string append_embedding_lookup_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                            const TensorView& table,
+                                            const TensorView& token_id,
+                                            const TensorView& out) {
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(128), sycl::range<1>(128)),
+            EmbeddingLookupBf16Kernel{nullptr, nullptr, nullptr, 0});
+    }
+    const bf16* tp = table.ptr<bf16>();
+    const int32_t* tidp = token_id.ptr<int32_t>();
+    bf16* op = out.ptr<bf16>();
+    const int hidden = static_cast<int>(table.shape[1]);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<EmbeddingLookupBf16Kernel>(ctx, "embedding_lookup_bf16", 4).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(tp), &tp), "embed arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(tidp), &tidp), "embed arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "embed arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(hidden), &hidden), "embed arg3");
+    constexpr uint32_t wg = 128;
+    const uint32_t wgs = static_cast<uint32_t>((hidden + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(embed)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(embed)");
+    return "embedding_lookup_bf16";
+}
+
+std::string append_decode_prepare_qkv_bf16_ctrl_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                   const TensorView& qkv,
+                                                   const TensorView& q_norm,
+                                                   const TensorView& k_norm,
+                                                   const TensorView& rope_freq,
+                                                   const TensorView& k_cache,
+                                                   const TensorView& v_cache,
+                                                   const TensorView& q_out,
+                                                   const GraphControl* d_ctrl,
+                                                   int num_heads_q, int num_heads_kv,
+                                                   int head_dim, float eps) {
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            DecodePrepareQkvBf16CtrlKernel{nullptr, nullptr, nullptr, nullptr,
+                                           nullptr, nullptr, nullptr, nullptr,
+                                           0, 0, 0, 0, 0.0f});
+    }
+    const bf16* qkvp = qkv.ptr<bf16>();
+    const bf16* qnp = q_norm.ptr<bf16>();
+    const bf16* knp = k_norm.ptr<bf16>();
+    const float* rfp = rope_freq.ptr<float>();
+    bf16* qop = q_out.ptr<bf16>();
+    bf16* kcp = k_cache.ptr<bf16>();
+    bf16* vcp = v_cache.ptr<bf16>();
+    const int max_seq_len = static_cast<int>(k_cache.shape[k_cache.ndim - 2]);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<DecodePrepareQkvBf16CtrlKernel>(ctx, "decode_prepare_qkv_bf16_ctrl", 13).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qkvp), &qkvp), "prep_qkv arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(qnp), &qnp), "prep_qkv arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(knp), &knp), "prep_qkv arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rfp), &rfp), "prep_qkv arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(qop), &qop), "prep_qkv arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(kcp), &kcp), "prep_qkv arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(vcp), &vcp), "prep_qkv arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(d_ctrl), &d_ctrl), "prep_qkv arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads_q), &num_heads_q), "prep_qkv arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_heads_kv), &num_heads_kv), "prep_qkv arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(head_dim), &head_dim), "prep_qkv arg10");
+    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(max_seq_len), &max_seq_len), "prep_qkv arg11");
+    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "prep_qkv arg12");
+    ze_check(zeKernelSetGroupSize(zk, 16, 1, 1), "setGroupSize(prep_qkv)");
+    ze_group_count_t d{static_cast<uint32_t>(num_heads_q), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(prep_qkv)");
+    return "decode_prepare_qkv_bf16_ctrl";
+}
+
+std::string append_fused_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                const TensorView& gate_up,
+                                                const TensorView& out) {
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            FusedGateUpSwiGLUBf16Kernel{nullptr, nullptr, 0});
+    }
+    const bf16* gup = gate_up.ptr<bf16>();
+    bf16* op = out.ptr<bf16>();
+    const int ff_dim = static_cast<int>(out.numel());
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<FusedGateUpSwiGLUBf16Kernel>(ctx, "fused_gate_up_swiglu_bf16", 3).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(gup), &gup), "gate_up_swiglu arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "gate_up_swiglu arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(ff_dim), &ff_dim), "gate_up_swiglu arg2");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((ff_dim + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(gate_up_swiglu)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gate_up_swiglu)");
+    return "fused_gate_up_swiglu_bf16";
+}
+
 } // namespace detail
 } // namespace aurex

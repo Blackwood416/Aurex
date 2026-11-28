@@ -1462,6 +1462,195 @@ void test_f1_custom_l0_and_packed_swiglu(Context& ctx) {
     std::printf("  [PASS] Test F1 (CustomL0Node + SwiGLUGemmPackedBF16 + FusedAddRmsNormBF16: 0 errors)\n");
 }
 
+// --- Test F2: Zero-Rebuild Dynamic-Control Autoregressive Decode Graph (WP-4.2 Foundation) ---
+void test_f2_dynamic_decode_graph(Context& ctx) {
+    std::printf("[Test F2] Dynamic-Control Decode Graph (Embedding + PrepareQKV + SDPA_Ctrl + GateUpSwiGLU, 3 steps, 0 rebuilds)...\n");
+    constexpr int V = 16, H = 128, Hq = 2, Hkv = 1, D = 128, FF = 256, MaxSeq = 16;
+    constexpr int QD = Hq * D, KVD = Hkv * D, QKVD = QD + 2 * KVD;
+    constexpr float eps = 1e-6f;
+
+    DeviceArena arena(ctx, 16 * 1024 * 1024, 256);
+    std::vector<bf16> hEmbed(V * H), hLn1(H), hLn2(H), hLnF(H), hQN(D), hKN(D);
+    std::vector<bf16> hWqkv(QKVD * H), hWo(H * QD), hWgu(2 * FF * H), hWd(H * FF), hWlm(V * H);
+    std::vector<float> hRope(D / 2);
+    fill_bf16(hEmbed, 1001, -0.3f, 0.3f);
+    fill_bf16(hLn1, 1002, 0.8f, 1.2f);
+    fill_bf16(hLn2, 1003, 0.8f, 1.2f);
+    fill_bf16(hLnF, 1004, 0.8f, 1.2f);
+    fill_bf16(hQN, 1005, 0.8f, 1.2f);
+    fill_bf16(hKN, 1006, 0.8f, 1.2f);
+    fill_bf16(hWqkv, 1007, -0.15f, 0.15f);
+    fill_bf16(hWo, 1008, -0.15f, 0.15f);
+    fill_bf16(hWgu, 1009, -0.15f, 0.15f);
+    fill_bf16(hWd, 1010, -0.15f, 0.15f);
+    fill_bf16(hWlm, 1011, -0.15f, 0.15f);
+    for (int d = 0; d < D / 2; ++d) {
+        hRope[d] = 1.0f / std::pow(1000000.0f, static_cast<float>(2 * d) / static_cast<float>(D));
+    }
+
+    auto alloc_upload_2d = [&](const std::vector<bf16>& h, int64_t r, int64_t c, BLayout lay = BLayout::RowMajor) {
+        auto v = TensorView::make_2d(arena.allocate(h.size() * 2), r, c, DType::BF16, lay);
+        ctx.copy_sync(v.data, h.data(), v.nbytes());
+        return v;
+    };
+    auto alloc_upload_1d = [&](const std::vector<bf16>& h) {
+        auto v = TensorView::make_1d(arena.allocate(h.size() * 2), static_cast<int64_t>(h.size()), DType::BF16);
+        ctx.copy_sync(v.data, h.data(), v.nbytes());
+        return v;
+    };
+
+    auto dEmbed = alloc_upload_2d(hEmbed, V, H);
+    auto dLn1 = alloc_upload_1d(hLn1), dLn2 = alloc_upload_1d(hLn2), dLnF = alloc_upload_1d(hLnF);
+    auto dQN = alloc_upload_1d(hQN), dKN = alloc_upload_1d(hKN);
+    auto dWqkv = alloc_upload_2d(hWqkv, QKVD, H, BLayout::ColMajorNT);
+    auto dWo = alloc_upload_2d(hWo, H, QD, BLayout::ColMajorNT);
+    auto dWgu = alloc_upload_2d(hWgu, 2 * FF, H, BLayout::ColMajorNT);
+    auto dWd = alloc_upload_2d(hWd, H, FF, BLayout::ColMajorNT);
+    auto dWlm = alloc_upload_2d(hWlm, V, H, BLayout::ColMajorNT);
+    auto dRope = TensorView::make_1d(arena.allocate(hRope.size() * 4), D / 2, DType::F32);
+    ctx.copy_sync(dRope.data, hRope.data(), dRope.nbytes());
+
+    auto dTok = TensorView::make_1d(arena.allocate(4), 1, DType::I32);
+    auto dKc = TensorView::make_3d(arena.allocate(static_cast<size_t>(Hkv) * MaxSeq * D * 2), Hkv, MaxSeq, D, DType::BF16);
+    auto dVc = TensorView::make_3d(arena.allocate(static_cast<size_t>(Hkv) * MaxSeq * D * 2), Hkv, MaxSeq, D, DType::BF16);
+    auto dLogits = TensorView::make_2d(arena.allocate(V * 2), 1, V, DType::BF16);
+    ctx.sycl_queue().memset(dKc.data, 0, dKc.nbytes());
+    ctx.sycl_queue().memset(dVc.data, 0, dVc.nbytes());
+    ctx.sycl_queue().wait_and_throw();
+
+    DeviceArena work(ctx, 4 * 1024 * 1024, 256);
+    GraphBuilder gb(ctx, work);
+    auto tEmbed = gb.bind_external(dEmbed), tTok = gb.bind_external(dTok);
+    auto tLn1 = gb.bind_external(dLn1), tLn2 = gb.bind_external(dLn2), tLnF = gb.bind_external(dLnF);
+    auto tQN = gb.bind_external(dQN), tKN = gb.bind_external(dKN), tRope = gb.bind_external(dRope);
+    auto tWqkv = gb.bind_external(dWqkv), tWo = gb.bind_external(dWo);
+    auto tWgu = gb.bind_external(dWgu), tWd = gb.bind_external(dWd), tWlm = gb.bind_external(dWlm);
+    auto tKc = gb.bind_external(dKc), tVc = gb.bind_external(dVc), tLogits = gb.bind_external(dLogits);
+
+    auto tHidden = gb.embedding_lookup_bf16(tEmbed, tTok);
+    auto tNormed = gb.rmsnorm_bf16(tHidden, tLn1, eps);
+    auto tQkv = gb.gemv_bf16(tWqkv, tNormed);
+    auto tQ = gb.decode_prepare_qkv_bf16_ctrl(tQkv, tQN, tKN, tRope, tKc, tVc, Hq, Hkv, D, eps);
+    auto tAttn = gb.sdpa_decode_bf16_ctrl(tQ, tKc, tVc, Hq, Hkv, MaxSeq);
+    auto tO = gb.gemv_bf16(tWo, tAttn);
+    auto tNorm2 = gb.fused_add_rmsnorm_bf16(tHidden, tO, tLn2, eps, tHidden);
+    auto tGu = gb.gemv_bf16(tWgu, tNorm2);
+    auto tAct = gb.fused_gate_up_swiglu_bf16(tGu);
+    auto tDown = gb.gemv_bf16(tWd, tAct);
+    auto tNormF = gb.fused_add_rmsnorm_bf16(tHidden, tDown, tLnF, eps, tHidden);
+    gb.gemv_bf16(tWlm, tNormF, tLogits);
+
+    ExecutableGraph g = gb.compile(true, true);
+    check_true(g.device_control_ptr() != nullptr, "F2: GraphControl allocated");
+
+    // Step through 3 autoregressive positions without recompiling!
+    const int32_t tokens[3] = {2, 7, 11};
+    std::vector<std::vector<float>> ref_k(MaxSeq, std::vector<float>(Hkv * D, 0.0f));
+    std::vector<std::vector<float>> ref_v(MaxSeq, std::vector<float>(Hkv * D, 0.0f));
+
+    for (int step = 0; step < 3; ++step) {
+        ctx.copy_sync(dTok.data, &tokens[step], sizeof(int32_t));
+        GraphControl ctrl{};
+        ctrl.step = step;
+        ctrl.seq_len = step + 1;
+        g.update_control(ctrl);
+        g.replay(true);
+
+        std::vector<bf16> hLogits(V);
+        ctx.copy_sync(hLogits.data(), dLogits.data, dLogits.nbytes());
+
+        // CPU reference for this step
+        std::vector<float> hid(H);
+        for (int i = 0; i < H; ++i) hid[i] = static_cast<float>(hEmbed[tokens[step] * H + i]);
+        auto cpu_rms = [&](const std::vector<float>& x, const std::vector<bf16>& w) {
+            float ss = 0.0f;
+            for (float v : x) ss += v * v;
+            const float inv = 1.0f / std::sqrt(ss / static_cast<float>(x.size()) + eps);
+            std::vector<float> y(x.size());
+            for (size_t i = 0; i < x.size(); ++i) y[i] = static_cast<float>(bf16(x[i] * inv * static_cast<float>(w[i])));
+            return y;
+        };
+        auto cpu_gemv = [](const std::vector<bf16>& W, int N_out, int K_in, const std::vector<float>& x) {
+            std::vector<float> y(N_out, 0.0f);
+            for (int n = 0; n < N_out; ++n) {
+                double s = 0.0;
+                for (int k = 0; k < K_in; ++k) s += static_cast<float>(W[n * K_in + k]) * x[k];
+                y[n] = static_cast<float>(bf16(static_cast<float>(s)));
+            }
+            return y;
+        };
+
+        auto n1 = cpu_rms(hid, hLn1);
+        auto qkv = cpu_gemv(hWqkv, QKVD, H, n1);
+        std::vector<float> q_rot(QD);
+        for (int h = 0; h < Hq; ++h) {
+            std::vector<float> qh(qkv.begin() + h * D, qkv.begin() + (h + 1) * D);
+            qh = cpu_rms(qh, hQN);
+            for (int d = 0; d < D / 2; ++d) {
+                const float ang = static_cast<float>(step) * hRope[d];
+                const float c = std::cos(ang), s = std::sin(ang);
+                q_rot[h * D + d] = qh[d] * c - qh[d + D / 2] * s;
+                q_rot[h * D + d + D / 2] = qh[d + D / 2] * c + qh[d] * s;
+            }
+        }
+        for (int h = 0; h < Hkv; ++h) {
+            std::vector<float> kh(qkv.begin() + QD + h * D, qkv.begin() + QD + (h + 1) * D);
+            kh = cpu_rms(kh, hKN);
+            for (int d = 0; d < D / 2; ++d) {
+                const float ang = static_cast<float>(step) * hRope[d];
+                const float c = std::cos(ang), s = std::sin(ang);
+                ref_k[step][h * D + d] = kh[d] * c - kh[d + D / 2] * s;
+                ref_k[step][h * D + d + D / 2] = kh[d + D / 2] * c + kh[d] * s;
+                ref_v[step][h * D + d] = qkv[QD + KVD + h * D + d];
+                ref_v[step][h * D + d + D / 2] = qkv[QD + KVD + h * D + d + D / 2];
+            }
+        }
+        std::vector<float> attn(QD, 0.0f);
+        const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+        for (int h = 0; h < Hq; ++h) {
+            const int kvh = h / (Hq / Hkv);
+            std::vector<double> scores(step + 1);
+            double mx = -1e30;
+            for (int t = 0; t <= step; ++t) {
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += q_rot[h * D + d] * ref_k[t][kvh * D + d];
+                scores[t] = dot * sc;
+                mx = std::max(mx, scores[t]);
+            }
+            double denom = 0.0;
+            for (int t = 0; t <= step; ++t) { scores[t] = std::exp(scores[t] - mx); denom += scores[t]; }
+            for (int d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (int t = 0; t <= step; ++t) acc += (scores[t] / denom) * ref_v[t][kvh * D + d];
+                attn[h * D + d] = static_cast<float>(bf16(static_cast<float>(acc)));
+            }
+        }
+        auto o_out = cpu_gemv(hWo, H, QD, attn);
+        for (int i = 0; i < H; ++i) hid[i] += o_out[i];
+        auto n2 = cpu_rms(hid, hLn2);
+        auto gu = cpu_gemv(hWgu, 2 * FF, H, n2);
+        std::vector<float> act(FF);
+        for (int i = 0; i < FF; ++i) {
+            const float gv = gu[i];
+            act[i] = static_cast<float>(bf16((gv / (1.0f + std::exp(-gv))) * gu[FF + i]));
+        }
+        auto down = cpu_gemv(hWd, H, FF, act);
+        for (int i = 0; i < H; ++i) hid[i] += down[i];
+        auto nf = cpu_rms(hid, hLnF);
+        auto ref_logits = cpu_gemv(hWlm, V, H, nf);
+
+        int errs = 0;
+        for (int v = 0; v < V; ++v) {
+            const float got = static_cast<float>(hLogits[v]);
+            const float tol = 0.08f + 0.04f * std::abs(ref_logits[v]);
+            if (std::abs(got - ref_logits[v]) > tol || std::isnan(got)) ++errs;
+        }
+        check_true(errs == 0, "F2: dynamic decode graph step logits match CPU reference");
+    }
+    std::printf("  [PASS] Test F2 (Dynamic-Control 3-step Autoregressive Decode Graph: 0 errors, arena=%zu B)\n",
+                g.stats().arena_bytes_used);
+}
+
 } // namespace
 
 int main() {
@@ -1481,7 +1670,8 @@ int main() {
         test_d1_all_modules_graph_integration(ctx);
         test_e1_graph_safety_and_lifetime(ctx);
         test_f1_custom_l0_and_packed_swiglu(ctx);
-        std::printf("\nALL 10 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        test_f2_dynamic_decode_graph(ctx);
+        std::printf("\nALL 11 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());

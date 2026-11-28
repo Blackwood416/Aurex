@@ -140,10 +140,28 @@ public:
                        TensorId bias = {}, TensorId residual = {});
 
     // --- Direction A Ops ---
+    TensorId embedding_lookup_bf16(TensorId table, TensorId token_id,
+                                   TensorId out = {});
+
+    TensorId decode_prepare_qkv_bf16_ctrl(TensorId qkv, TensorId q_norm,
+                                          TensorId k_norm, TensorId rope_freq,
+                                          TensorId k_cache, TensorId v_cache,
+                                          int num_heads_q, int num_heads_kv,
+                                          int head_dim, float eps,
+                                          TensorId q_out = {});
+
     TensorId sdpa_decode_bf16(TensorId q, TensorId k_cache, TensorId v_cache,
                               int num_heads, int num_kv_heads, int seq_len,
                               int max_seq_len = 0, float scale = 0.0f,
                               TensorId out = {});
+
+    // Dynamic single-token decode SDPA reading seq_len from GraphControl::seq_len.
+    TensorId sdpa_decode_bf16_ctrl(TensorId q, TensorId k_cache, TensorId v_cache,
+                                   int num_heads, int num_kv_heads,
+                                   int max_seq_len = 0, float scale = 0.0f,
+                                   TensorId out = {});
+
+    TensorId fused_gate_up_swiglu_bf16(TensorId gate_up, TensorId out = {});
 
     TensorId sdpa_prefill_bf16(TensorId q, TensorId k, TensorId v,
                                int num_heads, int num_kv_heads,
@@ -442,6 +460,10 @@ private:
         GemmW8A8BF16,
         DynamicScaleStepF32,
         SwiGLUGemmPackedBF16,
+        EmbeddingLookupBF16,
+        DecodePrepareQkvBF16Ctrl,
+        SdpaDecodeBF16Ctrl,
+        FusedGateUpSwiGLUBF16,
         CustomL0Node,
         Tier3FusedCluster,
     };

@@ -149,6 +149,36 @@ std::string append_sdpa_decode_bf16_l0(Context& ctx, ze_command_list_handle_t cm
                                        int num_heads, int num_kv_heads,
                                        int seq_len, int max_seq_len, float scale);
 
+std::string append_sdpa_decode_bf16_ctrl_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                            const TensorView& Q,
+                                            const TensorView& K_cache,
+                                            const TensorView& V_cache,
+                                            const TensorView& Out,
+                                            const GraphControl* d_ctrl,
+                                            int num_heads, int num_kv_heads,
+                                            int max_seq_len, float scale);
+
+std::string append_embedding_lookup_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                            const TensorView& table,
+                                            const TensorView& token_id,
+                                            const TensorView& out);
+
+std::string append_decode_prepare_qkv_bf16_ctrl_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                   const TensorView& qkv,
+                                                   const TensorView& q_norm,
+                                                   const TensorView& k_norm,
+                                                   const TensorView& rope_freq,
+                                                   const TensorView& k_cache,
+                                                   const TensorView& v_cache,
+                                                   const TensorView& q_out,
+                                                   const GraphControl* d_ctrl,
+                                                   int num_heads_q, int num_heads_kv,
+                                                   int head_dim, float eps);
+
+std::string append_fused_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                const TensorView& gate_up,
+                                                const TensorView& out);
+
 std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& Q,
                                         const TensorView& K,
