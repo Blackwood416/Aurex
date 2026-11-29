@@ -5,10 +5,10 @@
 - **系统与驱动**: Windows 11 25H2（高性能电源计划 `8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c`）, Intel Graphics Driver `32.0.101.9150`
 - **编译器与基准库**: Intel oneAPI DPC++/C++ Compiler `2026.2.0 (20261001)`, Intel oneDNN `3.13.2`
 - **硬件诊断与正确性**:
-  - 全部 7 大对比套件实现 **100% 全张量交叉校验**（[`bench_audit_common.hpp`](../bench_audit_common.hpp)，无 `65536` / `131072` 截断）：总计校验 **`1,199,755,136 / 1,199,755,136`** 个元素，**`mismatched = 0`、`nan_inf = 0`**；`max_abs = 0.5`、`worst_rmse = 0.0187`；
-  - 说明：全张量精度校验在单用例三模式测量（A → B → C）完成后基于末次输出执行（A/B/C 三模式底层共用相同 Kernel，且 `measure_aur_graph` 显式断言 Mode B `lowered_kernels == reps × single_lowered` 确保未发生跨迭代消除）；
+  - 全部 7 大对比套件实现 **100% 末次输出全张量交叉校验**（[`bench_audit_common.hpp`](../bench_audit_common.hpp)，无 `65536` / `131072` 截断）：总计校验 **`1,199,755,136 / 1,199,755,136`** 个已比较张量元素，**`mismatched = 0`、`nan_inf = 0`**；`max_abs = 0.5`、`worst_rmse = 0.0187`；
+  - 说明：两侧分别执行所选模式，再对各自末次输出的全部元素做精度校验（A/B/C 三模式底层共用相同 Kernel；在 `--mode all` 下 `measure_aur_graph` 显式断言 Mode B 存活图节点计数 `lowered_kernels == reps × single_lowered` 以确保未发生跨迭代消除，单独运行 `--mode b` 时因未建立 Mode A 的 `single_lowered` 会跳过该计数校验）；
   - 审计过程中全张量校验同时捕获并修复了 `SoftmaxBf16Reg1024Kernel` 中 SLM `smem[0]` 组内复用导致的偶发 WAR 竞态（[`norm_tensor_ops.cpp`](../../src/kernels/norm_tensor_ops.cpp)，拆分为 `[0..7]` 与 `[8..15]` 独立槽位，重跑 `test_norm_tensor` 98/98 PASS 且 `SM_BF16 2048×1024` 连续多次 `max_abs = 1.526e-5` 严格一致）；
-  - 所有 Aurex Kernel 寄存器溢出 **`spillMemSize = 0 B` / `privateMemSize = 0 B`**（135/135 `[KernelDiag]`）。
+  - `NativeKernelRegistry` 注册并打印的 135/135 条 `[KernelDiag]` 记录均为寄存器溢出 **`spillMemSize = 0 B` / `privateMemSize = 0 B`**（Tier-3 运行时动态编译的 `.zebin` 模块走独立的 `Tier3FusionCompiler` 路径，不计入该 135 条注册表诊断）。
 
 ---
 
@@ -46,7 +46,7 @@ $$\text{ratio} = \frac{t_{\text{oneDNN}}}{t_{\text{Aurex}}}$$
    - 正式采样次数 `samples = 10`（`bench_eltwise_vs_onednn` 逐元素为 `15`、Tier-3 为 `12`），每个样本内执行 `1` 次（Mode A/C）或 `reps ∈ [3, 30]` 次批重放（Mode B），最终以**线性插值样本中位数 (`percentile_sorted(t, 0.5)`)** 报告；同时记录每个样本集合的 `min`、`P25`、`P75`、`max` 与相对四分位距 $\text{IQR\%} = \frac{P_{75} - P_{25}}{\text{Median}} \times 100\%$（注：IQR 衡量采样离散度，±3% WIN/TIE/LOSE 阈值属于工程划分而非统计显著性检验）。
 2. **GPU 频率与系统控制条件**：
    - 运行在 **Windows 11 25H2 默认 WDDM DVFS 调频策略**下（电源计划为“高性能”，**未进行外部核心/显存锁频**）；
-   - 通过 [`gpu_lease.py`](../../ops/gpu_lease.py) 进程级互斥锁严格串行执行全部 7 个基准进程，进程间强制 `>= 0.5 s` 冷却窗口，禁止后台并发占用 GPU。
+   - 通过 [`gpu_lease.py`](../../ops/gpu_lease.py) 仓内进程级互斥锁串行协调使用同一锁文件的基准进程（冷却窗口可配置，默认 `>= 0.5 s`；注意该锁仅约束合作进程而非全系统隔离，且预检失败时可能执行进程清理或 A770 驱动重启）。
 3. **全量 `202` 项样本离散度 (`IQR%`) 实测汇总**：
 
 | 模式 | oneDNN 中位 IQR% | oneDNN P90 IQR% | Aurex 中位 IQR% | Aurex P90 IQR% | 说明 |
@@ -99,7 +99,7 @@ $$\text{ratio} = \frac{t_{\text{oneDNN}}}{t_{\text{Aurex}}}$$
 | **Compute-Intensive Kernels** *(GEMM/SwiGLU/BMM/MoE/Q8/Conv/Deconv)* | `94` | **84W / 6T / 4L** · Geomean **`1.238×`** · Median `1.156×` | **33W / 26T / 35L** · Geomean **`0.984×`** · Median `1.002×` | 26W / 20T / 48L · Geomean **`0.955×`** · Median `0.959×` |
 
 > **关键发现（对等图重放、真中位数口径与内核深度优化后的收敛结论）**：
-> 1. 在 Mode B（`202/202` SYCL `command_graph` vs L0 CL）与 Mode C（`202/202` 1-rep SYCL `command_graph` Profiling）均完成严格对等后，**Dense GEMM Only (49 项) 在 Mode B（`0.997×`, 中位数 `1.002×`）与 Mode C（`0.985×`, 中位数 `1.004×`）上与 oneDNN 基本持平，在 Mode A 串行交互延迟下领先 `1.234×`（`42W/6T/1L`）**。
-> 2. 在 **4096³ 大矩阵 GEMM** 上，Aurex 在 NN 与 NT 四个组合的 Mode A/B/C 三口径下全面超越 `1.00×`：BF16 NN 达到 **`94.82 TFLOPS`**（Mode A `1.102×` / Mode B `1.079×` / Mode C `1.078×`），FP16 NN 达到 **`93.69 TFLOPS`**（Mode A `1.090×` / Mode B `1.094×` / Mode C `1.068×`）；并在 **Domain-I 访存类算子与 Tier-3 v2 单核图融合** 上以真实设备侧收益在 Mode A/B/C 三口径下全面领先。
+> 1. 在 Mode B（`202/202` SYCL `command_graph` vs L0 CL，双边均采用预录制图重放 + WAW 保序）与 Mode C（`202/202` 1-rep SYCL `command_graph` Profiling vs L0 命令流时间戳；注意第 2 节所述的设备侧计时边界差异）下，**Dense GEMM Only (49 项) 在 Mode B（`0.997×`, 中位数 `1.002×`）与 Mode C（`0.985×`, 中位数 `1.004×`）上与 oneDNN 基本持平，在 Mode A 串行交互延迟下领先 `1.234×`（`42W/6T/1L`）**。
+> 2. 在 **4096³ 大矩阵 GEMM** 上，Aurex 在 NN 与 NT 四个组合的 Mode A/B/C 三口径下全面超越 `1.00×`：BF16 NN 达到 **`94.82 TFLOPS`**（Mode A `1.102×` / Mode B `1.079×` / Mode C `1.078×`），FP16 NN 达到 **`93.69 TFLOPS`**（Mode A `1.090×` / Mode B `1.094×` / Mode C `1.068×`）；并在 **Tier-3 v2 单核图融合及大多数 Domain-I 访存类算子** 上以真实设备侧收益在 Mode A/B/C 三口径下保持领先或持平（`bench_eltwise_vs_onednn` 34 项在 A/B/C 三口径均为 `0L`，其中如 `ReLU BF16` Mode C `0.994×` 属 TIE）。
 
 > **Tier-3 单核融合与全局访存表述说明**：Domain-I 右侧 Tier-3 `.zebin` 融合对比中，消除的是中间张量在**全局内存（Global Memory）层面**的多次读出与写回；在工作集较小时部分中间读写原本可能命中片上 L3/LLC 而非全部穿透至物理 DRAM，因此文中统一表述为 **Eliminated Intermediate Global Memory Traffic（消除中间张量全局访存）**。

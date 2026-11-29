@@ -11,11 +11,12 @@ Designed as the hardware body to pair with the **Aila** inference engine — rep
    - Greedy liveness interval allocator packing virtual intermediates into a caller-owned `DeviceArena` (with RAII `DeviceArena::rewind` rollback on Pass 3/4 compile failure), dual-queue compute synchronization, and `CustomL0Callback` injection for external native L0 kernels.
    - Pass 1–4 fusion pipeline (`Epilogue Absorption` + `Horizontal SwiGLU` -> `Domain-I FusedAddRMSNorm` -> `Tier-3 SSA-guarded DAG Fusion`) with unified operand traversal and full write/read/custom-node dependency barriers.
 2. **Tier-2 Domain-II Matrix Fusion (`gemm_bf16.cpp`, `gemm_bf16_grf256.cpp`, `gemm_int8.cpp`, `quant_int4_nf4.cpp`)**:
-   - Hand-tuned, spill-free **ESIMD XMX `dpasw<8,8>`** cores (`64 B` coalesced staging/epilogue, bit-swapped SLM A layout, peeled K-loop, full-wave `32`-WG `int8 BK=64 BN=192`, `GEMM_SWIZZLE=2`) supporting zero-prepack `RowMajor`, `Btile192`, and all 6 static C++20 Epilogues.
+   - Hand-tuned, spill-free **ESIMD XMX `dpasw<8,8>`** cores (`64 B` coalesced staging/epilogue, bit-swapped SLM A layout, peeled K-loop, full-wave `32`-WG `int8 BK=64 BN=192`, adaptive grid swizzle) supporting zero-prepack `RowMajor`, `Btile192`, and C++20 Epilogues.
+     - **Fast-path alignment & epilogue constraints**: `Btile192` BF16 fast path requires `M % 256 == 0`, `N % 192 == 0`, `K % 32 == 0`; INT8 fast path requires `K % 64 == 0` and supports `None`/`Bias`/`ResidualAdd`/`BiasResidualAdd` epilogues; unaligned shapes fall through to the boundary-guarded tiled tail kernels below.
    - **Dual-tile horizontal-fused `SwiGLU` GEMM** (`BM=128, BN=128, WG=128, SLM=48 KB`): shares `A` in SLM and computes `SiLU(A@W_gate)* (A@W_up)` in GRF with zero intermediate DRAM round-trips; automatically fused by `GraphBuilder::compile()` from `gemm -> bias/silu` + `gemm -> mul`.
    - **Wide-grid `S2+` (`2048×2304+`) `grf256` multi-resident ESIMD path** (`BM=256, BN=128, WG=32, TM=32, TN=32`, per-kernel `sycl::ext::intel::experimental::grf_size<256>`, `48 KB` SLM -> 2 WGs/DSS co-resident).
    - **Boundary-guarded ESIMD XMX `dpasw<8,8>` tiled tail kernels** (`BM=64, BN=64, WG=32`) for arbitrary unaligned shapes (replacing scalar fallbacks for `bf16`, `int8`, `SwiGLU`, and `4-bit` GEMMs).
-   - **Prologue-fused `NF4` / `INT4Sym` weight-only ESIMD XMX `dpasw<8,8>` GEMM** (`BK=64` aligned to `group_size=64`, `16 B` OWord loads + SIMD16 `slm_gather` NF4 LUT lookup, zero external dequant buffer).
+   - **Prologue-fused `NF4` / `INT4Sym` weight-only ESIMD XMX `dpasw<8,8>` GEMM** (`BK=64` aligned fast path for `group_size=64`, generic `BK=32` path, rejects odd `K`; `16 B` OWord loads + SIMD16 `slm_gather` NF4 LUT lookup, zero external dequant buffer).
 3. **Direction-A & Hybrid Decode Core Operators (`sdpa_bf16.cpp`, `domain1_bf16_ops.cpp`, `quant_int4_nf4.cpp`, `hybrid_decode_ops.cpp`)**:
    - **`bf16` Decode SDPA (`SDPA_ORDER=1`)**: round-robin K/V scan + cross-pass-safe SLM `float4` reduction (`group_local_memory_for_overwrite`, zero `local_accessor` L0 ABI drift), native GQA (`1:1`, `2:1`, `4:1`, `12:1`), `D=64/128/256` + generic fallback, arbitrary tail `seq_len`.
    - **`bf16` Prefill SDPA**: two-sided safe Online-Softmax FlashAttention with GQA and Causal early exit.
@@ -30,8 +31,11 @@ Designed as the hardware body to pair with the **Aila** inference engine — rep
 ## Build & Verify (Windows 11 + oneAPI 2026.2 + Level Zero SDK 1.33.1)
 
 ```powershell
+# Build + run unit tests and the two quick standalone benchmarks
 .\build.ps1 -RunTests -RunBench
 ```
+
+> Note: `-RunBench` runs the two quick standalone benchmarks (`bench_aurex_v02` and `bench_mvp`). Building the 7 oneDNN comparison suites additionally requires `-DAUREX_BUILD_BENCH=ON -DAUREX_BUILD_ONEDNN_BENCH=ON` and Intel oneDNN SDK.
 
 ### CMake Options (DG2 AOT & Fast Incremental Builds)
 
@@ -53,11 +57,11 @@ target_link_libraries(your_target PRIVATE Aurex::aurex)
 
 > **Validated Environment**: Windows 11 25H2 + Intel Arc A770 (`Xe-HPG / DG2`, 512 EUs / 32 Xe-cores, Driver `32.0.101.9150`), Intel oneAPI `2026.2.0`, Intel oneDNN `3.13.2`. Linux and newer Xe2/Xe3 architectures are currently unverified.
 
-- **Unit Test Suites (8/8 executables PASS, 0 errors, `spill = 0 B` / `priv = 0 B`)**:
+- **Unit Test Suites (8/8 executables PASS, 0 errors, `0 B` spill/private across 135 `NativeKernelRegistry` `[KernelDiag]` records)**:
   - `test_aurex_mvp` · `test_aurex_v02` (13 test groups incl. fusion dependency safety, Tier-3 SSA conflict guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI capture/replay, async/scratch lifetime & API boundary guards) · `test_gemm_ext` · `test_norm_tensor` (98 cases) · `test_conv_pool` · `test_fp16` · `test_moe_quant` · `test_tier3_eltwise` (incl. Tier-3 v2 Prologue→Reduction→Epilogue, 3D flatten, Cast fusion, non-adjacent DAG clustering, and 8192-wide SLM staging).
 - **Full-Tensor Audited Benchmark vs Intel oneDNN 3.13.2 (7 Suites, 202 Cases)**:
   - Full methodology, dispersion (IQR), GroupNorm layout controls, and 4K charts: [`bench/viz/BENCHMARK_METHODOLOGY.md`](bench/viz/BENCHMARK_METHODOLOGY.md) · [`bench/viz/aurex_vs_onednn_202cases.json`](bench/viz/aurex_vs_onednn_202cases.json).
-  - **100% Full-Tensor Verification**: `1,199,755,136 / 1,199,755,136` elements validated, **`mism = 0`**, **`nan_inf = 0`**, **`135/135` kernels with `0 B` register spill / private memory**.
+  - **100% Element Coverage on Final-Output Tensor Verification**: `1,199,755,136 / 1,199,755,136` elements validated across final outputs of all 202 cases, **`mism = 0`**, **`nan_inf = 0`**, **`135/135` `NativeKernelRegistry` kernels with `0 B` register spill / private memory** (Tier-3 runtime-compiled modules follow a separate `Tier3FusionCompiler` module path).
   - **SYCL `command_graph` Coverage**: `202/202` cases on Mode B and `202/202` cases on Mode C (`0` fallbacks).
 
 | Subset | Cases | Mode A (Serialized, Primary) | Mode B (SYCL Graph vs L0 CL) | Mode C (Device-Side Timing) |
@@ -80,19 +84,19 @@ target_link_libraries(your_target PRIVATE Aurex::aurex)
 | `bench_eltwise_vs_onednn` (Unary/Binary & Tier-3 Fused DAGs) | `34` | **34W / 0T / 0L** · **`1.359×`** | **33W / 1T / 0L** · **`1.186×`** | **18W / 16T / 0L** · **`1.174×`** |
 
 ### Headline Highlights (Arc A770)
-- **4096³ Dense GEMM (NN & NT)**:
+- **4096³ Dense GEMM (NN & NT, Mode C TFLOPS)**:
   - BF16 NN: **`94.82 TFLOPS`** (Mode A `1.102×` · Mode B `1.079×` · Mode C `1.078×`) | BF16 NT: **`76.63 TFLOPS`** (`1.014× / 1.002× / 1.006×`)
   - FP16 NN: **`93.69 TFLOPS`** (Mode A `1.090×` · Mode B `1.094×` · Mode C `1.068×`) | FP16 NT: **`76.60 TFLOPS`** (`1.029× / 1.010× / 1.008×`)
-- **Decode SDPA (`bf16`, `BH=128, S=2048, D=128`)**: `385.9–386.0 GB/s` (**`95.8%`** of 403.1 GB/s DRAM roof).
-- **Tier-3 v2 Fused DAGs (`2048×4096`)**: `Add+GeluErf+LayerNorm (f32)` `2.31× / 2.74× / 2.67×` (A/B/C); `Bias+GELU+Mul (f32)` `2.07× / 2.36× / 2.43×` (A/B/C).
+- **Decode SDPA (`bf16`, `BH=128, S=2048, D=128`, standalone `bench_aurex_v02` A1)**: `385.9–386.0 GB/s` (**`95.8%`** of 403.1 GB/s DRAM roof).
+- **Tier-3 v2 Fused DAGs (`2048×4096`, from `aurex_vs_onednn_202cases.json`)**: `Add+GeluErf+LayerNorm (f32)` **`2.34× / 2.73× / 2.66×`** (A/B/C); `Bias+GELU+Mul (f32)` **`2.19× / 2.37× / 2.43×`** (A/B/C).
 
-Reproduce any benchmark suite (serialized via `ops/gpu_lease.py`):
+Reproduce any oneDNN comparison suite (requires `AUREX_BUILD_BENCH=ON` and `AUREX_BUILD_ONEDNN_BENCH=ON`; serialized via repo-local lock in `ops/gpu_lease.py`, which coordinates processes sharing the same lock file and may clean up stale processes/restart the A770 driver on preflight failure):
 
 ```powershell
-python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe
+python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all
 ```
 
-Use `--filter <shape>` to run a single case, `--mode a|b|c|all` to select timing modes, and `--mult <n>` to scale sample counts.
+Use `--filter <substring>` (case-sensitive substring match) to run a single case, `--mode a|b|c|all` to select timing modes, and `--mult <n>` to scale sample counts. Note that `bench/viz/extract_data.py` currently reads fixed author log paths for all 7 suites (`202` cases, `--mode all`) and overwrites `aurex_vs_onednn_202cases.json`.
 
 ## Aila Integration Status (v0.3 / Direction D — Completed)
 
