@@ -1,0 +1,102 @@
+# Aurex Agent Guide
+
+Aurex (`Aurex::aurex`) is a C++20 native Level Zero + ESIMD/SYCL GPU operator library and graph execution runtime for Intel Arc (Xe-HPG / DG2, e.g. A770) on Windows 11 / Intel oneAPI 2026.2+. It serves as the compute/graph body integrated into **Aila** via CMake `add_subdirectory`.
+
+For architecture details, operator highlights, and published oneDNN comparisons, see [README.md](README.md). For benchmark timing modes (Mode A/B/C), IQR methodology, and GroupNorm layout controls, see [bench/viz/BENCHMARK_METHODOLOGY.md](bench/viz/BENCHMARK_METHODOLOGY.md).
+
+---
+
+## 1. Build & Verification
+
+### Requirements
+- Windows 10/11 x64, Intel oneAPI Base Toolkit 2026.2 (`icx-cl`, `setvars.bat`), Level Zero SDK (`ze_api.h` + `ze_loader.lib`, auto-discovered under `C:/Program Files/LevelZeroSDK/*` or `-DAUREX_LEVEL_ZERO_ROOT=<path>`), CMake >= 3.24, Ninja, Python 3.
+- Building the 7 `*_vs_onednn` benchmarks additionally requires Intel oneDNN (`DNNLROOT` or oneAPI 2026.2) with `-DAUREX_BUILD_BENCH=ON -DAUREX_BUILD_ONEDNN_BENCH=ON`.
+
+### Build Commands
+```powershell
+# Default Release build + run all 8 GPU unit test suites
+.\build.ps1 -RunTests
+
+# Build + run the 2 quick standalone benchmarks (bench_aurex_mvp, bench_aurex_v02)
+.\build.ps1 -RunBench
+
+# Clean rebuild
+.\build.ps1 -Clean -RunTests
+```
+
+Key CMake options (`CMakeLists.txt`):
+- `AUREX_SYCL_AOT_DG2` (`OFF` default): compile AOT for DG2 (`spir64_gen`, `-device dg2`, `-ze-intel-enable-auto-large-GRF-mode`). Required when verifying AOT spill/performance parity with Aila.
+- `AUREX_SYCL_NO_RDC` (`ON` default): passes `-fno-sycl-rdc` so `ocloc` runs per-TU during compilation and linking uses plain `-fsycl` (passing `-fsycl-targets=spir64_gen` at link time with `-fno-sycl-rdc` triggers an empty-table device link failure on Windows `icx-cl 2026.2`).
+- `AUREX_SYCL_DEVICE_CODE_SPLIT` (`per_kernel` default; `per_source`, `auto`, `off`).
+- `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` (`16` default, active when `AUREX_SYCL_NO_RDC=OFF`).
+
+### Serialized GPU Execution (`ops/gpu_lease.py`)
+Serialize every GPU test or benchmark run through the repo-local broker so parallel tasks never contend on the A770:
+```powershell
+python ops/gpu_lease.py --oneapi -- build\test_aurex_v02.exe
+python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all --filter 4096
+```
+- `ops/gpu_lease.py` enforces FIFO locking among processes using the same lock file (`ops/out/gpu_lease.lock`), checks driver health, and escalates hang recovery (process-tree kill -> `pnputil` A770 driver restart -> circuit breaker `ops/out/gpu_circuit_breaker.json`).
+- `--filter <substring>` is a case-sensitive substring match; `--mode a|b|c|all` selects timing modes.
+
+### Unit Test Suites (8 Executables — Must Pass Before Commit)
+`test_aurex_mvp`, `test_aurex_v02` (13 groups incl. fusion dependency safety, Tier-3 SSA guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI, async/scratch lifetimes), `test_gemm_ext`, `test_norm_tensor`, `test_conv_pool`, `test_fp16`, `test_moe_quant`, `test_tier3_eltwise`.
+
+---
+
+## 2. Repository Map & Ownership
+
+| Path | Role |
+|---|---|
+| `include/aurex/` | Public C++20 headers (`aurex.hpp`, `context.hpp`, `memory.hpp`, `graph.hpp`, `fusion.hpp`, `types.hpp`, `ops*.hpp`) |
+| `src/runtime/context.cpp` | `Context` wrapping in-order SYCL queue + native L0 Regular Command Queue (`compute_ordinal`) + dedicated `COPY`-only Immediate Command List (`copy_ordinal`), external scratch alloc/free hooks, `KernelRegistry` |
+| `src/runtime/memory.cpp` | `DeviceArena` (256 B sub-slice bump allocator + `rewind()`), `PinnedHostBuffer`, `UncachedHostBuffer` (TDR-safe `max_spins_for_ms`, `DoorbellBlock`), static `EventPool` |
+| `src/runtime/graph.cpp` | `GraphBuilder` (Passes 1–4: Epilogue/SwiGLU -> Domain-I Add+RMSNorm -> Tier-3 DAG -> Liveness Arena -> L0 Regular Command List emission) & `ExecutableGraph` |
+| `src/runtime/tier3_fusion.cpp` | `Tier3FusionCompiler`: OpenCL-C codegen -> in-process `ocloc64.dll` (or `ocloc.exe` fallback) -> `zeModuleCreate` -> SHA-256 `.zebin` disk cache |
+| `src/internal/kernel_registry.hpp` | `KernelRegistry`: extracts and caches native `ze_kernel_handle_t`, verifies `numKernelArgs`, prints `[KernelDiag]` spill/private/SLM stats, optional `.zebin` dump |
+| `src/kernels/` | Domain-II ESIMD XMX GEMMs (`gemm_bf16*.cpp`, `gemm_ext_bf16.cpp`, `gemm_int8.cpp`, `quant_int4_nf4.cpp`), Domain-I / SDPA / Hybrid decode (`sdpa_bf16.cpp`, `domain1*.cpp`, `hybrid_decode_ops.cpp`, `norm_tensor_ops.cpp`, `conv_pool_ops.cpp`, `ops_fp16.cpp`, `moe_quant_ops.cpp`, `eltwise_ext_ops.cpp`) |
+| `tests/` & `bench/` | 8 GPU unit test binaries, 2 standalone benchmarks, 7 `*_vs_onednn` audited suites, `bench/viz/` charts & JSON |
+
+---
+
+## 3. Critical Hardware & Compiler Invariants (DG2 / Arc A770)
+
+Follow these non-negotiable constraints when writing or modifying kernels and runtime code:
+
+1. **Zero Register Spill & Private Memory Gate**:
+   - Every kernel registered in `KernelRegistry` must maintain `spillMemSize == 0 B` and `privateMemSize == 0 B` (verified via `ctx.dump_kernel_diagnostics()`).
+   - Keep the official IGC ESIMD VC finalizer flags in `CMakeLists.txt`: `-Xfinalizer -SBIDBundle -Xfinalizer -SWSBDepReduction -Xfinalizer -nopresched -Xfinalizer -twoSrcBundleBCR`.
+   - Under `AUREX_SYCL_AOT_DG2=ON`, keep `-ze-intel-enable-auto-large-GRF-mode` in `ocloc` options: `icx-cl`'s `spir64_gen` AOT path drops per-kernel `grf_size<256>` properties without it, forcing ESIMD `dpasw` GEMMs into 128-GRF spills.
+
+2. **Strict Level Zero Kernel-Arg ABI**:
+   - Always extract native `ze_kernel_handle_t` via `KernelRegistry::get_or_load<KernelT>(ctx, key, expected_args)` with the exact `expected_args` count; any mismatch throws `AurexException`.
+   - In SYCL kernels dispatched directly via Level Zero (`zeCommandListAppendLaunchKernel`), allocate SLM with `sycl::ext::oneapi::group_local_memory_for_overwrite` instead of `sycl::local_accessor` (which injects hidden kernel arguments and drifts L0 ABI).
+   - Never reuse overlapping SLM slots across barriers without separating read/write regions (see `SoftmaxBf16Reg1024Kernel` WAR race fix in `src/kernels/norm_tensor_ops.cpp`).
+
+3. **Context, Scratch & Graph Lifetime Rules**:
+   - `Context` is single-threaded for graph construction, compilation, and submission.
+   - `Context::scratch_buffer(bytes)` retains retired allocations until `~Context()` so pre-recorded L0 Regular Command Lists pointing at earlier scratch buffers stay valid; never free retired scratch early.
+   - When `Context` wraps an external Aila `sycl::queue`, both `ExternalAllocFn` and `ExternalFreeFn` must be provided together so scratch allocations stay on Aila's USM ledger.
+   - `GraphBuilder::compile()` must leave `DeviceArena` cleanly rewound (`DeviceArena::rewind`) if Pass 3 or Pass 4 throws; keep Pass 1–4 dependency barriers intact across reads, writes, Tier-3 clusters, and `CustomL0Callback` nodes.
+   - `ExecutableGraph::replay(false)` is asynchronous; any mutation (`update_control`), move-assignment, or destruction must synchronize first when `pending_async_` is set.
+
+4. **Numeric Precision & Fast-Path Boundaries**:
+   - Aurex compiles with `/fp:precise` (Windows) / `-fno-fast-math` (Linux); preserve exact IEEE/BF16 semantics.
+   - Respect GEMM fast-path preconditions and route unaligned/unsupported shapes to boundary-guarded tail kernels:
+     - `Btile192` BF16 fast path: `M % 256 == 0`, `N % 192 == 0`, `K % 32 == 0`.
+     - INT8 fast path: `K % 64 == 0`, epilogues `None` / `Bias` / `ResidualAdd` / `BiasResidualAdd` only.
+     - `NF4` / `INT4Sym` GEMM: rejects odd `K`; aligned `BK=64` fast path (`group_size=64`) with generic `BK=32` path.
+   - Validate all kernel/fusion changes with 100% element coverage against CPU/FP32 or oneDNN references (`mism == 0`, `nan_inf == 0`).
+
+5. **Environment Variables (Active Only)**:
+   - `AUREX_DEVICE_INDEX`: explicit Level Zero GPU index override (`0, 1, ...`) in `src/runtime/context.cpp`.
+   - `AUREX_CACHE_DIR`: override directory for Tier-3 `.zebin` SHA-256 disk cache in `src/runtime/tier3_fusion.cpp`.
+   - `AUREX_DUMP_ISA_DIR`: directory to dump per-kernel native `.zebin` binaries during `dump_kernel_diagnostics()` in `src/internal/kernel_registry.hpp`.
+
+---
+
+## 4. Aila Integration & Commit Hygiene
+
+- **Cross-Repo Contract**: Aila links `Aurex::aurex` via `add_subdirectory` (`AILA_AUREX_DIR`, default `../Aurex`) and calls Aurex for BF16/NF4 GEMM/GEMV, SDPA, Norm/RoPE, `hybrid_decode_ops.cpp`, and Level Zero Decode Graphs (`ExecutableGraph` + `GraphControl`). Any change to public headers under `include/aurex/`, `GraphControl` layout, `CustomL0Callback`, or `hybrid_decode_ops.cpp` must be verified against Aila's build and tests as well.
+- **No Stale Benchmark Claims**: Never hand-edit summary ratios in `README.md` or `bench/viz/BENCHMARK_METHODOLOGY.md` without matching `bench/viz/aurex_vs_onednn_202cases.json` (and note `bench/viz/extract_data.py` expects all 7 suites with `--mode all`).
+- **Commit Discipline**: Keep generated build artifacts (`build/`, `ops/out/`) untracked, verify all relevant GPU tests pass after the final edit, and commit verified changes cleanly.
