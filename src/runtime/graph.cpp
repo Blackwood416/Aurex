@@ -570,7 +570,8 @@ TensorId GraphBuilder::rmsnorm_bf16(TensorId x, TensorId weight, float eps, Tens
 
 TensorId GraphBuilder::fused_add_rmsnorm_bf16(TensorId x, TensorId residual, TensorId weight,
                                               float eps, TensorId y_sum_out, TensorId norm_out) {
-    const auto& vx = tensors_.at(x.id).view;
+    // Copy by value before ensure_out_like(), which may reallocate tensors_.
+    const TensorView vx = tensors_.at(x.id).view;
     y_sum_out = ensure_out_like(y_sum_out, vx, DType::BF16);
     norm_out = ensure_out_like(norm_out, vx, DType::BF16);
     OpNode node;
@@ -1909,14 +1910,20 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                         break;
                     }
                     size_t next_idx = ops_.size();
+                    bool blocked_by_write = false;
                     for (size_t j = i + 1; j < ops_.size(); ++j) {
                         if (!ops_[j].alive) continue;
                         if (op_uses_tid(ops_[j], cur_out.id)) {
                             next_idx = j;
                             break;
                         }
+                        if (op_writes_tid(ops_[j], cur_out) ||
+                            ops_[j].kind == OpKind::CustomL0Node) {
+                            blocked_by_write = true;
+                            break;
+                        }
                     }
-                    if (next_idx >= ops_.size()) break;
+                    if (blocked_by_write || next_idx >= ops_.size()) break;
 
                     auto& next = ops_[next_idx];
                     if (is_bf16_gemm) {
@@ -2060,12 +2067,33 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 continue;
             }
             int idx_a = -1, idx_b = -1;
+            bool blocked_a = false, blocked_b = false;
             for (size_t j = 0; j < m; ++j) {
-                if (!ops_[j].alive || ops_[j].kind != OpKind::GemmBF16) continue;
-                if (ops_[j].out.id == lhs.id) idx_a = static_cast<int>(j);
-                if (ops_[j].out.id == rhs.id) idx_b = static_cast<int>(j);
+                if (!ops_[j].alive) continue;
+                if (op_writes_tid(ops_[j], lhs)) {
+                    if (ops_[j].kind == OpKind::GemmBF16 && ops_[j].out.id == lhs.id) {
+                        idx_a = static_cast<int>(j);
+                        blocked_a = false;
+                    } else {
+                        idx_a = -1;
+                        blocked_a = true;
+                    }
+                }
+                if (op_writes_tid(ops_[j], rhs)) {
+                    if (ops_[j].kind == OpKind::GemmBF16 && ops_[j].out.id == rhs.id) {
+                        idx_b = static_cast<int>(j);
+                        blocked_b = false;
+                    } else {
+                        idx_b = -1;
+                        blocked_b = true;
+                    }
+                }
+                if (ops_[j].kind == OpKind::CustomL0Node) {
+                    if (idx_a >= 0) blocked_a = true;
+                    if (idx_b >= 0) blocked_b = true;
+                }
             }
-            if (idx_a < 0 || idx_b < 0 || idx_a == idx_b) continue;
+            if (blocked_a || blocked_b || idx_a < 0 || idx_b < 0 || idx_a == idx_b) continue;
 
             // Identify which branch has SiLU (gate) and which has None/Bias (up).
             int gate_idx = -1, up_idx = -1;
@@ -2613,6 +2641,9 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
     auto mark_use = [&](TensorId tid, int step) {
         if (!tid.valid()) return;
         auto& td = tensors_[tid.id];
+        if (!td.is_external && td.eliminated) {
+            throw AurexException("GraphBuilder internal error: alive op references eliminated virtual tensor");
+        }
         if (td.first_use < 0) td.first_use = step;
         td.last_use = step;
     };

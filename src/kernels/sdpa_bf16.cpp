@@ -287,6 +287,7 @@ struct SdpaDecodeGenericKernel {
         }
         sycl::group_barrier(grp);
         const float max_logit = (*smem)[0];
+        sycl::group_barrier(grp);
 
         // Second pass: sum of exp.
         float lsum = 0.0f;

@@ -1849,6 +1849,156 @@ void test_f3_hybrid_decode_graph(Context& ctx) {
                 g.stats().arena_bytes_used);
 }
 
+// =========================================================================
+// Test F4: Review P0 Regressions
+//   - P0-1: Generic BF16 SDPA decode (non-64/128/256 head_dim=48) SLM barrier
+//   - P0-2: fused_add_rmsnorm_bf16 auto-allocating both y_sum_out & norm_out
+//   - P0-3: Pass 1a barrier across CustomL0Node overwriting a virtual tensor
+// =========================================================================
+void test_f4_review_p0_regressions(Context& ctx) {
+    std::printf("[Test F4] Review P0 Regressions (Generic SDPA SLM, Auto-Alloc AddRmsNorm, CustomL0Node Pass 1 Barrier)...\n");
+
+    // 1. Generic BF16 SDPA decode (head_dim=48, seq_len=96, GQA 4:2)
+    {
+        DeviceArena io(ctx, 4 * 1024 * 1024);
+        const int Hq = 4, Hkv = 2, D = 48, S = 96, Cap = 128;
+        std::vector<bf16> hQ(Hq * D), hK(Hkv * Cap * D), hV(Hkv * Cap * D);
+        fill_bf16(hQ, 9101, -0.5f, 0.5f);
+        fill_bf16(hK, 9102, -0.5f, 0.5f);
+        fill_bf16(hV, 9103, -0.5f, 0.5f);
+        auto dQ = TensorView::make_2d(io.allocate(hQ.size() * 2), 1, Hq * D, DType::BF16);
+        auto dK = TensorView::make_3d(io.allocate(hK.size() * 2), Hkv, Cap, D, DType::BF16);
+        auto dV = TensorView::make_3d(io.allocate(hV.size() * 2), Hkv, Cap, D, DType::BF16);
+        auto dO = TensorView::make_2d(io.allocate(Hq * D * 2), 1, Hq * D, DType::BF16);
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+
+        sdpa_decode_bf16(ctx, dQ, dK, dV, dO, Hq, Hkv, S, Cap, 0.0f);
+        ctx.sycl_queue().wait_and_throw();
+        std::vector<bf16> hO(Hq * D);
+        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        int errs = 0;
+        for (int h = 0; h < Hq; ++h) {
+            const int kvh = h / (Hq / Hkv);
+            std::vector<float> scores(S);
+            float m = -1e30f;
+            for (int t = 0; t < S; ++t) {
+                float dot = 0.0f;
+                for (int d = 0; d < D; ++d) {
+                    dot += static_cast<float>(hQ[h * D + d]) *
+                           static_cast<float>(hK[(kvh * Cap + t) * D + d]);
+                }
+                scores[t] = dot * scale;
+                m = std::max(m, scores[t]);
+            }
+            float sum = 0.0f;
+            for (int t = 0; t < S; ++t) {
+                scores[t] = std::exp(scores[t] - m);
+                sum += scores[t];
+            }
+            for (int d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int t = 0; t < S; ++t) {
+                    acc += (scores[t] / sum) * static_cast<float>(hV[(kvh * Cap + t) * D + d]);
+                }
+                const float got = static_cast<float>(hO[h * D + d]);
+                if (std::isnan(got) || std::abs(got - acc) > 2e-2f + 2e-2f * std::abs(acc)) ++errs;
+            }
+        }
+        check_true(errs == 0, "F4-1: Generic BF16 SDPA decode (D=48) matches reference");
+    }
+
+    // 2. fused_add_rmsnorm_bf16 auto-allocating both outputs under vector growth
+    {
+        DeviceArena io(ctx, 4 * 1024 * 1024);
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        const int N = 64;
+        std::vector<bf16> hX(N), hR(N), hW(N);
+        fill_bf16(hX, 9201, -0.5f, 0.5f);
+        fill_bf16(hR, 9202, -0.5f, 0.5f);
+        fill_bf16(hW, 9203, 0.5f, 1.5f);
+        auto dX = TensorView::make_2d(io.allocate(N * 2), 1, N, DType::BF16);
+        auto dR = TensorView::make_2d(io.allocate(N * 2), 1, N, DType::BF16);
+        auto dW = TensorView::make_1d(io.allocate(N * 2), N, DType::BF16);
+        auto dOut = TensorView::make_2d(io.allocate(N * 2), 1, N, DType::BF16);
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+        ctx.copy_sync(dR.data, hR.data(), dR.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+
+        GraphBuilder gb(ctx, work);
+        auto tX = gb.bind_external(dX);
+        auto tR = gb.bind_external(dR);
+        auto tW = gb.bind_external(dW);
+        auto tOut = gb.bind_external(dOut);
+        // Trigger multiple auto-allocations so tensors_ reallocates across ensure_out_like calls.
+        TensorId cur = tX;
+        for (int i = 0; i < 16; ++i) {
+            cur = gb.fused_add_rmsnorm_bf16(cur, tR, tW, 1e-6f, TensorId{});
+        }
+        gb.silu_bf16(cur, tOut);
+        ExecutableGraph ex = gb.compile(true, false);
+        ex.replay(true);
+        std::vector<bf16> hOut(N);
+        ctx.copy_sync(hOut.data(), dOut.data, dOut.nbytes());
+        int nan_cnt = 0;
+        for (auto v : hOut) if (std::isnan(static_cast<float>(v))) ++nan_cnt;
+        check_true(nan_cnt == 0, "F4-2: Auto-alloc fused_add_rmsnorm_bf16 produces finite output");
+    }
+
+    // 3. Pass 1a must NOT fuse GEMM -> CustomL0Node(overwrites t) -> SiLU(reads t)
+    {
+        DeviceArena io(ctx, 4 * 1024 * 1024);
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        const int M = 16, K = 32, N = 32;
+        std::vector<bf16> hA(M * K, bf16(0.25f)), hB(K * N, bf16(0.25f)), hFill(M * N, bf16(2.0f));
+        auto dA = TensorView::make_2d(io.allocate(hA.size() * 2), M, K, DType::BF16);
+        auto dB = TensorView::make_2d(io.allocate(hB.size() * 2), K, N, DType::BF16);
+        auto dFill = TensorView::make_2d(io.allocate(hFill.size() * 2), M, N, DType::BF16);
+        auto dOut = TensorView::make_2d(io.allocate(M * N * 2), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+        ctx.copy_sync(dFill.data, hFill.data(), dFill.nbytes());
+
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA);
+        auto tB = gb.bind_external(dB);
+        auto tFill = gb.bind_external(dFill);
+        auto tOut = gb.bind_external(dOut);
+        auto tMid = gb.gemm_bf16(tA, tB);
+        bool saw_non_null = false;
+        gb.custom_l0_node(
+            {tFill}, {tMid},
+            [&, bytes = dFill.nbytes()](ze_command_list_handle_t cl,
+                                        const std::vector<void*>& ins,
+                                        const std::vector<void*>& outs) {
+                saw_non_null = (!ins.empty() && ins[0] != nullptr && !outs.empty() && outs[0] != nullptr);
+                if (saw_non_null) {
+                    zeCommandListAppendMemoryCopy(cl, outs[0], ins[0], bytes, nullptr, 0, nullptr);
+                }
+            },
+            "overwrite_tMid");
+        gb.silu_bf16(tMid, tOut);
+
+        ExecutableGraph ex = gb.compile(true, false);
+        check_true(saw_non_null, "F4-3: CustomL0Node output virtual tensor was NOT eliminated to nullptr");
+        check_true(ex.stats().absorbed_epilogues == 0, "F4-3: Pass 1a did not absorb SiLU across CustomL0Node");
+        ex.replay(true);
+        std::vector<bf16> hOut(M * N);
+        ctx.copy_sync(hOut.data(), dOut.data, dOut.nbytes());
+        const float expected = 2.0f / (1.0f + std::exp(-2.0f));
+        int errs = 0;
+        for (auto v : hOut) {
+            if (std::abs(static_cast<float>(v) - expected) > 2e-2f) ++errs;
+        }
+        check_true(errs == 0, "F4-3: SiLU observed CustomL0Node overwritten value");
+    }
+
+    std::printf("  [PASS] Test F4 (All 3 Aurex P0 Regressions Verified)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1870,7 +2020,8 @@ int main() {
         test_f1_custom_l0_and_packed_swiglu(ctx);
         test_f2_dynamic_decode_graph(ctx);
         test_f3_hybrid_decode_graph(ctx);
-        std::printf("\nALL 12 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        test_f4_review_p0_regressions(ctx);
+        std::printf("\nALL 13 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
