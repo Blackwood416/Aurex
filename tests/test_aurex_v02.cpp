@@ -1996,7 +1996,40 @@ void test_f4_review_p0_regressions(Context& ctx) {
         check_true(errs == 0, "F4-3: SiLU observed CustomL0Node overwritten value");
     }
 
-    std::printf("  [PASS] Test F4 (All 3 Aurex P0 Regressions Verified)\n");
+    // 4. P1-9: Odd-K (K=19, rows=2) GemvBf16GateUpSwiGLU avoids unaligned vec8 load
+    {
+        DeviceArena io(ctx, 2 * 1024 * 1024);
+        const int rows = 2, ff = 24, K = 19;
+        std::vector<bf16> hW(2 * ff * K), hX(rows * K);
+        fill_bf16(hW, 9301, -0.4f, 0.4f);
+        fill_bf16(hX, 9302, -0.5f, 0.5f);
+        auto dW = TensorView::make_2d(io.allocate(hW.size() * 2), 2 * ff, K, DType::BF16, BLayout::ColMajorNT);
+        auto dX = TensorView::make_2d(io.allocate(hX.size() * 2), rows, K, DType::BF16);
+        auto dY = TensorView::make_2d(io.allocate(rows * ff * 2), rows, ff, DType::BF16);
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+        gemv_bf16_gate_up_swiglu(ctx, dW, dX, dY);
+        ctx.sycl_queue().wait_and_throw();
+        std::vector<bf16> hY(rows * ff);
+        ctx.copy_sync(hY.data(), dY.data, dY.nbytes());
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int n = 0; n < ff; ++n) {
+                float g = 0.0f, u = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    const float xv = static_cast<float>(hX[r * K + k]);
+                    g += xv * static_cast<float>(hW[n * K + k]);
+                    u += xv * static_cast<float>(hW[(ff + n) * K + k]);
+                }
+                const float ref = (g / (1.0f + std::exp(-g))) * u;
+                const float got = static_cast<float>(hY[r * ff + n]);
+                if (std::isnan(got) || std::abs(got - ref) > 2e-2f + 2e-2f * std::abs(ref)) ++errs;
+            }
+        }
+        check_true(errs == 0, "F4-4: Odd-K (K=19, rows=2) gemv_bf16_gate_up_swiglu matches reference");
+    }
+
+    std::printf("  [PASS] Test F4 (All Aurex P0 + P1 Regressions Verified)\n");
 }
 
 } // namespace

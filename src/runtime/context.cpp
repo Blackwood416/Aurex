@@ -282,10 +282,22 @@ void Context::init_level_zero() {
 }
 
 void Context::sync_compute() {
-    queue_.wait_and_throw();
+    std::exception_ptr first_exc;
+    try {
+        queue_.wait_and_throw();
+    } catch (...) {
+        first_exc = std::current_exception();
+    }
     if (ze_compute_q_) {
-        ze_check(zeCommandQueueSynchronize(ze_compute_q_, UINT64_MAX),
-                 "zeCommandQueueSynchronize(compute)");
+        try {
+            ze_check(zeCommandQueueSynchronize(ze_compute_q_, UINT64_MAX),
+                     "zeCommandQueueSynchronize(compute)");
+        } catch (...) {
+            if (!first_exc) first_exc = std::current_exception();
+        }
+    }
+    if (first_exc) {
+        std::rethrow_exception(first_exc);
     }
 }
 

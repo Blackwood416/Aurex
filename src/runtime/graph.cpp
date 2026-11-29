@@ -90,8 +90,12 @@ void ExecutableGraph::replay(bool sync) {
     if (!ctx_ || !cmd_list_) {
         throw AurexException("Cannot replay empty ExecutableGraph");
     }
+    // Mark in-flight before submission so a failing sync still drains in ~ExecutableGraph().
+    pending_async_ = true;
     ctx_->execute_command_list(cmd_list_, sync);
-    pending_async_ = !sync;
+    if (sync) {
+        pending_async_ = false;
+    }
 }
 
 void ExecutableGraph::update_control(const GraphControl& ctrl) {

@@ -53,37 +53,40 @@ struct GemvBf16GateUpSwiGLUKernel {
             if (row < ff_dim) {
                 const bf16* g_base = W_nk + static_cast<size_t>(row) * static_cast<size_t>(K);
                 const bf16* u_base = W_nk + static_cast<size_t>(ff_dim + row) * static_cast<size_t>(K);
-                const vec8* g_vec = reinterpret_cast<const vec8*>(g_base);
-                const vec8* u_vec = reinterpret_cast<const vec8*>(u_base);
-                for (int c = lane; c < k8; c += 16) {
-                    const vec8 gv = g_vec[c];
-                    const vec8 uv = u_vec[c];
-                    float gf[8], uf[8];
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        gf[i] = static_cast<float>(gv[i]);
-                        uf[i] = static_cast<float>(uv[i]);
-                    }
-#pragma unroll
-                    for (int r = 0; r < ReuseRows; ++r) {
-                        const vec8 xv = reinterpret_cast<const vec8*>(
-                            X + static_cast<size_t>(r) * static_cast<size_t>(K))[c];
+                if ((K & 7) == 0) {
+                    const vec8* g_vec = reinterpret_cast<const vec8*>(g_base);
+                    const vec8* u_vec = reinterpret_cast<const vec8*>(u_base);
+                    for (int c = lane; c < k8; c += 16) {
+                        const vec8 gv = g_vec[c];
+                        const vec8 uv = u_vec[c];
+                        float gf[8], uf[8];
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
-                            const float xf = static_cast<float>(xv[i]);
-                            gate_acc[r] = sycl::fma(xf, gf[i], gate_acc[r]);
-                            up_acc[r] = sycl::fma(xf, uf[i], up_acc[r]);
+                            gf[i] = static_cast<float>(gv[i]);
+                            uf[i] = static_cast<float>(uv[i]);
+                        }
+#pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const vec8 xv = reinterpret_cast<const vec8*>(
+                                X + static_cast<size_t>(r) * static_cast<size_t>(K))[c];
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                const float xf = static_cast<float>(xv[i]);
+                                gate_acc[r] = sycl::fma(xf, gf[i], gate_acc[r]);
+                                up_acc[r] = sycl::fma(xf, uf[i], up_acc[r]);
+                            }
                         }
                     }
-                }
-                for (int k = tail_start + lane; k < K; k += 16) {
-                    const float gw = static_cast<float>(g_base[k]);
-                    const float uw = static_cast<float>(u_base[k]);
+                } else {
+                    for (int k = lane; k < K; k += 16) {
+                        const float gw = static_cast<float>(g_base[k]);
+                        const float uw = static_cast<float>(u_base[k]);
 #pragma unroll
-                    for (int r = 0; r < ReuseRows; ++r) {
-                        const float xf = static_cast<float>(X[static_cast<size_t>(r) * static_cast<size_t>(K) + k]);
-                        gate_acc[r] = sycl::fma(xf, gw, gate_acc[r]);
-                        up_acc[r] = sycl::fma(xf, uw, up_acc[r]);
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const float xf = static_cast<float>(X[static_cast<size_t>(r) * static_cast<size_t>(K) + k]);
+                            gate_acc[r] = sycl::fma(xf, gw, gate_acc[r]);
+                            up_acc[r] = sycl::fma(xf, uw, up_acc[r]);
+                        }
                     }
                 }
             }
@@ -522,12 +525,19 @@ void gemv_bf16_gate_up_swiglu(Context& ctx, const TensorView& W_nk, const Tensor
                               const TensorView& y) {
     if (!W_nk.valid() || !x.valid() || !y.valid() || W_nk.ndim != 2 ||
         W_nk.dtype != DType::BF16 || x.dtype != DType::BF16 || y.dtype != DType::BF16 ||
-        (W_nk.shape[0] % 2) != 0) {
+        (W_nk.shape[0] % 2) != 0 || (x.ndim != 1 && x.ndim != 2) ||
+        (y.ndim != 1 && y.ndim != 2)) {
         throw AurexException("gemv_bf16_gate_up_swiglu requires valid BF16 W[2*ff_dim,K], x, y");
     }
     const int ff_dim = static_cast<int>(W_nk.shape[0] / 2);
     const int K = static_cast<int>(W_nk.shape[1]);
     const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    const int x_k = static_cast<int>(x.shape[x.ndim - 1]);
+    const int y_rows = (y.ndim == 1) ? 1 : static_cast<int>(y.shape[0]);
+    const int y_n = static_cast<int>(y.shape[y.ndim - 1]);
+    if (x_k != K || y_rows != rows || y_n != ff_dim) {
+        throw AurexException("gemv_bf16_gate_up_swiglu shape mismatch");
+    }
     constexpr int wg = 256;
     const int wgs = (ff_dim + 15) / 16;
     auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg));
@@ -557,11 +567,18 @@ void decode_prepare_qgkv_partial_bf16(Context& ctx, const TensorView& full_qkv,
                                       int head_dim, int rotary_dim, float theta, float eps) {
     if (!full_qkv.valid() || !q_norm.valid() || !k_norm.valid() ||
         !k_cache.valid() || !v_cache.valid() || !q_out.valid() || !gate_out.valid() ||
+        full_qkv.dtype != DType::BF16 || q_norm.dtype != DType::BF16 || k_norm.dtype != DType::BF16 ||
+        k_cache.dtype != DType::BF16 || v_cache.dtype != DType::BF16 ||
+        q_out.dtype != DType::BF16 || gate_out.dtype != DType::BF16 ||
+        k_cache.ndim < 2 || v_cache.ndim < 2 ||
         num_heads_q <= 0 || num_heads_kv <= 0 || head_dim <= 0 ||
         rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim) {
         throw AurexException("decode_prepare_qgkv_partial_bf16 invalid arguments");
     }
     const int max_seq_len = static_cast<int>(k_cache.shape[k_cache.ndim - 2]);
+    if (start_pos < 0 || start_pos >= max_seq_len) {
+        throw AurexException("decode_prepare_qgkv_partial_bf16 start_pos out of range");
+    }
     ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_heads_q) * 16), sycl::range<1>(16)),
         DecodePrepareQgkvPartialBf16Kernel{
@@ -582,6 +599,11 @@ void gdn_decode_bf16(Context& ctx, const TensorView& linear_all,
     if (!linear_all.valid() || !conv_w.valid() || !norm_w.valid() ||
         !a_log.valid() || !dt_bias.valid() || !state.valid() ||
         !conv_state.valid() || !out.valid() ||
+        linear_all.dtype != DType::BF16 || conv_w.dtype != DType::BF16 ||
+        norm_w.dtype != DType::F32 || a_log.dtype != DType::F32 ||
+        dt_bias.dtype != DType::BF16 || state.dtype != DType::F32 ||
+        conv_state.dtype != DType::F32 || out.dtype != DType::BF16 ||
+        conv_head < 0 || conv_head >= 3 ||
         q_heads <= 0 || v_heads <= 0 || (v_heads % q_heads) != 0) {
         throw AurexException("gdn_decode_bf16 invalid arguments");
     }
