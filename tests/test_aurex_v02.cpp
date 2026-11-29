@@ -2029,7 +2029,102 @@ void test_f4_review_p0_regressions(Context& ctx) {
         check_true(errs == 0, "F4-4: Odd-K (K=19, rows=2) gemv_bf16_gate_up_swiglu matches reference");
     }
 
-    std::printf("  [PASS] Test F4 (All Aurex P0 + P1 Regressions Verified)\n");
+    // 5. P1-10: Pass 2.5 (Tier-3) must NOT fuse an in-place overwrite of an active cluster tensor
+    {
+        DeviceArena io(ctx, 2 * 1024 * 1024);
+        DeviceArena work_t3(ctx, 2 * 1024 * 1024);
+        DeviceArena work_ref(ctx, 2 * 1024 * 1024);
+        const int rows = 16, cols = 64;
+        std::vector<bf16> hX(rows * cols);
+        fill_bf16(hX, 9401, -0.5f, 0.5f);
+        auto dX_t3 = TensorView::make_2d(io.allocate(hX.size() * 2), rows, cols, DType::BF16);
+        auto dX_ref = TensorView::make_2d(io.allocate(hX.size() * 2), rows, cols, DType::BF16);
+        auto dO_t3 = TensorView::make_2d(io.allocate(hX.size() * 2), rows, cols, DType::BF16);
+        auto dO_ref = TensorView::make_2d(io.allocate(hX.size() * 2), rows, cols, DType::BF16);
+        ctx.copy_sync(dX_t3.data, hX.data(), dX_t3.nbytes());
+        ctx.copy_sync(dX_ref.data, hX.data(), dX_ref.nbytes());
+
+        GraphBuilder gb_t3(ctx, work_t3);
+        auto tx = gb_t3.bind_external(dX_t3);
+        auto to = gb_t3.bind_external(dO_t3);
+        auto t1 = gb_t3.silu_bf16(tx);
+        gb_t3.scale_bf16(t1, 1.5f, 0.0f, tx);   // In-place overwrite of external input tx
+        gb_t3.mul_bf16(t1, tx, to);
+        ExecutableGraph ex_t3 = gb_t3.compile(true, true);
+        ex_t3.replay(true);
+
+        GraphBuilder gb_ref(ctx, work_ref);
+        auto rx = gb_ref.bind_external(dX_ref);
+        auto ro = gb_ref.bind_external(dO_ref);
+        auto r1 = gb_ref.silu_bf16(rx);
+        gb_ref.scale_bf16(r1, 1.5f, 0.0f, rx);
+        gb_ref.mul_bf16(r1, rx, ro);
+        ExecutableGraph ex_ref = gb_ref.compile(false, false);
+        ex_ref.replay(true);
+
+        std::vector<bf16> got_t3(rows * cols), got_ref(rows * cols);
+        ctx.copy_sync(got_t3.data(), dO_t3.data, dO_t3.nbytes());
+        ctx.copy_sync(got_ref.data(), dO_ref.data, dO_ref.nbytes());
+        int errs = 0;
+        for (size_t i = 0; i < got_t3.size(); ++i) {
+            if (std::abs(static_cast<float>(got_t3[i]) - static_cast<float>(got_ref[i])) > 2e-2f) ++errs;
+        }
+        check_true(errs == 0, "F4-5: Tier-3 SSA guard preserves in-place overwrite semantics");
+    }
+
+    // 6. P1-11: Failed Pass 4 compile rolls back shared DeviceArena bump offset
+    {
+        DeviceArena io(ctx, 1024 * 1024);
+        DeviceArena shared_work(ctx, 1024 * 1024);
+        (void)shared_work.allocate(4096, 256);
+        const size_t before_used = shared_work.used();
+
+        const int rows = 8, cols = 64;
+        auto dX = TensorView::make_2d(io.allocate(rows * cols * 2), rows, cols, DType::BF16);
+        GraphBuilder gb(ctx, shared_work);
+        auto tx = gb.bind_external(dX);
+        auto tmid = gb.silu_bf16(tx);
+        gb.custom_l0_node(
+            {tmid}, {},
+            [](ze_command_list_handle_t, const std::vector<void*>&, const std::vector<void*>&) {
+                throw AurexException("synthetic Pass 4 failure");
+            },
+            "failing_node");
+
+        bool threw = false;
+        try {
+            (void)gb.compile(false, false);
+        } catch (const AurexException&) {
+            threw = true;
+        }
+        check_true(threw, "F4-6: Pass 4 callback failure throws as expected");
+        check_true(shared_work.used() == before_used,
+                   "F4-6: Shared DeviceArena bump offset rolled back after Pass 4 failure");
+    }
+
+    // 7. P2-3: numKernelArgs ABI check for representative L0-captured decode/elementwise kernels
+    {
+        DeviceArena io(ctx, 1024 * 1024);
+        DeviceArena work(ctx, 1024 * 1024);
+        const int rows = 2, cols = 64;
+        auto dX = TensorView::make_2d(io.allocate(rows * cols * 2), rows, cols, DType::BF16);
+        auto dR = TensorView::make_2d(io.allocate(rows * cols * 2), rows, cols, DType::BF16);
+        auto dW = TensorView::make_1d(io.allocate(cols * 2), cols, DType::BF16);
+        auto dOut = TensorView::make_2d(io.allocate(rows * cols * 2), rows, cols, DType::BF16);
+        GraphBuilder gb(ctx, work);
+        auto tx = gb.bind_external(dX);
+        auto tr = gb.bind_external(dR);
+        auto tw = gb.bind_external(dW);
+        auto to = gb.bind_external(dOut);
+        auto tn = gb.fused_add_rmsnorm_bf16(tx, tr, tw, 1e-6f, TensorId{});
+        gb.silu_bf16(tn, to);
+        ExecutableGraph ex = gb.compile(true, false);
+        ex.replay(true);
+        check_true(ex.stats().lowered_kernels == 2,
+                   "F4-7: L0 kernel-arg ABI capture & replay succeeded for fused_add_rmsnorm + silu");
+    }
+
+    std::printf("  [PASS] Test F4 (All Aurex P0 + P1 + P2 Regressions Verified)\n");
 }
 
 } // namespace

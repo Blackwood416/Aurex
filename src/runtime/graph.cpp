@@ -1747,67 +1747,88 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
         return false;
     };
 
-    auto op_writes_tid = [&](const OpNode& op, TensorId tid) -> bool {
-        if (!tid.valid()) return false;
+    auto for_each_op_read = [](const OpNode& op, auto&& fn) {
         if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
-            for (auto ot : op.tier3->output_tids) {
-                if (tensors_may_alias(ot, tid)) return true;
+            for (auto tid : op.tier3->input_tids) {
+                if (tid.valid()) fn(tid);
             }
-            return false;
+            return;
         }
         if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
-            for (auto ot : op.custom_l0->output_tids) {
-                if (tensors_may_alias(ot, tid)) return true;
+            for (auto tid : op.custom_l0->input_tids) {
+                if (tid.valid()) fn(tid);
             }
-            return false;
+            return;
         }
-        if (tensors_may_alias(op.out, tid)) return true;
-        if ((op.kind == OpKind::RoPEBF16 || op.kind == OpKind::RoPEF16) &&
-            tensors_may_alias(op.in1, tid)) {
-            return true;
+        if (op.in0.valid()) fn(op.in0);
+        if (op.in1.valid()) fn(op.in1);
+        if (op.in2.valid()) fn(op.in2);
+        const bool in3_is_out = (op.kind == OpKind::FusedAddRmsNormF32 ||
+                                 op.kind == OpKind::FusedAddRmsNormBF16 ||
+                                 op.kind == OpKind::FusedAddRmsNormF16);
+        if (!in3_is_out && op.in3.valid()) fn(op.in3);
+        if (op.in4.valid()) fn(op.in4);
+        for (auto tid : op.extra_ins) {
+            if (tid.valid()) fn(tid);
+        }
+    };
+
+    auto for_each_op_write = [](const OpNode& op, auto&& fn) {
+        if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
+            for (auto tid : op.tier3->output_tids) {
+                if (tid.valid()) fn(tid);
+            }
+            return;
+        }
+        if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
+            for (auto tid : op.custom_l0->output_tids) {
+                if (tid.valid()) fn(tid);
+            }
+            return;
+        }
+        if (op.out.valid()) fn(op.out);
+        if ((op.kind == OpKind::RoPEBF16 || op.kind == OpKind::RoPEF16) && op.in1.valid()) {
+            fn(op.in1);
         }
         if ((op.kind == OpKind::FusedAddRmsNormF32 ||
              op.kind == OpKind::FusedAddRmsNormBF16 ||
              op.kind == OpKind::FusedAddRmsNormF16) &&
-            tensors_may_alias(op.in3, tid)) {
-            return true;
+            op.in3.valid()) {
+            fn(op.in3);
         }
         if (op.kind == OpKind::DecodePrepareQkvBF16Ctrl ||
             op.kind == OpKind::DecodePrepareQgkvPartialBF16Ctrl ||
             op.kind == OpKind::GdnDecodeBF16Ctrl) {
-            for (auto kt : op.extra_ins) {
-                if (tensors_may_alias(kt, tid)) return true;
+            for (auto tid : op.extra_ins) {
+                if (tid.valid()) fn(tid);
             }
         }
-        return false;
+    };
+
+    auto op_uses_ctrl = [](OpKind kind) -> bool {
+        return kind == OpKind::DynamicScaleStepF32 ||
+               kind == OpKind::DecodePrepareQkvBF16Ctrl ||
+               kind == OpKind::DecodePrepareQgkvPartialBF16Ctrl ||
+               kind == OpKind::GdnDecodeBF16Ctrl ||
+               kind == OpKind::SdpaDecodeBF16Ctrl;
+    };
+
+    auto op_writes_tid = [&](const OpNode& op, TensorId tid) -> bool {
+        if (!tid.valid()) return false;
+        bool matched = false;
+        for_each_op_write(op, [&](TensorId ot) {
+            if (!matched && tensors_may_alias(ot, tid)) matched = true;
+        });
+        return matched;
     };
 
     auto op_reads_tid = [&](const OpNode& op, TensorId tid) -> bool {
         if (!tid.valid()) return false;
-        if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
-            for (auto it : op.tier3->input_tids) {
-                if (tensors_may_alias(it, tid)) return true;
-            }
-            return false;
-        }
-        if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
-            for (auto it : op.custom_l0->input_tids) {
-                if (tensors_may_alias(it, tid)) return true;
-            }
-            return false;
-        }
-        if (tensors_may_alias(op.in0, tid) || tensors_may_alias(op.in1, tid) ||
-            tensors_may_alias(op.in2, tid) || tensors_may_alias(op.in4, tid)) {
-            return true;
-        }
-        const bool in3_is_out = (op.kind == OpKind::FusedAddRmsNormF32 ||
-                                 op.kind == OpKind::FusedAddRmsNormBF16 ||
-                                 op.kind == OpKind::FusedAddRmsNormF16);
-        if (!in3_is_out && tensors_may_alias(op.in3, tid)) return true;
-        for (auto it : op.extra_ins) {
-            if (tensors_may_alias(it, tid)) return true;
-        }
-        return false;
+        bool matched = false;
+        for_each_op_read(op, [&](TensorId it) {
+            if (!matched && tensors_may_alias(it, tid)) matched = true;
+        });
+        return matched;
     };
 
     auto virtual_producer_idx = [&](TensorId tid) -> int64_t {
@@ -1849,47 +1870,21 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
         for (auto& td : tensors_) td.consumer_count = 0;
         for (const auto& op : ops_) {
             if (!op.alive) continue;
-            if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
-                for (auto tid : op.tier3->input_tids) {
-                    if (tid.valid()) tensors_[tid.id].consumer_count++;
-                }
-                continue;
-            }
-            if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
-                for (auto tid : op.custom_l0->input_tids) {
-                    if (tid.valid()) tensors_[tid.id].consumer_count++;
-                }
-                continue;
-            }
-            if (op.in0.valid()) tensors_[op.in0.id].consumer_count++;
-            if (op.in1.valid()) tensors_[op.in1.id].consumer_count++;
-            if (op.in2.valid()) tensors_[op.in2.id].consumer_count++;
-            if (op.in3.valid()) tensors_[op.in3.id].consumer_count++;
-            if (op.in4.valid()) tensors_[op.in4.id].consumer_count++;
-            for (auto tid : op.extra_ins) {
-                if (tid.valid()) tensors_[tid.id].consumer_count++;
-            }
+            for_each_op_read(op, [&](TensorId tid) {
+                tensors_[tid.id].consumer_count++;
+            });
         }
     };
     recompute_consumers();
 
     // --- Pass 1: Epilogue Absorption + Horizontal Dual-Tile SwiGLU GEMM Fusion ---
     if (enable_fusion) {
-        auto op_uses_tid = [](const OpNode& op, int32_t tid_val) -> bool {
-            if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
-                for (auto tid : op.custom_l0->input_tids) {
-                    if (tid.id == tid_val) return true;
-                }
-                return false;
-            }
-            if (op.in0.id == tid_val || op.in1.id == tid_val ||
-                op.in2.id == tid_val || op.in3.id == tid_val || op.in4.id == tid_val) {
-                return true;
-            }
-            for (auto tid : op.extra_ins) {
-                if (tid.id == tid_val) return true;
-            }
-            return false;
+        auto op_uses_tid = [&](const OpNode& op, int32_t tid_val) -> bool {
+            bool found = false;
+            for_each_op_read(op, [&](TensorId tid) {
+                if (tid.id == tid_val) found = true;
+            });
+            return found;
         };
 
         for (size_t i = 0; i < ops_.size(); ++i) {
@@ -2479,6 +2474,29 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                         continue;
                     }
 
+                    // Guard Pass 2.5 SSA assumption: reject in-place or repeated overwrites of
+                    // any tensor already read or written inside this cluster.
+                    bool ssa_conflict = (produced_in_cluster.count(ops_[j].out.id) > 0);
+                    if (!ssa_conflict) {
+                        for (size_t c_idx : cluster_ops) {
+                            if (op_reads_tid(ops_[c_idx], ops_[j].out) ||
+                                op_writes_tid(ops_[c_idx], ops_[j].out)) {
+                                ssa_conflict = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ssa_conflict &&
+                        (tensors_may_alias(ops_[j].out, ops_[j].in0) ||
+                         tensors_may_alias(ops_[j].out, ops_[j].in1) ||
+                         tensors_may_alias(ops_[j].out, ops_[j].in2))) {
+                        ssa_conflict = true;
+                    }
+                    if (ssa_conflict) {
+                        record_skip();
+                        continue;
+                    }
+
                     // Must consume at least one tensor produced inside this cluster to form a connected DAG.
                     bool connected = produced_in_cluster.count(ops_[j].in0.id) > 0 ||
                                      (ops_[j].in1.valid() && produced_in_cluster.count(ops_[j].in1.id) > 0) ||
@@ -2518,20 +2536,11 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     std::unordered_map<int32_t, int> external_uses;
                     for (size_t k = 0; k < ops_.size(); ++k) {
                         if (!ops_[k].alive || cluster_op_set.count(k)) continue;
-                        const auto& op = ops_[k];
-                        auto bump = [&](TensorId tid) {
-                            if (tid.valid() && produced_in_cluster.count(tid.id)) {
+                        for_each_op_read(ops_[k], [&](TensorId tid) {
+                            if (produced_in_cluster.count(tid.id)) {
                                 external_uses[tid.id]++;
                             }
-                        };
-                        if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
-                            for (auto tid : op.tier3->input_tids) bump(tid);
-                        } else if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
-                            for (auto tid : op.custom_l0->input_tids) bump(tid);
-                        } else {
-                            bump(op.in0); bump(op.in1); bump(op.in2); bump(op.in3); bump(op.in4);
-                            for (auto tid : op.extra_ins) bump(tid);
-                        }
+                        });
                     }
 
                     auto payload = std::make_shared<Tier3NodePayload>();
@@ -2654,21 +2663,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
 
     for (int step = 0; step < static_cast<int>(alive_indices.size()); ++step) {
         const auto& op = ops_[alive_indices[step]];
-        if (op.kind == OpKind::Tier3FusedCluster && op.tier3) {
-            for (auto tid : op.tier3->input_tids) mark_use(tid, step);
-            for (auto tid : op.tier3->output_tids) mark_use(tid, step);
-        } else if (op.kind == OpKind::CustomL0Node && op.custom_l0) {
-            for (auto tid : op.custom_l0->input_tids) mark_use(tid, step);
-            for (auto tid : op.custom_l0->output_tids) mark_use(tid, step);
-        } else {
-            mark_use(op.in0, step);
-            mark_use(op.in1, step);
-            mark_use(op.in2, step);
-            mark_use(op.in3, step);
-            mark_use(op.in4, step);
-            for (auto tid : op.extra_ins) mark_use(tid, step);
-            mark_use(op.out, step);
-        }
+        for_each_op_read(op, [&](TensorId tid) { mark_use(tid, step); });
+        for_each_op_write(op, [&](TensorId tid) { mark_use(tid, step); });
     }
 
     struct ArenaSlot {
@@ -2678,6 +2674,14 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
     };
     std::vector<ArenaSlot> slots;
     const size_t arena_start_used = arena_.used();
+    struct ArenaRollbackGuard {
+        DeviceArena& arena;
+        size_t saved_offset;
+        bool active = true;
+        ~ArenaRollbackGuard() {
+            if (active) arena.rewind(saved_offset);
+        }
+    } arena_guard{arena_, arena_start_used, true};
 
     for (size_t tid = 0; tid < tensors_.size(); ++tid) {
         auto& td = tensors_[tid];
@@ -2728,12 +2732,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
 
     bool needs_ctrl = false;
     for (size_t idx : alive_indices) {
-        const auto kind = ops_[idx].kind;
-        if (kind == OpKind::DynamicScaleStepF32 ||
-            kind == OpKind::DecodePrepareQkvBF16Ctrl ||
-            kind == OpKind::DecodePrepareQgkvPartialBF16Ctrl ||
-            kind == OpKind::GdnDecodeBF16Ctrl ||
-            kind == OpKind::SdpaDecodeBF16Ctrl) {
+        if (op_uses_ctrl(ops_[idx].kind)) {
             needs_ctrl = true;
             break;
         }
@@ -3357,6 +3356,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
     stats.lowered_kernels = alive_indices.size();
     stats.compile_us = steady_now_us() - t0;
     exec.stats_ = std::move(stats);
+    arena_guard.active = false;
     return exec;
 }
 

@@ -27,6 +27,11 @@ option(AUREX_BUILD_TESTS "Build Aurex GPU verification tests" ${PROJECT_IS_TOP_L
 option(AUREX_BUILD_BENCH "Build Aurex GPU benchmarks" ${PROJECT_IS_TOP_LEVEL})
 option(AUREX_BUILD_ONEDNN_BENCH "Build Aurex vs oneDNN head-to-head benchmark (if oneDNN is found)" ${PROJECT_IS_TOP_LEVEL})
 option(AUREX_SYCL_AOT_DG2 "Compile Aurex SYCL/ESIMD kernels AOT for Intel Arc DG2 (A770)" OFF)
+option(AUREX_SYCL_NO_RDC "Disable SYCL relocatable device code (-fno-sycl-rdc) for fast AOT compilation/linking" ON)
+set(AUREX_SYCL_DEVICE_CODE_SPLIT "per_kernel" CACHE STRING
+    "SYCL device code split mode (per_kernel, per_source, auto, off)")
+set(AUREX_SYCL_MAX_PARALLEL_LINK_JOBS "16" CACHE STRING
+    "Max parallel device-code link jobs passed to -fsycl-max-parallel-link-jobs (0 = compiler default)")
 
 # --- Level Zero SDK discovery ---
 set(AUREX_LEVEL_ZERO_ROOT "" CACHE PATH "Level Zero SDK root directory")
@@ -117,38 +122,55 @@ else()
         "SHELL:-Xs \"${AUREX_SYCL_BACKEND_OPTS}\"")
 endif()
 
+set(AUREX_SYCL_RDC_COMPILE_OPTS)
+set(AUREX_SYCL_LINK_OPTS -fsycl)
+if(AUREX_SYCL_NO_RDC)
+    # With -fno-sycl-rdc, ocloc runs per-TU during compilation (-c), producing final
+    # device binaries inside each .obj. Passing -fsycl-targets=spir64_gen at link time
+    # triggers a redundant empty-table device link failure on Windows icx-cl 2026.2;
+    # plain -fsycl at link time links host + pre-compiled fat objects directly (~1-2 s).
+    list(APPEND AUREX_SYCL_RDC_COMPILE_OPTS -fno-sycl-rdc "${AUREX_SYCL_XS_ARG}")
+else()
+    list(APPEND AUREX_SYCL_LINK_OPTS ${AUREX_SYCL_TARGET_OPTS} "${AUREX_SYCL_XS_ARG}")
+    if(AUREX_SYCL_MAX_PARALLEL_LINK_JOBS GREATER 0)
+        list(APPEND AUREX_SYCL_LINK_OPTS
+            "-fsycl-max-parallel-link-jobs=${AUREX_SYCL_MAX_PARALLEL_LINK_JOBS}")
+    endif()
+    list(APPEND AUREX_SYCL_LINK_OPTS "-fsycl-device-code-split=${AUREX_SYCL_DEVICE_CODE_SPLIT}")
+endif()
+
+set(AUREX_SYCL_SPLIT_OPT "-fsycl-device-code-split=${AUREX_SYCL_DEVICE_CODE_SPLIT}")
+
 if(MSVC)
     target_compile_options(aurex PUBLIC
         -fsycl
         ${AUREX_SYCL_TARGET_OPTS}
+        ${AUREX_SYCL_RDC_COMPILE_OPTS}
         /EHsc
     )
     target_compile_options(aurex PRIVATE
         -O2
         /Qstd=c++20
         /fp:precise
-        -fsycl-device-code-split=per_kernel
+        ${AUREX_SYCL_SPLIT_OPT}
     )
     target_link_options(aurex PUBLIC
-        -fsycl
-        ${AUREX_SYCL_TARGET_OPTS}
-        "${AUREX_SYCL_XS_ARG}"
+        ${AUREX_SYCL_LINK_OPTS}
     )
 else()
     target_compile_options(aurex PUBLIC
         -fsycl
         ${AUREX_SYCL_TARGET_OPTS}
+        ${AUREX_SYCL_RDC_COMPILE_OPTS}
     )
     target_compile_options(aurex PRIVATE
         -O2
         -std=c++20
         -fno-fast-math
-        -fsycl-device-code-split=per_kernel
+        ${AUREX_SYCL_SPLIT_OPT}
     )
     target_link_options(aurex PUBLIC
-        -fsycl
-        ${AUREX_SYCL_TARGET_OPTS}
-        "${AUREX_SYCL_XS_ARG}"
+        ${AUREX_SYCL_LINK_OPTS}
     )
 endif()
 

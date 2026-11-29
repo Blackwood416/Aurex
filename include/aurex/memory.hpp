@@ -24,6 +24,11 @@ public:
 
     void* allocate(size_t bytes, size_t align = 256);
     void reset() noexcept { offset_ = 0; }
+    void rewind(size_t saved_offset) noexcept {
+        if (saved_offset <= offset_) {
+            offset_ = saved_offset;
+        }
+    }
 
     void* base() const noexcept { return base_; }
     size_t capacity() const noexcept { return capacity_; }
