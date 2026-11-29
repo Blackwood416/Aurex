@@ -8,17 +8,19 @@ Designed as the hardware body to pair with the **Aila** inference engine — rep
 
 1. **Tier-1 Control-Plane Execution (`aurex::GraphBuilder` / `ExecutableGraph`)**:
    - Compiles recorded operator graphs directly into closed **native Level Zero Regular Command Lists** (`zeCommandListClose` + `zeCommandQueueExecuteCommandLists`), using `zeCommandListAppendBarrier` (avoiding per-node `zeEvent` ~2x tax) and fixed-address `GraphControl` indirect scalar tables for zero-rebuild dynamic replays (`~0.484 us/edge` hardware launch gap, 1-replay break-even).
-   - Greedy liveness interval allocator packing virtual intermediates into a caller-owned `DeviceArena`.
+   - Greedy liveness interval allocator packing virtual intermediates into a caller-owned `DeviceArena` (with RAII `DeviceArena::rewind` rollback on Pass 3/4 compile failure), dual-queue compute synchronization, and `CustomL0Callback` injection for external native L0 kernels.
+   - Pass 1–4 fusion pipeline (`Epilogue Absorption` + `Horizontal SwiGLU` -> `Domain-I FusedAddRMSNorm` -> `Tier-3 SSA-guarded DAG Fusion`) with unified operand traversal and full write/read/custom-node dependency barriers.
 2. **Tier-2 Domain-II Matrix Fusion (`gemm_bf16.cpp`, `gemm_bf16_grf256.cpp`, `gemm_int8.cpp`, `quant_int4_nf4.cpp`)**:
    - Hand-tuned, spill-free **ESIMD XMX `dpasw<8,8>`** cores (`64 B` coalesced staging/epilogue, bit-swapped SLM A layout, peeled K-loop, full-wave `32`-WG `int8 BK=64 BN=192`, `GEMM_SWIZZLE=2`) supporting zero-prepack `RowMajor`, `Btile192`, and all 6 static C++20 Epilogues.
    - **Dual-tile horizontal-fused `SwiGLU` GEMM** (`BM=128, BN=128, WG=128, SLM=48 KB`): shares `A` in SLM and computes `SiLU(A@W_gate)* (A@W_up)` in GRF with zero intermediate DRAM round-trips; automatically fused by `GraphBuilder::compile()` from `gemm -> bias/silu` + `gemm -> mul`.
    - **Wide-grid `S2+` (`2048×2304+`) `grf256` multi-resident ESIMD path** (`BM=256, BN=128, WG=32, TM=32, TN=32`, per-kernel `sycl::ext::intel::experimental::grf_size<256>`, `48 KB` SLM -> 2 WGs/DSS co-resident).
    - **Boundary-guarded ESIMD XMX `dpasw<8,8>` tiled tail kernels** (`BM=64, BN=64, WG=32`) for arbitrary unaligned shapes (replacing scalar fallbacks for `bf16`, `int8`, `SwiGLU`, and `4-bit` GEMMs).
    - **Prologue-fused `NF4` / `INT4Sym` weight-only ESIMD XMX `dpasw<8,8>` GEMM** (`BK=64` aligned to `group_size=64`, `16 B` OWord loads + SIMD16 `slm_gather` NF4 LUT lookup, zero external dequant buffer).
-3. **Direction-A Aila Core Operators (`sdpa_bf16.cpp`, `domain1_bf16_ops.cpp`, `quant_int4_nf4.cpp`)**:
+3. **Direction-A & Hybrid Decode Core Operators (`sdpa_bf16.cpp`, `domain1_bf16_ops.cpp`, `quant_int4_nf4.cpp`, `hybrid_decode_ops.cpp`)**:
    - **`bf16` Decode SDPA (`SDPA_ORDER=1`)**: round-robin K/V scan + cross-pass-safe SLM `float4` reduction (`group_local_memory_for_overwrite`, zero `local_accessor` L0 ABI drift), native GQA (`1:1`, `2:1`, `4:1`, `12:1`), `D=64/128/256` + generic fallback, arbitrary tail `seq_len`.
    - **`bf16` Prefill SDPA**: two-sided safe Online-Softmax FlashAttention with GQA and Causal early exit.
    - **`bf16` RMSNorm / FusedAddRMSNorm** (auto-fused in `GraphBuilder`), **RoPE** (full & partial rotary, Aila half-rotation), **BF16 GEMV** (`[M, K]` row-major, `rows=1..4` weight reuse), and **NF4 / INT4Sym GEMV** (Aila `Bnb4BitLinear` nibble & LUT exact match).
+   - **Qwen3 / Qwen3.5 Hybrid Decode Ops (`hybrid_decode_ops.cpp`)**: fused `decode_prepare_qkv_bf16`, `decode_prepare_qgkv_partial_bf16`, `sigmoid_mul_bf16`, `gdn_decode_step_bf16` (Gated DeltaNet recurrent step), `copy_embedding_row_bf16`, and `argmax_bf16` — all supporting indirect `GraphControl` dynamic replay inside Tier-1 Regular Command Lists.
 4. **Tier-3 Generic Domain-I DAG Fusion Compiler (`aurex::Tier3FusionCompiler`, `tier3_fusion.cpp`)**:
    - Automatically clusters arbitrary contiguous Domain-I pointwise / 1D-broadcast / trailing row-reduction (`RMSNorm`, `Softmax`) subgraphs into a single coalesced OpenCL-C kernel during `GraphBuilder::compile()`.
    - In-process `ocloc64.dll` (`oclocInvoke -spv_only -device dg2`, with `ocloc.exe` fallback) $\rightarrow$ `zeModuleCreate(ZE_MODULE_FORMAT_IL_SPIRV)` $\rightarrow$ `zeModuleGetNativeBinary` persisted to SHA-256 disk cache (`.zebin`) for zero-JIT `ZE_MODULE_FORMAT_NATIVE` reload, directly injected into Tier-1 Regular Command Lists.
@@ -30,6 +32,15 @@ Designed as the hardware body to pair with the **Aila** inference engine — rep
 ```powershell
 .\build.ps1 -RunTests -RunBench
 ```
+
+### CMake Options (DG2 AOT & Fast Incremental Builds)
+
+| Option | Default | Description |
+| :--- | :---: | :--- |
+| `AUREX_SYCL_AOT_DG2` | `OFF` | Compile SYCL/ESIMD kernels AOT for Intel Arc DG2 (`spir64_gen`, `-device dg2`, `-ze-intel-enable-auto-large-GRF-mode`). |
+| `AUREX_SYCL_NO_RDC` | `ON` | Disable relocatable device code (`-fno-sycl-rdc`) so `ocloc` runs per-TU during compilation and linking uses plain `-fsycl` (~3× faster incremental AOT builds). |
+| `AUREX_SYCL_DEVICE_CODE_SPLIT` | `per_kernel` | Device code split granularity (`per_kernel`, `per_source`, `auto`, `off`). |
+| `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` | `16` | Parallel device-code link jobs when `AUREX_SYCL_NO_RDC=OFF`. |
 
 CMake integration (e.g., from **Aila**):
 
@@ -43,7 +54,7 @@ target_link_libraries(your_target PRIVATE Aurex::aurex)
 > **Validated Environment**: Windows 11 25H2 + Intel Arc A770 (`Xe-HPG / DG2`, 512 EUs / 32 Xe-cores, Driver `32.0.101.9150`), Intel oneAPI `2026.2.0`, Intel oneDNN `3.13.2`. Linux and newer Xe2/Xe3 architectures are currently unverified.
 
 - **Unit Test Suites (8/8 executables PASS, 0 errors, `spill = 0 B` / `priv = 0 B`)**:
-  - `test_aurex_mvp` · `test_aurex_v02` (9 test groups incl. fusion dependency safety, async/scratch lifetime & API boundary guards) · `test_gemm_ext` · `test_norm_tensor` (98 cases) · `test_conv_pool` · `test_fp16` · `test_moe_quant` · `test_tier3_eltwise` (incl. Tier-3 v2 Prologue→Reduction→Epilogue, 3D flatten, Cast fusion, non-adjacent DAG clustering, and 8192-wide SLM staging).
+  - `test_aurex_mvp` · `test_aurex_v02` (13 test groups incl. fusion dependency safety, Tier-3 SSA conflict guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI capture/replay, async/scratch lifetime & API boundary guards) · `test_gemm_ext` · `test_norm_tensor` (98 cases) · `test_conv_pool` · `test_fp16` · `test_moe_quant` · `test_tier3_eltwise` (incl. Tier-3 v2 Prologue→Reduction→Epilogue, 3D flatten, Cast fusion, non-adjacent DAG clustering, and 8192-wide SLM staging).
 - **Full-Tensor Audited Benchmark vs Intel oneDNN 3.13.2 (7 Suites, 202 Cases)**:
   - Full methodology, dispersion (IQR), GroupNorm layout controls, and 4K charts: [`bench/viz/BENCHMARK_METHODOLOGY.md`](bench/viz/BENCHMARK_METHODOLOGY.md) · [`bench/viz/aurex_vs_onednn_202cases.json`](bench/viz/aurex_vs_onednn_202cases.json).
   - **100% Full-Tensor Verification**: `1,199,755,136 / 1,199,755,136` elements validated, **`mism = 0`**, **`nan_inf = 0`**, **`135/135` kernels with `0 B` register spill / private memory**.
@@ -83,6 +94,6 @@ python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe
 
 Use `--filter <shape>` to run a single case, `--mode a|b|c|all` to select timing modes, and `--mult <n>` to scale sample counts.
 
-## Next-Session Roadmap (v0.3 / Direction D)
+## Aila Integration Status (v0.3 / Direction D — Completed)
 
-- Design and execute `Aurex::aurex` CMake integration into **Aila**, replacing `oneDNN` matmul/post-op paths and benchmarking end-to-end token latency & prefill throughput on Qwen3 / Qwen3.5 / Qwen4Exp.
+- `Aurex::aurex` is integrated into **Aila** via CMake (`add_subdirectory`), powering BF16/NF4 GEMM/GEMV, SDPA, Norm/RoPE, Qwen3.5 Hybrid decode ops (`hybrid_decode_ops.cpp`), and zero-rebuild Level Zero Regular Command List Decode Graphs (`ExecutableGraph` + `GraphControl`) across unified `Qwen3Backend` and `Qwen35HybridBackend` (with zero oneDNN fallback on the primary decode/prefill paths).
