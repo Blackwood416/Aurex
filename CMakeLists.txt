@@ -124,13 +124,16 @@ endif()
 
 set(AUREX_SYCL_RDC_COMPILE_OPTS)
 set(AUREX_SYCL_LINK_OPTS -fsycl)
-if(AUREX_SYCL_NO_RDC)
-    # With -fno-sycl-rdc, ocloc runs per-TU during compilation (-c), producing final
-    # device binaries inside each .obj. Passing -fsycl-targets=spir64_gen at link time
+if(AUREX_SYCL_NO_RDC AND AUREX_SYCL_AOT_DG2)
+    # With -fno-sycl-rdc under DG2 AOT, ocloc runs per-TU during compilation (-c), producing
+    # final device binaries inside each .obj. Passing -fsycl-targets=spir64_gen at link time
     # triggers a redundant empty-table device link failure on Windows icx-cl 2026.2;
     # plain -fsycl at link time links host + pre-compiled fat objects directly (~1-2 s).
     list(APPEND AUREX_SYCL_RDC_COMPILE_OPTS -fno-sycl-rdc "${AUREX_SYCL_XS_ARG}")
 else()
+    # Under JIT (AUREX_SYCL_AOT_DG2=OFF), sycl-post-link and clang-offload-wrapper run at link
+    # time, and icx-cl ignores -Xs during -c (-Wunused-command-line-argument). Always forward
+    # target/backend options on the link line unless per-TU AOT already ran ocloc at -c.
     list(APPEND AUREX_SYCL_LINK_OPTS ${AUREX_SYCL_TARGET_OPTS} "${AUREX_SYCL_XS_ARG}")
     if(AUREX_SYCL_MAX_PARALLEL_LINK_JOBS GREATER 0)
         list(APPEND AUREX_SYCL_LINK_OPTS

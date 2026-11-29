@@ -1408,11 +1408,15 @@ struct CastVec8Kernel {
                           (std::is_same_v<SrcT, f16> && std::is_same_v<DstT, float>)) {
                 ov[tid] = sv.template convert<DstT>();
             } else {
-                sycl::vec<DstT, 8> dv;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    dv[i] = cast_scalar<SrcT, DstT>(sv[i]);
-                }
+                const sycl::vec<DstT, 8> dv(
+                    cast_scalar<SrcT, DstT>(sv[0]),
+                    cast_scalar<SrcT, DstT>(sv[1]),
+                    cast_scalar<SrcT, DstT>(sv[2]),
+                    cast_scalar<SrcT, DstT>(sv[3]),
+                    cast_scalar<SrcT, DstT>(sv[4]),
+                    cast_scalar<SrcT, DstT>(sv[5]),
+                    cast_scalar<SrcT, DstT>(sv[6]),
+                    cast_scalar<SrcT, DstT>(sv[7]));
                 ov[tid] = dv;
             }
         }

@@ -57,38 +57,38 @@ target_link_libraries(your_target PRIVATE Aurex::aurex)
 
 > **Validated Environment**: Windows 11 25H2 + Intel Arc A770 (`Xe-HPG / DG2`, 512 EUs / 32 Xe-cores, Driver `32.0.101.9150`), Intel oneAPI `2026.2.0`, Intel oneDNN `3.13.2`. Linux and newer Xe2/Xe3 architectures are currently unverified.
 
-- **Unit Test Suites (8/8 executables PASS, 0 errors, `0 B` spill/private across 135 `NativeKernelRegistry` `[KernelDiag]` records)**:
+- **Unit Test Suites (8/8 executables PASS, 0 errors, `0 B` spill/private across 231 `[KernelDiag]` records)**:
   - `test_aurex_mvp` · `test_aurex_v02` (13 test groups incl. fusion dependency safety, Tier-3 SSA conflict guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI capture/replay, async/scratch lifetime & API boundary guards) · `test_gemm_ext` · `test_norm_tensor` (98 cases) · `test_conv_pool` · `test_fp16` · `test_moe_quant` · `test_tier3_eltwise` (incl. Tier-3 v2 Prologue→Reduction→Epilogue, 3D flatten, Cast fusion, non-adjacent DAG clustering, and 8192-wide SLM staging).
 - **Full-Tensor Audited Benchmark vs Intel oneDNN 3.13.2 (7 Suites, 202 Cases)**:
   - Full methodology, dispersion (IQR), GroupNorm layout controls, and 4K charts: [`bench/viz/BENCHMARK_METHODOLOGY.md`](bench/viz/BENCHMARK_METHODOLOGY.md) · [`bench/viz/aurex_vs_onednn_202cases.json`](bench/viz/aurex_vs_onednn_202cases.json).
-  - **100% Element Coverage on Final-Output Tensor Verification**: `1,199,755,136 / 1,199,755,136` elements validated across final outputs of all 202 cases, **`mism = 0`**, **`nan_inf = 0`**, **`135/135` `NativeKernelRegistry` kernels with `0 B` register spill / private memory** (Tier-3 runtime-compiled modules follow a separate `Tier3FusionCompiler` module path).
+  - **100% Element Coverage on Final-Output Tensor Verification**: `1,199,755,136 / 1,199,755,136` elements validated across final outputs of all 202 cases, **`mism = 0`**, **`nan_inf = 0`**, **`135/135` `NativeKernelRegistry` kernels across the 7 suites with `0 B` register spill / private memory** (Tier-3 runtime-compiled modules follow a separate `Tier3FusionCompiler` module path).
   - **SYCL `command_graph` Coverage**: `202/202` cases on Mode B and `202/202` cases on Mode C (`0` fallbacks).
 
 | Subset | Cases | Mode A (Serialized, Primary) | Mode B (SYCL Graph vs L0 CL) | Mode C (Device-Side Timing) |
 | :--- | :---: | :--- | :--- | :--- |
-| **All Benchmarks** | `202` | **190W / 7T / 5L** · GM **`1.464×`** · Med `1.315×` | **121W / 36T / 45L** · GM **`1.303×`** · Med `1.051×` | 98W / 44T / 60L · GM **`1.247×`** · Med `1.019×` |
-| **Non-Reference Baselines** *(excl. 13 `ocl:ref:any`)* | `189` | **177W / 7T / 5L** · GM **`1.351×`** · Med `1.276×` | **108W / 36T / 45L** · GM **`1.157×`** · Med `1.043×` | 87W / 43T / 59L · GM **`1.112×`** · Med `1.016×` |
-| **Dense GEMM Only** *(BF16/FP16/INT8)* | `49` | **42W / 6T / 1L** · GM **`1.234×`** · Med `1.160×` | 16W / 18T / 15L · GM **`0.997×`** · Med `1.002×` | 16W / 9T / 24L · GM **`0.985×`** · Med `1.004×` |
-| **Compute-Intensive Kernels** | `94` | **84W / 6T / 4L** · GM **`1.238×`** · Med `1.156×` | 33W / 26T / 35L · GM **`0.984×`** · Med `1.002×` | 26W / 20T / 48L · GM **`0.955×`** · Med `0.959×` |
+| **All Benchmarks** | `202` | **185W / 14T / 3L** · GM **`1.487×`** · Med `1.344×` | **117W / 42T / 43L** · GM **`1.310×`** · Med `1.051×` | **106W / 46T / 50L** · GM **`1.278×`** · Med `1.047×` |
+| **Non-Reference Baselines** *(excl. 13 `ocl:ref:any`)* | `189` | **172W / 14T / 3L** · GM **`1.371×`** · Med `1.302×` | **105W / 41T / 43L** · GM **`1.163×`** · Med `1.047×` | **93W / 46T / 50L** · GM **`1.139×`** · Med `1.030×` |
+| **Dense GEMM Only** *(BF16/FP16/INT8)* | `49` | **40W / 8T / 1L** · GM **`1.230×`** · Med `1.129×` | 14W / 16T / 19L · GM **`0.994×`** · Med `0.998×` | **19W / 8T / 22L** · GM **`1.024×`** · Med `1.005×` |
+| **Compute-Intensive Kernels** | `94` | **77W / 14T / 3L** · GM **`1.248×`** · Med `1.173×` | 29W / 27T / 38L · GM **`0.977×`** · Med `0.996×` | 28W / 22T / 44L · GM **`0.976×`** · Med `0.989×` |
 
 ### Per-Suite Breakdown (202 Cases)
 
 | Suite | Cases | Mode A (W/T/L · GM) | Mode B Graph (W/T/L · GM) | Mode C Device (W/T/L · GM) |
 | :--- | :---: | :--- | :--- | :--- |
-| `bench_vs_onednn` (BF16/INT8/SwiGLU/GEMV/Softmax) | `39` | 36W / 2T / 1L · **`1.333×`** | 18W / 11T / 10L · **`1.099×`** | 20W / 4T / 15L · **`1.116×`** |
-| `bench_gemm_ext_vs_onednn` (NT GEMM & BMM) | `26` | 24W / 2T / 0L · **`1.261×`** | 12W / 7T / 7L · **`1.033×`** | 6W / 9T / 11L · `0.953×` |
-| `bench_norm_tensor_vs_onednn` (LN/GN/SM/Red/Glue) | `39` | 38W / 0T / 1L · **`2.116×`** | 31W / 6T / 2L · **`2.587×`** | 26W / 6T / 7L · **`2.239×`** |
-| `bench_conv_pool_vs_onednn` (Conv/DW/Deconv/Pool/Resample) | `17` | 16W / 0T / 1L · **`1.521×`** | 8W / 0T / 9L · **`1.016×`** | 8W / 1T / 8L · `0.982×` |
-| `bench_fp16_vs_onednn` (FP16 GEMM/GEMV/Norm/SM) | `28` | 26W / 2T / 0L · **`1.378×`** | 14W / 10T / 4L · **`1.272×`** | 14W / 2T / 12L · **`1.200×`** |
-| `bench_moe_quant_vs_onednn` (MoE Grouped, W8A16, W8A8) | `19` | 16W / 1T / 2L · **`1.230×`** | 5W / 1T / 13L · `0.955×` | 6W / 6T / 7L · `0.992×` |
-| `bench_eltwise_vs_onednn` (Unary/Binary & Tier-3 Fused DAGs) | `34` | **34W / 0T / 0L** · **`1.359×`** | **33W / 1T / 0L** · **`1.186×`** | **18W / 16T / 0L** · **`1.174×`** |
+| `bench_vs_onednn` (BF16/INT8/SwiGLU/GEMV/Softmax) | `39` | 36W / 2T / 1L · **`1.386×`** | 18W / 10T / 11L · **`1.100×`** | 23W / 5T / 11L · **`1.169×`** |
+| `bench_gemm_ext_vs_onednn` (NT GEMM & BMM) | `26` | 22W / 4T / 0L · **`1.202×`** | 10W / 8T / 8L · **`1.022×`** | 5W / 12T / 9L · `0.960×` |
+| `bench_norm_tensor_vs_onednn` (LN/GN/SM/Red/Glue) | `39` | **39W / 0T / 0L** · **`2.222×`** | 31W / 6T / 2L · **`2.636×`** | 28W / 6T / 5L · **`2.312×`** |
+| `bench_conv_pool_vs_onednn` (Conv/DW/Deconv/Pool/Resample) | `17` | 15W / 0T / 2L · **`1.574×`** | 7W / 1T / 9L · **`1.002×`** | 10W / 1T / 6L · **`1.016×`** |
+| `bench_fp16_vs_onednn` (FP16 GEMM/GEMV/Norm/SM) | `28` | 23W / 5T / 0L · **`1.363×`** | 13W / 9T / 6L · **`1.262×`** | 15W / 3T / 10L · **`1.213×`** |
+| `bench_moe_quant_vs_onednn` (MoE Grouped, W8A16, W8A8) | `19` | 16W / 3T / 0L · **`1.306×`** | 10W / 2T / 7L · **`1.011×`** | 8W / 3T / 8L · **`1.021×`** |
+| `bench_eltwise_vs_onednn` (Unary/Binary & Tier-3 Fused DAGs) | `34` | **34W / 0T / 0L** · **`1.345×`** | **28W / 6T / 0L** · **`1.181×`** | 17W / 16T / 1L · **`1.183×`** |
 
 ### Headline Highlights (Arc A770)
 - **4096³ Dense GEMM (NN & NT, Mode C TFLOPS)**:
-  - BF16 NN: **`94.82 TFLOPS`** (Mode A `1.102×` · Mode B `1.079×` · Mode C `1.078×`) | BF16 NT: **`76.63 TFLOPS`** (`1.014× / 1.002× / 1.006×`)
-  - FP16 NN: **`93.69 TFLOPS`** (Mode A `1.090×` · Mode B `1.094×` · Mode C `1.068×`) | FP16 NT: **`76.60 TFLOPS`** (`1.029× / 1.010× / 1.008×`)
-- **Decode SDPA (`bf16`, `BH=128, S=2048, D=128`, standalone `bench_aurex_v02` A1)**: `385.9–386.0 GB/s` (**`95.8%`** of 403.1 GB/s DRAM roof).
-- **Tier-3 v2 Fused DAGs (`2048×4096`, from `aurex_vs_onednn_202cases.json`)**: `Add+GeluErf+LayerNorm (f32)` **`2.34× / 2.73× / 2.66×`** (A/B/C); `Bias+GELU+Mul (f32)` **`2.19× / 2.37× / 2.43×`** (A/B/C).
+  - BF16 NN: **`94.14 TFLOPS`** (Mode A `1.109×` · Mode B `1.084×` · Mode C `1.072×`) | BF16 NT: **`78.21 TFLOPS`** (`1.024× / 1.012× / 1.020×`)
+  - FP16 NN: **`94.39 TFLOPS`** (Mode A `1.119×` · Mode B `1.094×` · Mode C `1.074×`) | FP16 NT: **`77.03 TFLOPS`** (`1.036× / 1.026× / 1.022×`)
+- **Decode SDPA (`bf16`, `BH=128, S=2048, D=128`, standalone `bench_aurex_v02` A1)**: `379.7 GB/s` (**`94.2%`** of 403 GB/s DRAM roof, 10×-batched L0 Regular Replay).
+- **Tier-3 v2 Fused DAGs (`2048×4096`, from `aurex_vs_onednn_202cases.json`)**: `Add+GeluErf+LayerNorm (f32)` **`2.33× / 2.76× / 2.69×`** (A/B/C); `Bias+GELU+Mul (f32)` **`2.15× / 2.37× / 2.44×`** (A/B/C).
 
 Reproduce any oneDNN comparison suite (requires `AUREX_BUILD_BENCH=ON` and `AUREX_BUILD_ONEDNN_BENCH=ON`; serialized via repo-local lock in `ops/gpu_lease.py`, which coordinates processes sharing the same lock file and may clean up stale processes/restart the A770 driver on preflight failure):
 
