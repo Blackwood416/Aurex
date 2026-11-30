@@ -26,9 +26,9 @@ For architecture details, operator highlights, and published oneDNN comparisons,
 
 Key CMake options (`CMakeLists.txt`):
 - `AUREX_SYCL_AOT_DG2` (`OFF` default): compile AOT for DG2 (`spir64_gen`, `-device dg2`, `-ze-intel-enable-auto-large-GRF-mode`). Required when verifying AOT spill/performance parity with Aila.
-- `AUREX_SYCL_NO_RDC` (`ON` default): passes `-fno-sycl-rdc` so `ocloc` runs per-TU during compilation and linking uses plain `-fsycl` (passing `-fsycl-targets=spir64_gen` at link time with `-fno-sycl-rdc` triggers an empty-table device link failure on Windows `icx-cl 2026.2`).
+- `AUREX_SYCL_NO_RDC` (`ON` default): takes effect only when `AUREX_SYCL_AOT_DG2=ON` (`if(AUREX_SYCL_NO_RDC AND AUREX_SYCL_AOT_DG2)`), passing `-fno-sycl-rdc` and `-Xs` per-TU during compilation while linking with plain `-fsycl` (avoiding the Windows `icx-cl 2026.2` empty-table device link failure). Under JIT (`AUREX_SYCL_AOT_DG2=OFF`), `-Xs` with all four `-Xfinalizer` flags and `-fsycl-device-code-split` stay on the link line so `clang-offload-wrapper` never drops finalizer flags.
 - `AUREX_SYCL_DEVICE_CODE_SPLIT` (`per_kernel` default; `per_source`, `auto`, `off`).
-- `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` (`16` default, active when `AUREX_SYCL_NO_RDC=OFF`).
+- `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` (`16` default, active whenever per-TU AOT `-fno-sycl-rdc` is not in effect).
 
 ### Serialized GPU Execution (`ops/gpu_lease.py`)
 Serialize every GPU test or benchmark run through the repo-local broker so parallel tasks never contend on the A770:
