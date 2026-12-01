@@ -2,15 +2,24 @@
 #include "internal/kernel_registry.hpp"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/group_local_memory.hpp>
 #include <level_zero/ze_api.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <string>
 
 namespace aurex {
+
+namespace esimd = sycl::ext::intel::esimd;
+template <typename T, int N>
+using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
+
 namespace {
 
 struct SigmoidMulBf16Kernel {
@@ -502,6 +511,395 @@ std::string append_gemv_bf16_gate_up_swiglu_impl(Context& ctx, ze_command_list_h
     return key;
 }
 
+// --- Register-Resident 8-Wide ESIMD Gated DeltaNet Chunk Scan (D=128, T=16, P=386) ---
+struct EsimdGdnChunkScanKernel {
+    static constexpr int kD = 128;
+    static constexpr int kT = 16;
+    static constexpr int kP = 3 * kD + 2; // 386
+    static constexpr int kWg = 16;
+    static constexpr int kVCols = kD / kWg; // 8
+
+    const float* p;
+    float* state;
+    float* raw;
+    int heads;
+    int count;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kQtOff = 0;      // 16 * 128 * 4 = 8192 B
+        constexpr int kKtOff = 8192;   // 16 * 128 * 4 = 8192 B
+        constexpr int kLOff  = 16384;  // 16 * 16 * 4  = 1024 B
+        constexpr int kQkOff = 17408;  // 16 * 16 * 4  = 1024 B
+        constexpr int kAOff  = 18432;  // 16 * 4       = 64 B
+        constexpr int kBOff  = 18496;  // 16 * 4       = 64 B
+        constexpr int kSlmBytes = 18560;
+        esimd::slm_init<kSlmBytes>();
+
+        const int h = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int v0 = tid * kVCols;
+
+        float* col_base = state + static_cast<size_t>(h) * kD * kD + v0;
+
+        esimd_simd<float, kVCols> s0[32], s1[32], s2[32], s3[32];
+        for (int u = 0; u < 32; ++u) {
+            s0[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(0 + u) * kD);
+            s1[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(32 + u) * kD);
+            s2[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(64 + u) * kD);
+            s3[u] = esimd::block_load<float, kVCols>(col_base + static_cast<size_t>(96 + u) * kD);
+        }
+
+        const size_t row_stride = static_cast<size_t>(heads) * kP;
+        const size_t out_row_stride = static_cast<size_t>(heads) * kD;
+
+        for (int start = 0; start < count; start += kT) {
+            const int n = (count - start) < kT ? (count - start) : kT;
+            const float* base = p + static_cast<size_t>(start) * row_stride + static_cast<size_t>(h) * kP;
+
+            if (tid < n) {
+                const float* r = base + static_cast<size_t>(tid) * row_stride;
+#pragma unroll
+                for (int c = 0; c < kD; c += 16) {
+                    esimd::slm_block_store<float, 16>(kQtOff + (tid * kD + c) * 4, esimd::block_load<float, 16>(r + c));
+                    esimd::slm_block_store<float, 16>(kKtOff + (tid * kD + c) * 4, esimd::block_load<float, 16>(r + kD + c));
+                }
+                esimd::slm_scalar_store<float>(kAOff + tid * 4, r[3 * kD + 1]);
+                esimd::slm_scalar_store<float>(kBOff + tid * 4, r[3 * kD]);
+            } else {
+                esimd_simd<float, 16> z(0.0f);
+#pragma unroll
+                for (int c = 0; c < kD; c += 16) {
+                    esimd::slm_block_store<float, 16>(kQtOff + (tid * kD + c) * 4, z);
+                    esimd::slm_block_store<float, 16>(kKtOff + (tid * kD + c) * 4, z);
+                }
+                esimd::slm_scalar_store<float>(kAOff + tid * 4, 1.0f);
+                esimd::slm_scalar_store<float>(kBOff + tid * 4, 0.0f);
+            }
+            esimd::barrier();
+
+            esimd_simd<float, 16> av = esimd::slm_block_load<float, 16>(kAOff);
+            esimd_simd<float, 16> bv = esimd::slm_block_load<float, 16>(kBOff);
+
+            esimd_simd<float, 16> pref;
+            float prod = 1.0f;
+#pragma unroll
+            for (int t = 0; t < kT; ++t) {
+                prod *= float(av[t]);
+                pref[t] = prod;
+            }
+            const float dec = prod;
+
+            esimd_simd<float, 16> tail_rat;
+#pragma unroll
+            for (int t = 0; t < kT; ++t) {
+                float r = 1.0f;
+                for (int j = t + 1; j < n; ++j) r *= float(av[j]);
+                tail_rat[t] = r;
+            }
+
+            {
+                esimd_simd<float, 16> l_row(0.0f);
+                esimd_simd<float, 16> qk_row(0.0f);
+                if (tid < n) {
+                    esimd_simd<float, 32> qi0 = esimd::slm_block_load<float, 32>(kQtOff + (tid * kD + 0) * 4);
+                    esimd_simd<float, 32> qi1 = esimd::slm_block_load<float, 32>(kQtOff + (tid * kD + 32) * 4);
+                    esimd_simd<float, 32> qi2 = esimd::slm_block_load<float, 32>(kQtOff + (tid * kD + 64) * 4);
+                    esimd_simd<float, 32> qi3 = esimd::slm_block_load<float, 32>(kQtOff + (tid * kD + 96) * 4);
+                    esimd_simd<float, 32> ki0 = esimd::slm_block_load<float, 32>(kKtOff + (tid * kD + 0) * 4);
+                    esimd_simd<float, 32> ki1 = esimd::slm_block_load<float, 32>(kKtOff + (tid * kD + 32) * 4);
+                    esimd_simd<float, 32> ki2 = esimd::slm_block_load<float, 32>(kKtOff + (tid * kD + 64) * 4);
+                    esimd_simd<float, 32> ki3 = esimd::slm_block_load<float, 32>(kKtOff + (tid * kD + 96) * 4);
+                    const float bi = float(bv[tid]);
+                    for (int j = 0; j <= tid; ++j) {
+                        esimd_simd<float, 32> kj0 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 0) * 4);
+                        esimd_simd<float, 32> kj1 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 32) * 4);
+                        esimd_simd<float, 32> kj2 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 64) * 4);
+                        esimd_simd<float, 32> kj3 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 96) * 4);
+                        esimd_simd<float, 32> kks = ki0 * kj0 + ki1 * kj1 + ki2 * kj2 + ki3 * kj3;
+                        esimd_simd<float, 32> qks = qi0 * kj0 + qi1 * kj1 + qi2 * kj2 + qi3 * kj3;
+                        const float kk = esimd::reduce<float>(kks, std::plus<>{});
+                        const float qk = esimd::reduce<float>(qks, std::plus<>{});
+                        float ratio = 1.0f;
+                        for (int t = j + 1; t <= tid; ++t) ratio *= float(av[t]);
+                        if (j < tid) l_row[j] = bi * ratio * kk;
+                        qk_row[j] = ratio * qk;
+                    }
+                }
+                esimd::slm_block_store<float, 16>(kLOff + tid * 64, l_row);
+                esimd::slm_block_store<float, 16>(kQkOff + tid * 64, qk_row);
+            }
+            esimd::barrier();
+
+            esimd_simd<float, kVCols> d_reg[kT];
+            esimd_simd<float, kVCols> qs_reg[kT];
+#pragma unroll
+            for (int t = 0; t < kT; ++t) {
+                d_reg[t] = 0.0f;
+                qs_reg[t] = 0.0f;
+            }
+
+            auto project_quarter = [&](esimd_simd<float, kVCols>* sb, int j_base) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int j0 = j_base + sub * 16;
+                    const int s_off = sub * 16;
+#pragma unroll
+                    for (int t = 0; t < kT; ++t) {
+                        esimd_simd<float, 16> kv = esimd::slm_block_load<float, 16>(kKtOff + (t * kD + j0) * 4);
+                        esimd_simd<float, 16> qv = esimd::slm_block_load<float, 16>(kQtOff + (t * kD + j0) * 4);
+                        esimd_simd<float, kVCols> dt = d_reg[t];
+                        esimd_simd<float, kVCols> qt_acc = qs_reg[t];
+#pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            dt += float(kv[u]) * sb[s_off + u];
+                            qt_acc += float(qv[u]) * sb[s_off + u];
+                        }
+                        d_reg[t] = dt;
+                        qs_reg[t] = qt_acc;
+                    }
+                }
+            };
+            project_quarter(s0, 0);
+            project_quarter(s1, 32);
+            project_quarter(s2, 64);
+            project_quarter(s3, 96);
+
+#pragma unroll
+            for (int t = 0; t < kT; ++t) {
+                esimd_simd<float, kVCols> val(0.0f);
+                if (t < n) {
+                    val = esimd::block_load<float, kVCols>(
+                        base + static_cast<size_t>(t) * row_stride + 2 * kD + v0);
+                }
+                esimd_simd<float, kVCols> dv = float(bv[t]) * (val - float(pref[t]) * d_reg[t]);
+                if (t > 0) {
+                    esimd_simd<float, 16> lrow = esimd::slm_block_load<float, 16>(kLOff + t * 64);
+#pragma unroll
+                    for (int j = 0; j < t; ++j) {
+                        dv -= float(lrow[j]) * d_reg[j];
+                    }
+                }
+                d_reg[t] = dv;
+            }
+
+#pragma unroll
+            for (int m = 0; m < kT; ++m) {
+                if (m < n) {
+                    esimd_simd<float, 16> qkrow = esimd::slm_block_load<float, 16>(kQkOff + m * 64);
+                    esimd_simd<float, kVCols> sum(0.0f);
+#pragma unroll
+                    for (int t = 0; t <= m; ++t) {
+                        sum += float(qkrow[t]) * d_reg[t];
+                    }
+                    esimd::block_store<float, kVCols>(
+                        raw + static_cast<size_t>(start + m) * out_row_stride + static_cast<size_t>(h) * kD + v0,
+                        sum + float(pref[m]) * qs_reg[m]);
+                }
+            }
+
+#pragma unroll
+            for (int t = 0; t < kT; ++t) {
+                d_reg[t] *= float(tail_rat[t]);
+            }
+            auto update_quarter = [&](esimd_simd<float, kVCols>* sb, int j_base) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int j0 = j_base + sub * 16;
+                    const int s_off = sub * 16;
+#pragma unroll
+                    for (int u = 0; u < 16; ++u) sb[s_off + u] *= dec;
+#pragma unroll
+                    for (int t = 0; t < kT; ++t) {
+                        esimd_simd<float, 16> kv = esimd::slm_block_load<float, 16>(kKtOff + (t * kD + j0) * 4);
+                        esimd_simd<float, kVCols> dt = d_reg[t];
+#pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            sb[s_off + u] += float(kv[u]) * dt;
+                        }
+                    }
+                }
+            };
+            update_quarter(s0, 0);
+            update_quarter(s1, 32);
+            update_quarter(s2, 64);
+            update_quarter(s3, 96);
+            esimd::barrier();
+        }
+
+        for (int u = 0; u < 32; ++u) {
+            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(0 + u) * kD, s0[u]);
+            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(32 + u) * kD, s1[u]);
+            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(64 + u) * kD, s2[u]);
+            esimd::block_store<float, kVCols>(col_base + static_cast<size_t>(96 + u) * kD, s3[u]);
+        }
+    }
+};
+
+// --- 2-Pass Order-Preserving Integer-Key ESIMD BF16 Argmax ---
+constexpr int kArgmaxGroups = 64;
+constexpr int kArgmaxThreadsPerWg = 16;
+constexpr int32_t kArgmaxNanKey = std::numeric_limits<int32_t>::min();
+constexpr int32_t kArgmaxInitKey = std::numeric_limits<int32_t>::min() + 1;
+
+SYCL_ESIMD_FUNCTION inline int32_t bf16_raw_to_ord_key_scalar(uint16_t raw) {
+    const uint16_t mag = static_cast<uint16_t>(raw & 0x7FFFu);
+    if (mag > 0x7F80u) return kArgmaxNanKey;
+    if (mag == 0u) return 0;
+    return (raw & 0x8000u) ? -static_cast<int32_t>(mag) : static_cast<int32_t>(mag);
+}
+
+SYCL_ESIMD_FUNCTION inline esimd_simd<int32_t, 32> bf16_raw_to_ord_key_32(esimd_simd<uint16_t, 32> raw) {
+    esimd_simd<uint16_t, 32> mag = raw & uint16_t(0x7FFFu);
+    esimd_simd<int32_t, 32> mag_i = esimd::convert<int32_t>(mag);
+    auto is_neg = (raw & uint16_t(0x8000u)) != uint16_t(0);
+    auto is_nan = mag > uint16_t(0x7F80u);
+    esimd_simd<int32_t, 32> key = esimd::merge(-mag_i, mag_i, is_neg);
+    return esimd::merge(esimd_simd<int32_t, 32>(kArgmaxNanKey), key, is_nan);
+}
+
+SYCL_ESIMD_FUNCTION inline void reduce_argmax_16(
+    esimd_simd<int32_t, 16> v16, esimd_simd<int32_t, 16> i16,
+    int32_t& out_v, int32_t& out_i) {
+    auto v16_lo = v16.select<8, 1>(0);
+    auto v16_hi = v16.select<8, 1>(8);
+    auto i16_lo = i16.select<8, 1>(0);
+    auto i16_hi = i16.select<8, 1>(8);
+    auto m8 = (v16_hi > v16_lo) | ((v16_hi == v16_lo) & (i16_hi < i16_lo));
+    esimd_simd<int32_t, 8> v8 = esimd::merge(v16_hi, v16_lo, m8);
+    esimd_simd<int32_t, 8> i8 = esimd::merge(i16_hi, i16_lo, m8);
+
+    auto v8_lo = v8.select<4, 1>(0);
+    auto v8_hi = v8.select<4, 1>(4);
+    auto i8_lo = i8.select<4, 1>(0);
+    auto i8_hi = i8.select<4, 1>(4);
+    auto m4 = (v8_hi > v8_lo) | ((v8_hi == v8_lo) & (i8_hi < i8_lo));
+    esimd_simd<int32_t, 4> v4 = esimd::merge(v8_hi, v8_lo, m4);
+    esimd_simd<int32_t, 4> i4 = esimd::merge(i8_hi, i8_lo, m4);
+
+    auto v4_lo = v4.select<2, 1>(0);
+    auto v4_hi = v4.select<2, 1>(2);
+    auto i4_lo = i4.select<2, 1>(0);
+    auto i4_hi = i4.select<2, 1>(2);
+    auto m2 = (v4_hi > v4_lo) | ((v4_hi == v4_lo) & (i4_hi < i4_lo));
+    esimd_simd<int32_t, 2> v2 = esimd::merge(v4_hi, v4_lo, m2);
+    esimd_simd<int32_t, 2> i2 = esimd::merge(i4_hi, i4_lo, m2);
+
+    const int32_t a_v = v2[0];
+    const int32_t b_v = v2[1];
+    const int32_t a_i = i2[0];
+    const int32_t b_i = i2[1];
+    if (b_v > a_v || (b_v == a_v && b_i < a_i)) {
+        out_v = b_v;
+        out_i = b_i;
+    } else {
+        out_v = a_v;
+        out_i = a_i;
+    }
+}
+
+SYCL_ESIMD_FUNCTION inline void reduce_argmax_32(
+    esimd_simd<int32_t, 32> v32, esimd_simd<int32_t, 32> i32,
+    int32_t& out_v, int32_t& out_i) {
+    auto v_lo = v32.select<16, 1>(0);
+    auto v_hi = v32.select<16, 1>(16);
+    auto i_lo = i32.select<16, 1>(0);
+    auto i_hi = i32.select<16, 1>(16);
+    auto m16 = (v_hi > v_lo) | ((v_hi == v_lo) & (i_hi < i_lo));
+    esimd_simd<int32_t, 16> v16 = esimd::merge(v_hi, v_lo, m16);
+    esimd_simd<int32_t, 16> i16 = esimd::merge(i_hi, i_lo, m16);
+    reduce_argmax_16(v16, i16, out_v, out_i);
+}
+
+struct EsimdArgmaxPass1Kernel {
+    const uint16_t* logits_raw;
+    int32_t* partial_keys;
+    int32_t* partial_ids;
+    int vocab_size;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kArgmaxThreadsPerWg * 8>();
+        const int wg = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int tid = wg * kArgmaxThreadsPerWg + lid;
+        constexpr int kTotalThreads = kArgmaxGroups * kArgmaxThreadsPerWg;
+        constexpr int kStride = kTotalThreads * 32;
+        constexpr int32_t kIntMax = std::numeric_limits<int32_t>::max();
+
+        esimd_simd<int32_t, 32> best_v(kArgmaxInitKey);
+        esimd_simd<int32_t, 32> best_i(kIntMax);
+        int32_t tail_v = kArgmaxInitKey;
+        int32_t tail_i = kIntMax;
+
+        for (int base = tid * 32; base < vocab_size; base += kStride) {
+            if (base + 32 <= vocab_size) {
+                esimd_simd<uint16_t, 32> raw = esimd::block_load<uint16_t, 32>(logits_raw + base);
+                esimd_simd<int32_t, 32> kv = bf16_raw_to_ord_key_32(raw);
+                esimd_simd<int32_t, 32> idx(base, 1);
+                auto better = (kv > best_v) | ((kv == best_v) & (idx < best_i));
+                best_v = esimd::merge(kv, best_v, better);
+                best_i = esimd::merge(idx, best_i, better);
+            } else {
+                for (int i = base; i < vocab_size; ++i) {
+                    const int32_t kv = bf16_raw_to_ord_key_scalar(logits_raw[i]);
+                    if (kv > tail_v || (kv == tail_v && i < tail_i)) {
+                        tail_v = kv;
+                        tail_i = i;
+                    }
+                }
+            }
+        }
+
+        int32_t thr_v = kArgmaxInitKey;
+        int32_t thr_i = kIntMax;
+        reduce_argmax_32(best_v, best_i, thr_v, thr_i);
+        if (tail_v > thr_v || (tail_v == thr_v && tail_i < thr_i)) {
+            thr_v = tail_v;
+            thr_i = tail_i;
+        }
+
+        esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(lid) * 4u, thr_v);
+        esimd::slm_scalar_store<int32_t>(
+            static_cast<uint32_t>(kArgmaxThreadsPerWg * 4 + lid * 4), thr_i);
+        esimd::barrier();
+
+        if (lid == 0) {
+            esimd_simd<int32_t, 16> gv = esimd::slm_block_load<int32_t, 16>(0u);
+            esimd_simd<int32_t, 16> gi =
+                esimd::slm_block_load<int32_t, 16>(static_cast<uint32_t>(kArgmaxThreadsPerWg * 4));
+            int32_t wg_v = kArgmaxInitKey;
+            int32_t wg_i = kIntMax;
+            reduce_argmax_16(gv, gi, wg_v, wg_i);
+            partial_keys[wg] = wg_v;
+            partial_ids[wg] = wg_i;
+        }
+    }
+};
+
+struct EsimdArgmaxPass2Kernel {
+    const int32_t* partial_keys;
+    const int32_t* partial_ids;
+    int32_t* out_idx;
+
+    void operator()(sycl::nd_item<1>) const SYCL_ESIMD_KERNEL {
+        esimd_simd<int32_t, 32> v0 = esimd::block_load<int32_t, 32>(partial_keys);
+        esimd_simd<int32_t, 32> v1 = esimd::block_load<int32_t, 32>(partial_keys + 32);
+        esimd_simd<int32_t, 32> i0 = esimd::block_load<int32_t, 32>(partial_ids);
+        esimd_simd<int32_t, 32> i1 = esimd::block_load<int32_t, 32>(partial_ids + 32);
+        auto m = (v1 > v0) | ((v1 == v0) & (i1 < i0));
+        esimd_simd<int32_t, 32> v32 = esimd::merge(v1, v0, m);
+        esimd_simd<int32_t, 32> i32 = esimd::merge(i1, i0, m);
+        int32_t best_v = kArgmaxInitKey;
+        int32_t best_i = std::numeric_limits<int32_t>::max();
+        reduce_argmax_32(v32, i32, best_v, best_i);
+        *out_idx = (best_i == std::numeric_limits<int32_t>::max()) ? 0 : best_i;
+    }
+};
+
 } // namespace
 
 // --- Public Eager APIs ---
@@ -624,6 +1022,45 @@ void gdn_decode_bf16(Context& ctx, const TensorView& linear_all,
             GdnCommitConvHistoryBf16Kernel{
                 linear_all.ptr<bf16>(), conv_state.ptr<float>(), conv_head, qkv_dim});
     }
+}
+
+void gdn_chunk_scan_f32(Context& ctx, const TensorView& prepared,
+                        const TensorView& state, const TensorView& raw_out,
+                        int heads, int count) {
+    if (!prepared.valid() || !state.valid() || !raw_out.valid() ||
+        prepared.dtype != DType::F32 || state.dtype != DType::F32 || raw_out.dtype != DType::F32 ||
+        heads <= 0 || count <= 0) {
+        throw AurexException("gdn_chunk_scan_f32 requires valid F32 prepared/state/raw_out and heads/count > 0");
+    }
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(
+            sycl::range<1>(static_cast<size_t>(heads) * EsimdGdnChunkScanKernel::kWg),
+            sycl::range<1>(EsimdGdnChunkScanKernel::kWg)),
+        EsimdGdnChunkScanKernel{
+            prepared.ptr<float>(), state.ptr<float>(), raw_out.ptr<float>(), heads, count});
+}
+
+void argmax_bf16(Context& ctx, const TensorView& logits, const TensorView& out_idx) {
+    if (!logits.valid() || !out_idx.valid() ||
+        logits.dtype != DType::BF16 || out_idx.dtype != DType::I32 ||
+        out_idx.numel() < 1 || logits.numel() <= 0 ||
+        (logits.ndim == 2 && logits.shape[0] != 1) || logits.ndim > 2) {
+        throw AurexException("argmax_bf16 requires 1D or [1, V] BF16 logits and I32 out_idx");
+    }
+    const int vocab_size = static_cast<int>(logits.numel());
+    auto* scratch = static_cast<int32_t*>(ctx.scratch_buffer(static_cast<size_t>(kArgmaxGroups * 2) * sizeof(int32_t)));
+    int32_t* pk = scratch;
+    int32_t* pi = scratch + kArgmaxGroups;
+    const uint16_t* raw = reinterpret_cast<const uint16_t*>(logits.data);
+    int32_t* out = out_idx.ptr<int32_t>();
+    auto& q = ctx.sycl_queue();
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(kArgmaxGroups * kArgmaxThreadsPerWg)),
+                          sycl::range<1>(static_cast<size_t>(kArgmaxThreadsPerWg))),
+        EsimdArgmaxPass1Kernel{raw, pk, pi, vocab_size});
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
+        EsimdArgmaxPass2Kernel{pk, pi, out});
 }
 
 namespace detail {
@@ -777,6 +1214,57 @@ std::string append_gdn_decode_bf16_ctrl_l0(
         return "gdn_decode_bf16_ctrl+commit_conv";
     }
     return "gdn_decode_bf16_ctrl";
+}
+
+std::string append_argmax_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& logits, const TensorView& part_keys,
+    const TensorView& part_ids, const TensorView& out_idx,
+    int32_t* host_out) {
+    if (!logits.valid() || !part_keys.valid() || !part_ids.valid() || !out_idx.valid() ||
+        logits.dtype != DType::BF16 || part_keys.dtype != DType::I32 ||
+        part_ids.dtype != DType::I32 || out_idx.dtype != DType::I32 ||
+        logits.numel() <= 0 || part_keys.numel() < kArgmaxGroups ||
+        part_ids.numel() < kArgmaxGroups || out_idx.numel() < 1) {
+        throw AurexException("append_argmax_bf16_l0 invalid tensor arguments");
+    }
+    const uint16_t* raw = reinterpret_cast<const uint16_t*>(logits.data);
+    int32_t* pk = part_keys.ptr<int32_t>();
+    int32_t* pi = part_ids.ptr<int32_t>();
+    int32_t* out = out_idx.ptr<int32_t>();
+    const int vocab_size = static_cast<int>(logits.numel());
+
+    ze_kernel_handle_t zk1 =
+        ctx.kernel_registry().get_or_load<EsimdArgmaxPass1Kernel>(ctx, "argmax_bf16_p1", 4).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk1, 0, sizeof(raw), &raw), "argmax_p1 arg0");
+    ze_check(zeKernelSetArgumentValue(zk1, 1, sizeof(pk), &pk), "argmax_p1 arg1");
+    ze_check(zeKernelSetArgumentValue(zk1, 2, sizeof(pi), &pi), "argmax_p1 arg2");
+    ze_check(zeKernelSetArgumentValue(zk1, 3, sizeof(vocab_size), &vocab_size), "argmax_p1 arg3");
+    ze_check(zeKernelSetGroupSize(zk1, static_cast<uint32_t>(kArgmaxThreadsPerWg), 1, 1),
+             "setGroupSize(argmax_p1)");
+    ze_group_count_t gc1{static_cast<uint32_t>(kArgmaxGroups), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr),
+             "append(argmax_p1)");
+    ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_p1)");
+
+    ze_kernel_handle_t zk2 =
+        ctx.kernel_registry().get_or_load<EsimdArgmaxPass2Kernel>(ctx, "argmax_bf16_p2", 3).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk2, 0, sizeof(pk), &pk), "argmax_p2 arg0");
+    ze_check(zeKernelSetArgumentValue(zk2, 1, sizeof(pi), &pi), "argmax_p2 arg1");
+    ze_check(zeKernelSetArgumentValue(zk2, 2, sizeof(out), &out), "argmax_p2 arg2");
+    ze_check(zeKernelSetGroupSize(zk2, 1, 1, 1), "setGroupSize(argmax_p2)");
+    ze_group_count_t gc2{1, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr),
+             "append(argmax_p2)");
+
+    if (host_out != nullptr) {
+        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_d2h)");
+        ze_check(zeCommandListAppendMemoryCopy(
+                     cmd_list, host_out, out, sizeof(int32_t), nullptr, 0, nullptr),
+                 "copy(argmax_d2h)");
+        return "argmax_bf16+d2h";
+    }
+    return "argmax_bf16";
 }
 
 } // namespace detail

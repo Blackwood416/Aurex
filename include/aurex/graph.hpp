@@ -218,6 +218,13 @@ public:
                            int group_size = 64, TensorId quant_map = {},
                            TensorId out = {});
 
+    TensorId gemm_nf4_gate_up_swiglu_bf16(TensorId a, TensorId w_packed, TensorId absmax,
+                                          int group_size = 64, TensorId out = {});
+
+    // 2-pass ESIMD BF16 argmax returning 1-element I32 device TensorId.
+    // If pinned `host_out` is non-null, appends a 4-byte D2H copy directly into the L0 command list.
+    TensorId argmax_bf16(TensorId logits, TensorId out = {}, int32_t* host_out = nullptr);
+
     TensorId gemm_int4_bf16(TensorId a, TensorId w_packed, TensorId scales,
                             int group_size = 64, TensorId out = {});
 
@@ -491,6 +498,8 @@ private:
         GemvBF16GateUpSwiGLU,
         SdpaDecodeBF16Ctrl,
         FusedGateUpSwiGLUBF16,
+        GemmNF4GateUpSwiGLUBF16,
+        ArgmaxBF16,
         CustomL0Node,
         Tier3FusedCluster,
     };
@@ -542,6 +551,7 @@ private:
         int32_t iarg4 = 0;
         int32_t step_idx = 0;
         bool alive = true;
+        void* host_ptr = nullptr;
         std::vector<TensorId> extra_ins;
         std::vector<int32_t> iparams;
         std::shared_ptr<Tier3NodePayload> tier3;

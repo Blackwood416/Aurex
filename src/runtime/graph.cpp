@@ -644,9 +644,18 @@ TensorId GraphBuilder::gemv_nf4_bf16(TensorId w_packed, TensorId absmax, TensorI
 
 TensorId GraphBuilder::gemv_nf4_gate_up_swiglu_bf16(TensorId w_packed, TensorId absmax, TensorId x,
                                                     int group_size, TensorId quant_map, TensorId out) {
-    const auto& vw = tensors_.at(w_packed.id).view;
-    const auto& vx = tensors_.at(x.id).view;
+    const TensorView vw = tensors_.at(w_packed.id).view;
+    const TensorView vx = tensors_.at(x.id).view;
     const int64_t ff_dim = vw.shape[0] / 2;
+    const int64_t K = vw.shape[1] * 2;
+    const int64_t rows = (vx.ndim == 1) ? 1 : vx.shape[0];
+    // For wide standard NF4 FFN (e.g. ff_dim >= 4096, K % 512 == 0, rows == 1),
+    // lowering to 256B OVL GEMV [2*ff_dim, K] + fused_gate_up_swiglu_bf16 achieves
+    // higher memory bandwidth via sequential DRAM row access and halved register pressure.
+    if (!quant_map.valid() && rows == 1 && group_size == 64 && ff_dim >= 4096 && (K & 511) == 0) {
+        TensorId t_gu = gemv_nf4_bf16(w_packed, absmax, x, group_size, TensorId{}, TensorId{});
+        return fused_gate_up_swiglu_bf16(t_gu, out);
+    }
     out = (vx.ndim == 1) ? ensure_out_1d(out, ff_dim, DType::BF16)
                          : ensure_out_2d(out, vx.shape[0], ff_dim, DType::BF16);
     OpNode node;
@@ -680,8 +689,8 @@ TensorId GraphBuilder::gemv_int4_bf16(TensorId w_packed, TensorId scales, Tensor
 
 TensorId GraphBuilder::gemm_nf4_bf16(TensorId a, TensorId w_packed, TensorId absmax,
                                      int group_size, TensorId quant_map, TensorId out) {
-    const auto& va = tensors_.at(a.id).view;
-    const auto& vw = tensors_.at(w_packed.id).view;
+    const TensorView va = tensors_.at(a.id).view;
+    const TensorView vw = tensors_.at(w_packed.id).view;
     out = ensure_out_2d(out, va.shape[0], vw.shape[0], DType::BF16);
     OpNode node;
     node.kind = OpKind::GemmNF4BF16;
@@ -691,6 +700,37 @@ TensorId GraphBuilder::gemm_nf4_bf16(TensorId a, TensorId w_packed, TensorId abs
     node.in3 = quant_map;
     node.out = out;
     node.iarg0 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemm_nf4_gate_up_swiglu_bf16(TensorId a, TensorId w_packed, TensorId absmax,
+                                                    int group_size, TensorId out) {
+    const TensorView va = tensors_.at(a.id).view;
+    const TensorView vw = tensors_.at(w_packed.id).view;
+    out = ensure_out_2d(out, va.shape[0], vw.shape[0] / 2, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GemmNF4GateUpSwiGLUBF16;
+    node.in0 = a;
+    node.in1 = w_packed;
+    node.in2 = absmax;
+    node.out = out;
+    node.iarg0 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::argmax_bf16(TensorId logits, TensorId out, int32_t* host_out) {
+    ensure_not_compiled("argmax_bf16");
+    TensorId part_keys = alloc_virtual_1d(64, DType::I32);
+    TensorId part_ids = alloc_virtual_1d(64, DType::I32);
+    out = ensure_out_1d(out, 1, DType::I32);
+    OpNode node;
+    node.kind = OpKind::ArgmaxBF16;
+    node.in0 = logits;
+    node.extra_ins = {part_keys, part_ids};
+    node.out = out;
+    node.host_ptr = host_out;
     ops_.push_back(node);
     return out;
 }
@@ -1798,7 +1838,8 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
         }
         if (op.kind == OpKind::DecodePrepareQkvBF16Ctrl ||
             op.kind == OpKind::DecodePrepareQgkvPartialBF16Ctrl ||
-            op.kind == OpKind::GdnDecodeBF16Ctrl) {
+            op.kind == OpKind::GdnDecodeBF16Ctrl ||
+            op.kind == OpKind::ArgmaxBF16) {
             for (auto tid : op.extra_ins) {
                 if (tid.valid()) fn(tid);
             }
@@ -2944,6 +2985,18 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     tensors_[op.out.id].view, op.iarg0, qm);
                 break;
             }
+            case OpKind::GemmNF4GateUpSwiGLUBF16:
+                label = detail::append_gemm_nf4_gate_up_swiglu_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.in2.id].view,
+                    tensors_[op.out.id].view, op.iarg0);
+                break;
+            case OpKind::ArgmaxBF16:
+                label = detail::append_argmax_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.extra_ins[0].id].view, tensors_[op.extra_ins[1].id].view,
+                    tensors_[op.out.id].view, static_cast<int32_t*>(op.host_ptr));
+                break;
             case OpKind::GemmINT4BF16:
                 label = detail::append_gemm_int4_bf16_l0(
                     ctx_, exec.cmd_list_, tensors_[op.in0.id].view,

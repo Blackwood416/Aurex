@@ -127,6 +127,18 @@ void gdn_decode_bf16(Context& ctx, const TensorView& linear_all,
                      int conv_head, int q_heads, int v_heads,
                      float eps, float scale = 0.0f);
 
+// Register-resident 8-wide ESIMD Gated DeltaNet chunked prefill scan
+// (head_dim=128, chunk_size=16, prepared row stride P=386 floats: q[128], k[128], v[128], beta, decay).
+// Reads state[heads, 128, 128] once at entry and writes once at exit across all chunks.
+void gdn_chunk_scan_f32(Context& ctx, const TensorView& prepared,
+                        const TensorView& state, const TensorView& raw_out,
+                        int heads, int count);
+
+// 2-pass ESIMD BF16 argmax over a 1D/2D single-row logits vector (order-preserving
+// IEEE-754 integer-key comparison: tie-breaks by smallest index, -0.0 == +0.0,
+// ignores NaNs, returns 0 if all elements are NaN).
+void argmax_bf16(Context& ctx, const TensorView& logits, const TensorView& out_idx);
+
 // bf16 Sigmoid-gated multiply: out[i] = x[i] * sigmoid(gate[i]) (in-place safe out == x).
 void sigmoid_mul_bf16(Context& ctx, const TensorView& x, const TensorView& gate,
                       const TensorView& out);
@@ -155,12 +167,13 @@ void quantize_int4_sym_host(const float* w_nk, int N, int K, int group_size,
                             std::vector<float>& scales_out);
 
 // Weight-only 4-bit GEMV: Y[rows, N] = X[rows, K] @ dequant(W_packed[N, K/2], scales)^T.
+// Supports both F32 and compact BF16 absmax scales (ESIMD fast path for group_size==64, K%256==0, rows in [1,4]).
 void gemv_nf4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& absmax,
                    const TensorView& x, const TensorView& y,
                    int group_size = 64, const TensorView* quant_map = nullptr);
 
 // Fused Weight-only NF4 Gate+Up GEMV + SwiGLU (rows = 1..4):
-// W_packed: [2*ff_dim, K/2] U8, absmax: [2*ff_dim, K/group_size] F32,
+// W_packed: [2*ff_dim, K/2] U8, absmax: [2*ff_dim, K/group_size] F32 or BF16,
 // x: [rows, K] or [K] BF16, y: [rows, ff_dim] or [ff_dim] BF16.
 void gemv_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, const TensorView& absmax,
                                   const TensorView& x, const TensorView& y,
@@ -172,10 +185,19 @@ void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& 
 
 // Weight-only 4-bit GEMM: C[M, N] = A[M, K] @ dequant(W_packed[N, K/2], scales)^T.
 // Uses ESIMD XMX dpasw<8,8> on-the-fly dequantization in SLM staging (zero extra dequant buffer).
+// Supports both F32 and compact BF16 absmax scales (standard NF4 split-barrier XMX path for group_size==64, K%64==0).
 void gemm_nf4_bf16(Context& ctx, const TensorView& A,
                    const TensorView& W_packed, const TensorView& absmax,
                    const TensorView& C, int group_size = 64,
                    const TensorView* quant_map = nullptr);
+
+// Fused standard-NF4 Gate+Up+SwiGLU ESIMD XMX GEMM:
+// Out[M, ff_dim] = SiLU(A[M, K] @ dequant(W_gate)^T) * (A[M, K] @ dequant(W_up)^T)
+// Requires group_size == 64, K % 64 == 0, ff_dim % 128 == 0, 64B-aligned A, 32B-aligned W_packed and Out.
+// Supports both F32 and compact BF16 absmax scales.
+void gemm_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
+                                  const TensorView& W_packed, const TensorView& absmax,
+                                  const TensorView& Out, int group_size = 64);
 
 void gemm_int4_bf16(Context& ctx, const TensorView& A,
                     const TensorView& W_packed, const TensorView& scales,

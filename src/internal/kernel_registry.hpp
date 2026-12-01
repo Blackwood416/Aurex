@@ -203,6 +203,12 @@ std::string append_gdn_decode_bf16_ctrl_l0(
     const TensorView& state, const TensorView& conv_state, const TensorView& out,
     const GraphControl* d_ctrl, int q_heads, int v_heads, float eps, float scale);
 
+std::string append_argmax_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& logits, const TensorView& part_keys,
+    const TensorView& part_ids, const TensorView& out_idx,
+    int32_t* host_out);
+
 std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& Q,
                                         const TensorView& K,
@@ -254,6 +260,20 @@ std::string append_gemm_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_l
                                     const TensorView& A, const TensorView& W_packed,
                                     const TensorView& absmax, const TensorView& C,
                                     int group_size, const TensorView* quant_map);
+
+bool try_esimd_nf4_gemm_bf16(Context& ctx, const TensorView& A,
+                             const TensorView& W_packed, const TensorView& absmax,
+                             const TensorView& C, int group_size);
+
+bool try_append_esimd_nf4_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& A, const TensorView& W_packed,
+                                       const TensorView& absmax, const TensorView& C,
+                                       int group_size, std::string& label_out);
+
+std::string append_gemm_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                   const TensorView& A, const TensorView& W_packed,
+                                                   const TensorView& absmax, const TensorView& Out,
+                                                   int group_size);
 
 std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& A, const TensorView& W_packed,

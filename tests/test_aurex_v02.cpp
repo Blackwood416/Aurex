@@ -2127,6 +2127,463 @@ void test_f4_review_p0_regressions(Context& ctx) {
     std::printf("  [PASS] Test F4 (All Aurex P0 + P1 + P2 Regressions Verified)\n");
 }
 
+// --- Test F5: ESIMD NF4 GEMV/GEMM/SwiGLU (F32 & BF16 scales), GDN Chunk Scan & Argmax ---
+void test_f5_esimd_nf4_gdn_argmax(Context& ctx) {
+    std::printf("[Test F5] ESIMD NF4 GEMV/GEMM/SwiGLU (F32/BF16), GDN Chunk Scan & Argmax...\n");
+    DeviceArena arena(ctx, 128 * 1024 * 1024);
+
+    auto dequant_nf4_ref = [](const std::vector<uint8_t>& wp, const std::vector<float>& sc,
+                              int N, int K, int gs, const float* lut) {
+        const int half_k = K / 2;
+        const int ng = K / gs;
+        std::vector<float> out(static_cast<size_t>(N) * K);
+        for (int n = 0; n < N; ++n) {
+            for (int b = 0; b < half_k; ++b) {
+                const uint8_t pv = wp[static_cast<size_t>(n) * half_k + b];
+                const int k0 = b * 2, k1 = k0 + 1;
+                const float s0 = sc[static_cast<size_t>(n) * ng + k0 / gs];
+                const float s1 = sc[static_cast<size_t>(n) * ng + k1 / gs];
+                out[static_cast<size_t>(n) * K + k0] = lut[(pv >> 4) & 0xFu] * s0;
+                out[static_cast<size_t>(n) * K + k1] = lut[pv & 0xFu] * s1;
+            }
+        }
+        return out;
+    };
+
+    // 1. ESIMD NF4 GEMV (F32 & BF16 scales, Standard & Custom LUT, rows=1 & rows=4, Eager + L0 Graph)
+    const float custom_lut[16] = {
+        -0.98f, -0.71f, -0.51f, -0.38f, -0.27f, -0.19f, -0.08f, 0.01f,
+         0.09f,  0.17f,  0.25f,  0.35f,  0.45f,  0.58f,  0.74f, 0.99f};
+    for (bool scale_bf16 : {false, true}) {
+        for (bool use_custom : {false, true}) {
+            const float* lut = use_custom ? custom_lut : kDefaultNf4QuantMap.data();
+            for (auto [rows, N, K] : std::vector<std::tuple<int, int, int>>{
+                     {1, 512, 512}, {1, 256, 768}, {1, 256, 4096}, {4, 256, 512}}) {
+                arena.reset();
+                std::vector<float> hWf(static_cast<size_t>(N) * K);
+                fill_f32(hWf, 5100 + N + K + (scale_bf16 ? 7 : 0));
+                std::vector<uint8_t> hWp;
+                std::vector<float> hScF32;
+                quantize_nf4_host(hWf.data(), N, K, 64, hWp, hScF32, lut);
+                std::vector<float> hScEff = hScF32;
+                std::vector<bf16> hScBf16(hScF32.size());
+                if (scale_bf16) {
+                    for (size_t i = 0; i < hScF32.size(); ++i) {
+                        hScBf16[i] = bf16(hScF32[i]);
+                        hScEff[i] = static_cast<float>(hScBf16[i]);
+                    }
+                }
+                std::vector<float> hWdq = dequant_nf4_ref(hWp, hScEff, N, K, 64, lut);
+                std::vector<bf16> hX(static_cast<size_t>(rows) * K), hYe(static_cast<size_t>(rows) * N), hYg(static_cast<size_t>(rows) * N);
+                fill_bf16(hX, 5200 + rows + K);
+
+                auto dWp = TensorView::make_2d(arena.allocate(hWp.size(), 256), N, K / 2, DType::U8);
+                auto dSc = scale_bf16
+                    ? TensorView::make_2d(arena.allocate(hScBf16.size() * 2, 256), N, K / 64, DType::BF16)
+                    : TensorView::make_2d(arena.allocate(hScF32.size() * 4, 256), N, K / 64, DType::F32);
+                auto dX = (rows == 1) ? TensorView::make_1d(arena.allocate(hX.size() * 2, 256), K, DType::BF16)
+                                      : TensorView::make_2d(arena.allocate(hX.size() * 2, 256), rows, K, DType::BF16);
+                auto dYe = (rows == 1) ? TensorView::make_1d(arena.allocate(hYe.size() * 2, 256), N, DType::BF16)
+                                       : TensorView::make_2d(arena.allocate(hYe.size() * 2, 256), rows, N, DType::BF16);
+                auto dYg = (rows == 1) ? TensorView::make_1d(arena.allocate(hYg.size() * 2, 256), N, DType::BF16)
+                                       : TensorView::make_2d(arena.allocate(hYg.size() * 2, 256), rows, N, DType::BF16);
+                TensorView dQm;
+                if (use_custom) {
+                    dQm = TensorView::make_1d(arena.allocate(16 * 4, 256), 16, DType::F32);
+                    ctx.copy_sync(dQm.data, custom_lut, dQm.nbytes());
+                }
+                ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+                if (scale_bf16) ctx.copy_sync(dSc.data, hScBf16.data(), dSc.nbytes());
+                else ctx.copy_sync(dSc.data, hScF32.data(), dSc.nbytes());
+                ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+
+                gemv_nf4_bf16(ctx, dWp, dSc, dX, dYe, 64, use_custom ? &dQm : nullptr);
+                ctx.sync_compute();
+                ctx.copy_sync(hYe.data(), dYe.data, dYe.nbytes());
+
+                DeviceArena work(ctx, 4 * 1024 * 1024);
+                GraphBuilder gb(ctx, work);
+                auto tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tX = gb.bind_external(dX), tY = gb.bind_external(dYg);
+                auto tQ = use_custom ? gb.bind_external(dQm) : TensorId{};
+                gb.gemv_nf4_bf16(tW, tS, tX, 64, tQ, tY);
+                ExecutableGraph g = gb.compile(true);
+                check_true(g.stats().lowered_plan[0].find("esimd_nf4_") != std::string::npos,
+                           "F5-1: GEMV L0 routed to ESIMD NF4 fast path");
+                g.replay(true);
+                ctx.copy_sync(hYg.data(), dYg.data, dYg.nbytes());
+
+                int errs = 0;
+                for (int r = 0; r < rows; ++r) {
+                    for (int n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            acc += static_cast<double>(static_cast<float>(hX[static_cast<size_t>(r) * K + k])) *
+                                   hWdq[static_cast<size_t>(n) * K + k];
+                        }
+                        const float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                        const float ge = static_cast<float>(hYe[static_cast<size_t>(r) * N + n]);
+                        const float gg = static_cast<float>(hYg[static_cast<size_t>(r) * N + n]);
+                        const float tol = 3e-2f + 2.5e-2f * std::abs(ref);
+                        if (!(std::abs(ge - ref) <= tol) || !(std::abs(gg - ref) <= tol)) ++errs;
+                    }
+                }
+                check_true(errs == 0, "F5-1: ESIMD NF4 GEMV Eager + L0 0 errors");
+            }
+        }
+    }
+
+    // 2. ESIMD NF4 GateUpSwiGLU GEMV (regular fused + wide FFN ff_dim=4096 L0 lowering)
+    for (auto [ff_dim, K, rows, scale_bf16] : std::vector<std::tuple<int, int, int, bool>>{
+             {512, 512, 1, true}, {512, 512, 2, false}, {4096, 512, 1, true}}) {
+        arena.reset();
+        const int N2 = 2 * ff_dim;
+        std::vector<float> hWf(static_cast<size_t>(N2) * K);
+        fill_f32(hWf, 5300 + ff_dim + rows);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hScF32;
+        quantize_nf4_host(hWf.data(), N2, K, 64, hWp, hScF32);
+        std::vector<float> hScEff = hScF32;
+        std::vector<bf16> hScBf16(hScF32.size());
+        if (scale_bf16) {
+            for (size_t i = 0; i < hScF32.size(); ++i) {
+                hScBf16[i] = bf16(hScF32[i]);
+                hScEff[i] = static_cast<float>(hScBf16[i]);
+            }
+        }
+        std::vector<float> hWdq = dequant_nf4_ref(hWp, hScEff, N2, K, 64, kDefaultNf4QuantMap.data());
+        std::vector<bf16> hX(static_cast<size_t>(rows) * K), hYe(static_cast<size_t>(rows) * ff_dim), hYg(static_cast<size_t>(rows) * ff_dim);
+        fill_bf16(hX, 5350 + ff_dim);
+
+        auto dWp = TensorView::make_2d(arena.allocate(hWp.size(), 256), N2, K / 2, DType::U8);
+        auto dSc = scale_bf16
+            ? TensorView::make_2d(arena.allocate(hScBf16.size() * 2, 256), N2, K / 64, DType::BF16)
+            : TensorView::make_2d(arena.allocate(hScF32.size() * 4, 256), N2, K / 64, DType::F32);
+        auto dX = (rows == 1) ? TensorView::make_1d(arena.allocate(hX.size() * 2, 256), K, DType::BF16)
+                              : TensorView::make_2d(arena.allocate(hX.size() * 2, 256), rows, K, DType::BF16);
+        auto dYe = (rows == 1) ? TensorView::make_1d(arena.allocate(hYe.size() * 2, 256), ff_dim, DType::BF16)
+                               : TensorView::make_2d(arena.allocate(hYe.size() * 2, 256), rows, ff_dim, DType::BF16);
+        auto dYg = (rows == 1) ? TensorView::make_1d(arena.allocate(hYg.size() * 2, 256), ff_dim, DType::BF16)
+                               : TensorView::make_2d(arena.allocate(hYg.size() * 2, 256), rows, ff_dim, DType::BF16);
+        ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+        if (scale_bf16) ctx.copy_sync(dSc.data, hScBf16.data(), dSc.nbytes());
+        else ctx.copy_sync(dSc.data, hScF32.data(), dSc.nbytes());
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+
+        gemv_nf4_gate_up_swiglu_bf16(ctx, dWp, dSc, dX, dYe, 64);
+        ctx.sync_compute();
+        ctx.copy_sync(hYe.data(), dYe.data, dYe.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tX = gb.bind_external(dX), tY = gb.bind_external(dYg);
+        gb.gemv_nf4_gate_up_swiglu_bf16(tW, tS, tX, 64, {}, tY);
+        ExecutableGraph g = gb.compile(true);
+        if (ff_dim >= 4096 && rows == 1) {
+            check_true(g.stats().lowered_kernels == 2, "F5-2: Wide NF4 FFN lowered to 256B GEMV + SwiGLU");
+        } else {
+            check_true(g.stats().lowered_kernels == 1, "F5-2: Compact NF4 FFN fused in 1 kernel");
+        }
+        g.replay(true);
+        ctx.copy_sync(hYg.data(), dYg.data, dYg.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < ff_dim; ++c) {
+                double ag = 0.0, au = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    const double xv = static_cast<float>(hX[static_cast<size_t>(r) * K + k]);
+                    ag += xv * hWdq[static_cast<size_t>(c) * K + k];
+                    au += xv * hWdq[static_cast<size_t>(ff_dim + c) * K + k];
+                }
+                const float ref = static_cast<float>(bf16(static_cast<float>((ag / (1.0 + std::exp(-ag))) * au)));
+                const float ge = static_cast<float>(hYe[static_cast<size_t>(r) * ff_dim + c]);
+                const float gg = static_cast<float>(hYg[static_cast<size_t>(r) * ff_dim + c]);
+                const float tol = 4e-2f + 3e-2f * std::abs(ref);
+                if (!(std::abs(ge - ref) <= tol) || !(std::abs(gg - ref) <= tol)) ++errs;
+            }
+        }
+        check_true(errs == 0, "F5-2: ESIMD NF4 GateUpSwiGLU GEMV 0 errors");
+    }
+
+    // 3. ESIMD XMX NF4 GEMM (64x128, 128x128, 128x256, guarded & unguarded, F32 & BF16 scales)
+    //    + Fused gemm_nf4_gate_up_swiglu_bf16 (Eager & L0 Graph)
+    for (auto [M, N, K, scale_bf16] : std::vector<std::tuple<int, int, int, bool>>{
+             {64, 256, 256, true}, {37, 313, 256, false},
+             {128, 256, 256, true}, {137, 313, 256, true},
+             {256, 4096, 256, true}, {201, 4096, 256, false}}) {
+        arena.reset();
+        std::vector<float> hWf(static_cast<size_t>(N) * K);
+        fill_f32(hWf, 5400 + M + N);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hScF32;
+        quantize_nf4_host(hWf.data(), N, K, 64, hWp, hScF32);
+        std::vector<float> hScEff = hScF32;
+        std::vector<bf16> hScBf16(hScF32.size());
+        if (scale_bf16) {
+            for (size_t i = 0; i < hScF32.size(); ++i) {
+                hScBf16[i] = bf16(hScF32[i]);
+                hScEff[i] = static_cast<float>(hScBf16[i]);
+            }
+        }
+        std::vector<float> hWdq = dequant_nf4_ref(hWp, hScEff, N, K, 64, kDefaultNf4QuantMap.data());
+        std::vector<bf16> hA(static_cast<size_t>(M) * K), hC(static_cast<size_t>(M) * N);
+        fill_bf16(hA, 5450 + M);
+
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2, 256), M, K, DType::BF16);
+        auto dWp = TensorView::make_2d(arena.allocate(hWp.size(), 256), N, K / 2, DType::U8);
+        auto dSc = scale_bf16
+            ? TensorView::make_2d(arena.allocate(hScBf16.size() * 2, 256), N, K / 64, DType::BF16)
+            : TensorView::make_2d(arena.allocate(hScF32.size() * 4, 256), N, K / 64, DType::F32);
+        auto dC = TensorView::make_2d(arena.allocate(hC.size() * 2, 256), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+        if (scale_bf16) ctx.copy_sync(dSc.data, hScBf16.data(), dSc.nbytes());
+        else ctx.copy_sync(dSc.data, hScF32.data(), dSc.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA), tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tC = gb.bind_external(dC);
+        gb.gemm_nf4_bf16(tA, tW, tS, 64, {}, tC);
+        ExecutableGraph g = gb.compile(true);
+        g.replay(true);
+        ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+
+        int errs = 0;
+        const int r_step = (M > 128) ? 7 : 3;
+        const int c_step = (N > 512) ? 19 : 3;
+        for (int r = 0; r < M; r += r_step) {
+            for (int c = 0; c < N; c += c_step) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(static_cast<float>(hA[static_cast<size_t>(r) * K + k])) *
+                           hWdq[static_cast<size_t>(c) * K + k];
+                }
+                const float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                const float got = static_cast<float>(hC[static_cast<size_t>(r) * N + c]);
+                if (!(std::abs(got - ref) <= 3e-2f + 3e-2f * std::abs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "F5-3: ESIMD XMX NF4 GEMM 3-tier L0 0 errors");
+    }
+
+    for (auto [M, ff_dim, K, scale_bf16] : std::vector<std::tuple<int, int, int, bool>>{
+             {256, 512, 256, true}, {137, 256, 256, false}}) {
+        arena.reset();
+        const int N2 = 2 * ff_dim;
+        std::vector<float> hWf(static_cast<size_t>(N2) * K);
+        fill_f32(hWf, 5500 + M + ff_dim);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hScF32;
+        quantize_nf4_host(hWf.data(), N2, K, 64, hWp, hScF32);
+        std::vector<float> hScEff = hScF32;
+        std::vector<bf16> hScBf16(hScF32.size());
+        if (scale_bf16) {
+            for (size_t i = 0; i < hScF32.size(); ++i) {
+                hScBf16[i] = bf16(hScF32[i]);
+                hScEff[i] = static_cast<float>(hScBf16[i]);
+            }
+        }
+        std::vector<float> hWdq = dequant_nf4_ref(hWp, hScEff, N2, K, 64, kDefaultNf4QuantMap.data());
+        std::vector<bf16> hA(static_cast<size_t>(M) * K), hOe(static_cast<size_t>(M) * ff_dim), hOg(static_cast<size_t>(M) * ff_dim);
+        fill_bf16(hA, 5550 + M);
+
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2, 256), M, K, DType::BF16);
+        auto dWp = TensorView::make_2d(arena.allocate(hWp.size(), 256), N2, K / 2, DType::U8);
+        auto dSc = scale_bf16
+            ? TensorView::make_2d(arena.allocate(hScBf16.size() * 2, 256), N2, K / 64, DType::BF16)
+            : TensorView::make_2d(arena.allocate(hScF32.size() * 4, 256), N2, K / 64, DType::F32);
+        auto dOe = TensorView::make_2d(arena.allocate(hOe.size() * 2, 256), M, ff_dim, DType::BF16);
+        auto dOg = TensorView::make_2d(arena.allocate(hOg.size() * 2, 256), M, ff_dim, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+        if (scale_bf16) ctx.copy_sync(dSc.data, hScBf16.data(), dSc.nbytes());
+        else ctx.copy_sync(dSc.data, hScF32.data(), dSc.nbytes());
+
+        gemm_nf4_gate_up_swiglu_bf16(ctx, dA, dWp, dSc, dOe, 64);
+        ctx.sync_compute();
+        ctx.copy_sync(hOe.data(), dOe.data, dOe.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA), tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tO = gb.bind_external(dOg);
+        gb.gemm_nf4_gate_up_swiglu_bf16(tA, tW, tS, 64, tO);
+        ExecutableGraph g = gb.compile(true);
+        g.replay(true);
+        ctx.copy_sync(hOg.data(), dOg.data, dOg.nbytes());
+
+        int errs = 0;
+        int e_vs_g_diffs = 0;
+        double max_diff = 0.0;
+        for (int r = 0; r < M; r += 3) {
+            for (int c = 0; c < ff_dim; c += 3) {
+                double ag = 0.0, au = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    const double a = static_cast<float>(hA[static_cast<size_t>(r) * K + k]);
+                    const double wg = static_cast<float>(bf16(hWdq[static_cast<size_t>(c) * K + k]));
+                    const double wu = static_cast<float>(bf16(hWdq[static_cast<size_t>(ff_dim + c) * K + k]));
+                    ag += a * wg;
+                    au += a * wu;
+                }
+                const float ref = static_cast<float>(bf16(static_cast<float>((ag / (1.0 + std::exp(-ag))) * au)));
+                const float ge = static_cast<float>(hOe[static_cast<size_t>(r) * ff_dim + c]);
+                const float gg = static_cast<float>(hOg[static_cast<size_t>(r) * ff_dim + c]);
+                if (ge != gg) ++e_vs_g_diffs;
+                const double diff = std::max(std::abs(ge - ref), std::abs(gg - ref));
+                max_diff = std::max(max_diff, diff);
+                const float tol = 4e-2f + 3e-2f * std::abs(ref);
+                if (!(std::abs(ge - ref) <= tol) || !(std::abs(gg - ref) <= tol)) {
+                    if (errs < 3) {
+                        std::fprintf(stderr, "  [F5-3 SwiGLU mismatch] M=%d ff=%d bf16s=%d r=%d c=%d ag=%.4f au=%.4f ref=%.4f ge=%.4f gg=%.4f\n",
+                                     M, ff_dim, scale_bf16 ? 1 : 0, r, c, ag, au, ref, ge, gg);
+                    }
+                    ++errs;
+                }
+            }
+        }
+        check_true(e_vs_g_diffs == 0 && errs == 0, "F5-3: Fused NF4 GateUpSwiGLU GEMM Eager + L0 0 errors");
+    }
+
+    // 4. Register-Resident ESIMD GDN Chunk Scan vs FP64 CPU recurrence reference
+    {
+        arena.reset();
+        constexpr int D = 128;
+        constexpr int P = 3 * D + 2;
+        const int heads = 4;
+        const int count = 37; // 2 full 16-token chunks + 5-token tail
+        std::vector<float> hPrep(static_cast<size_t>(count) * heads * P);
+        std::vector<float> hStateInit(static_cast<size_t>(heads) * D * D);
+        std::vector<float> hStateGot(hStateInit.size());
+        std::vector<float> hRawGot(static_cast<size_t>(count) * heads * D);
+        fill_f32(hPrep, 5601, 0.12f);
+        fill_f32(hStateInit, 5602, 0.05f);
+        for (int t = 0; t < count; ++t) {
+            for (int h = 0; h < heads; ++h) {
+                float* row = hPrep.data() + (static_cast<size_t>(t) * heads + h) * P;
+                // Keep beta in (0.05, 0.25) and decay in (0.85, 0.99) for stable recurrence
+                row[3 * D + 0] = 0.05f + 0.2f * std::abs(row[3 * D + 0]);
+                row[3 * D + 1] = 0.85f + 0.14f * std::abs(row[3 * D + 1]);
+            }
+        }
+
+        auto dPrep = TensorView::make_1d(arena.allocate(hPrep.size() * 4, 256), static_cast<int64_t>(hPrep.size()), DType::F32);
+        auto dState = TensorView::make_3d(arena.allocate(hStateInit.size() * 4, 256), heads, D, D, DType::F32);
+        auto dRaw = TensorView::make_3d(arena.allocate(hRawGot.size() * 4, 256), count, heads, D, DType::F32);
+        ctx.copy_sync(dPrep.data, hPrep.data(), dPrep.nbytes());
+        ctx.copy_sync(dState.data, hStateInit.data(), dState.nbytes());
+
+        gdn_chunk_scan_f32(ctx, dPrep, dState, dRaw, heads, count);
+        ctx.sync_compute();
+        ctx.copy_sync(hStateGot.data(), dState.data, dState.nbytes());
+        ctx.copy_sync(hRawGot.data(), dRaw.data, dRaw.nbytes());
+
+        std::vector<double> refState(hStateInit.begin(), hStateInit.end());
+        std::vector<double> refRaw(hRawGot.size(), 0.0);
+        for (int t = 0; t < count; ++t) {
+            for (int h = 0; h < heads; ++h) {
+                const float* row = hPrep.data() + (static_cast<size_t>(t) * heads + h) * P;
+                const double beta = row[3 * D + 0];
+                const double decay = row[3 * D + 1];
+                double* S = refState.data() + static_cast<size_t>(h) * D * D;
+                double* O = refRaw.data() + (static_cast<size_t>(t) * heads + h) * D;
+                for (int v = 0; v < D; ++v) {
+                    double pred = 0.0;
+                    for (int j = 0; j < D; ++j) pred += S[j * D + v] * decay * row[D + j];
+                    const double delta = (row[2 * D + v] - pred) * beta;
+                    double out_v = 0.0;
+                    for (int j = 0; j < D; ++j) {
+                        const double ns = S[j * D + v] * decay + row[D + j] * delta;
+                        S[j * D + v] = ns;
+                        out_v += ns * row[j];
+                    }
+                    O[v] = out_v;
+                }
+            }
+        }
+        double st_err = 0.0, st_ref = 0.0, raw_err = 0.0, raw_ref = 0.0;
+        for (size_t i = 0; i < hStateGot.size(); ++i) {
+            const double d = static_cast<double>(hStateGot[i]) - refState[i];
+            st_err += d * d;
+            st_ref += refState[i] * refState[i];
+        }
+        for (size_t i = 0; i < hRawGot.size(); ++i) {
+            const double d = static_cast<double>(hRawGot[i]) - refRaw[i];
+            raw_err += d * d;
+            raw_ref += refRaw[i] * refRaw[i];
+        }
+        const double st_nrmse = std::sqrt(st_err / std::max(st_ref, 1e-12));
+        const double raw_nrmse = std::sqrt(raw_err / std::max(raw_ref, 1e-12));
+        check_true(st_nrmse < 1e-5 && raw_nrmse < 1e-5,
+                   "F5-4: ESIMD gdn_chunk_scan_f32 matches FP64 recurrence");
+    }
+
+    // 5. 2-Pass Order-Preserving ESIMD Argmax (Eager + L0 Graph + pinned host_out + NaN/Inf/-0.0)
+    {
+        auto run_argmax_case = [&](const std::vector<uint16_t>& raw_bits, int32_t expected, const char* label) {
+            arena.reset();
+            auto dLogits = TensorView::make_1d(arena.allocate(raw_bits.size() * 2, 256),
+                                               static_cast<int64_t>(raw_bits.size()), DType::BF16);
+            auto dOutE = TensorView::make_1d(arena.allocate(sizeof(int32_t), 256), 1, DType::I32);
+            auto dOutG = TensorView::make_1d(arena.allocate(sizeof(int32_t), 256), 1, DType::I32);
+            ctx.copy_sync(dLogits.data, raw_bits.data(), dLogits.nbytes());
+
+            argmax_bf16(ctx, dLogits, dOutE);
+            ctx.sync_compute();
+            int32_t got_e = -1;
+            ctx.copy_sync(&got_e, dOutE.data, sizeof(int32_t));
+            check_true(got_e == expected, label);
+
+            int32_t* pinned_host = sycl::malloc_host<int32_t>(1, ctx.sycl_queue());
+            *pinned_host = -777;
+            DeviceArena work(ctx, 256 * 1024);
+            GraphBuilder gb(ctx, work);
+            auto tL = gb.bind_external(dLogits);
+            auto tO = gb.bind_external(dOutG);
+            gb.argmax_bf16(tL, tO, pinned_host);
+            ExecutableGraph g = gb.compile(true);
+            g.replay(true);
+            int32_t got_g = -1;
+            ctx.copy_sync(&got_g, dOutG.data, sizeof(int32_t));
+            const int32_t got_h = *pinned_host;
+            sycl::free(pinned_host, ctx.sycl_queue());
+            check_true(got_g == expected && got_h == expected, label);
+        };
+
+        auto f2u = [](float v) -> uint16_t { return sycl::bit_cast<uint16_t>(bf16(v)); };
+
+        // 248320 vocab peak + cross-WG tie-break
+        std::vector<uint16_t> big(248320, f2u(-1.5f));
+        big[123456] = f2u(12.25f);
+        big[200001] = f2u(12.25f); // tie: smaller index 123456 must win
+        run_argmax_case(big, 123456, "F5-5: Argmax 248320 vocab + cross-WG tie-break");
+
+        // Unaligned tail (1003)
+        std::vector<uint16_t> tail(1003, f2u(-2.0f));
+        tail[1002] = f2u(3.5f);
+        run_argmax_case(tail, 1002, "F5-5: Argmax unaligned tail 1003");
+
+        // Mixed NaN + valid negative
+        std::vector<uint16_t> mix_nan(513, 0x7FC0u);
+        mix_nan[311] = f2u(-42.0f);
+        run_argmax_case(mix_nan, 311, "F5-5: Argmax ignores NaN");
+
+        // All NaN -> 0
+        std::vector<uint16_t> all_nan(129, 0x7FC1u);
+        run_argmax_case(all_nan, 0, "F5-5: Argmax all-NaN returns 0");
+
+        // All -inf -> 0
+        std::vector<uint16_t> all_ninf(97, 0xFF80u);
+        run_argmax_case(all_ninf, 0, "F5-5: Argmax all -inf returns 0");
+
+        // -0.0 vs +0.0 tie-break
+        std::vector<uint16_t> zeros(65, f2u(-1.0f));
+        zeros[17] = 0x8000u; // -0.0
+        zeros[40] = 0x0000u; // +0.0
+        run_argmax_case(zeros, 17, "F5-5: Argmax -0.0 == +0.0 smaller index wins");
+    }
+
+    std::printf("  [PASS] Test F5 (ESIMD NF4 GEMV/GEMM/SwiGLU, GDN Chunk Scan & Argmax: 0 errors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -2149,7 +2606,10 @@ int main() {
         test_f2_dynamic_decode_graph(ctx);
         test_f3_hybrid_decode_graph(ctx);
         test_f4_review_p0_regressions(ctx);
-        std::printf("\nALL 13 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        test_f5_esimd_nf4_gdn_argmax(ctx);
+        std::printf("\n--- Kernel Registry Diagnostics ---\n");
+        ctx.dump_kernel_diagnostics();
+        std::printf("\nALL 14 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());
