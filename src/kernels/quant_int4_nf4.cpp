@@ -1048,7 +1048,10 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_std_ovl_body(
     const int local_row = lid / KSplit;
     const int k_tid = lid % KSplit;
     const int n = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
-    if (n >= N) return;
+    const bool valid_row = (n < N);
+    if constexpr (KSplit == 1) {
+        if (!valid_row) return;
+    }
 
     const int half_k = K >> 1;
     const int num_groups = K >> 6; // group_size == 64
@@ -1170,7 +1173,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_std_ovl_body(
     const int b_start = k_tid * b_per_t;
     const int b_end = std::min(total_blks, b_start + b_per_t);
 
-    if (b_start < b_end) {
+    if (valid_row && b_start < b_end) {
         auto w_cur = load_w(b_start << kKShift);
         auto s_cur = load_s(b_start << kGShift);
         for (int b = b_start; b < b_end - 1; ++b) {
@@ -1201,7 +1204,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_std_ovl_body(
             esimd::slm_scalar_store<float>(kLut256Half2Bytes + (lid * StaticRows + r) * 4, sums[r]);
         }
         esimd::barrier();
-        if (k_tid == 0) {
+        if (valid_row && k_tid == 0) {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
                 float total = sums[r];
@@ -1242,7 +1245,10 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_custom_body(
     const int local_row = lid / KSplit;
     const int k_tid = lid % KSplit;
     const int n = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
-    if (n >= N) return;
+    const bool valid_row = (n < N);
+    if constexpr (KSplit == 1) {
+        if (!valid_row) return;
+    }
 
     const int half_k = K >> 1;
     const int num_groups = K >> 6;
@@ -1313,7 +1319,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_custom_body(
     const int b_start = k_tid * b_per_t;
     const int b_end = std::min(total_blks, b_start + b_per_t);
 
-    if (b_start < b_end) {
+    if (valid_row && b_start < b_end) {
         auto w_cur = load_w(b_start << kKShift);
         auto s_cur = load_s(b_start << kGShift);
         for (int b = b_start; b < b_end - 1; ++b) {
@@ -1343,7 +1349,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_custom_body(
             esimd::slm_scalar_store<float>(kLut256Half2Bytes + (lid * StaticRows + r) * 4, sums[r]);
         }
         esimd::barrier();
-        if (k_tid == 0) {
+        if (valid_row && k_tid == 0) {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
                 float total = sums[r];
@@ -1424,7 +1430,10 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gate_up_swiglu_body(
     const int local_row = lid / KSplit;
     const int k_tid = lid % KSplit;
     const int row = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
-    if (row >= ff_dim) return;
+    const bool valid_row = (row < ff_dim);
+    if constexpr (KSplit == 1) {
+        if (!valid_row) return;
+    }
 
     const int half_k = K >> 1;
     const int num_groups = K >> 6;
@@ -1539,7 +1548,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gate_up_swiglu_body(
     const int b_start = k_tid * b_per_t;
     const int b_end = std::min(total_blks, b_start + b_per_t);
 
-    if (b_start < b_end) {
+    if (valid_row && b_start < b_end) {
         auto gw_cur = load_w128(gw_row, b_start << 8);
         auto uw_cur = load_w128(uw_row, b_start << 8);
         auto gs_cur = load_s4(gs_off, b_start << 2);
@@ -1578,7 +1587,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gate_up_swiglu_body(
             esimd::slm_scalar_store<float>(kLut256Half2Bytes + (lid * StaticRows + r) * 8 + 4, usums[r]);
         }
         esimd::barrier();
-        if (k_tid == 0) {
+        if (valid_row && k_tid == 0) {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
                 float gt = gsums[r], ut = usums[r];

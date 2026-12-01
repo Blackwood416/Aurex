@@ -2158,7 +2158,9 @@ void test_f5_esimd_nf4_gdn_argmax(Context& ctx) {
         for (bool use_custom : {false, true}) {
             const float* lut = use_custom ? custom_lut : kDefaultNf4QuantMap.data();
             for (auto [rows, N, K] : std::vector<std::tuple<int, int, int>>{
-                     {1, 512, 512}, {1, 256, 768}, {1, 256, 4096}, {4, 256, 512}}) {
+                     {1, 512, 512}, {1, 256, 768}, {1, 256, 4096}, {4, 256, 512},
+                     // Unaligned tail workgroup K-split regressions (KSplit=2 & KSplit=4)
+                     {1, 33, 4096}, {1, 13, 10240}, {2, 33, 4096}}) {
                 arena.reset();
                 std::vector<float> hWf(static_cast<size_t>(N) * K);
                 fill_f32(hWf, 5100 + N + K + (scale_bf16 ? 7 : 0));
@@ -2232,16 +2234,18 @@ void test_f5_esimd_nf4_gdn_argmax(Context& ctx) {
         }
     }
 
-    // 2. ESIMD NF4 GateUpSwiGLU GEMV (regular fused + wide FFN ff_dim=4096 L0 lowering)
-    for (auto [ff_dim, K, rows, scale_bf16] : std::vector<std::tuple<int, int, int, bool>>{
-             {512, 512, 1, true}, {512, 512, 2, false}, {4096, 512, 1, true}}) {
+    // 2. ESIMD NF4 GateUpSwiGLU GEMV (regular fused, custom LUT KSplit=2 unaligned tail, wide FFN ff_dim=4096)
+    for (auto [ff_dim, K, rows, scale_bf16, use_custom] : std::vector<std::tuple<int, int, int, bool, bool>>{
+             {512, 512, 1, true, false}, {512, 512, 2, false, false}, {4096, 512, 1, true, false},
+             {33, 4096, 1, false, true}, {33, 4096, 1, true, true}}) {
         arena.reset();
         const int N2 = 2 * ff_dim;
+        const float* lut = use_custom ? custom_lut : kDefaultNf4QuantMap.data();
         std::vector<float> hWf(static_cast<size_t>(N2) * K);
-        fill_f32(hWf, 5300 + ff_dim + rows);
+        fill_f32(hWf, 5300 + ff_dim + rows + (use_custom ? 13 : 0));
         std::vector<uint8_t> hWp;
         std::vector<float> hScF32;
-        quantize_nf4_host(hWf.data(), N2, K, 64, hWp, hScF32);
+        quantize_nf4_host(hWf.data(), N2, K, 64, hWp, hScF32, lut);
         std::vector<float> hScEff = hScF32;
         std::vector<bf16> hScBf16(hScF32.size());
         if (scale_bf16) {
@@ -2250,7 +2254,7 @@ void test_f5_esimd_nf4_gdn_argmax(Context& ctx) {
                 hScEff[i] = static_cast<float>(hScBf16[i]);
             }
         }
-        std::vector<float> hWdq = dequant_nf4_ref(hWp, hScEff, N2, K, 64, kDefaultNf4QuantMap.data());
+        std::vector<float> hWdq = dequant_nf4_ref(hWp, hScEff, N2, K, 64, lut);
         std::vector<bf16> hX(static_cast<size_t>(rows) * K), hYe(static_cast<size_t>(rows) * ff_dim), hYg(static_cast<size_t>(rows) * ff_dim);
         fill_bf16(hX, 5350 + ff_dim);
 
@@ -2264,21 +2268,27 @@ void test_f5_esimd_nf4_gdn_argmax(Context& ctx) {
                                : TensorView::make_2d(arena.allocate(hYe.size() * 2, 256), rows, ff_dim, DType::BF16);
         auto dYg = (rows == 1) ? TensorView::make_1d(arena.allocate(hYg.size() * 2, 256), ff_dim, DType::BF16)
                                : TensorView::make_2d(arena.allocate(hYg.size() * 2, 256), rows, ff_dim, DType::BF16);
+        TensorView dQm;
+        if (use_custom) {
+            dQm = TensorView::make_1d(arena.allocate(16 * 4, 256), 16, DType::F32);
+            ctx.copy_sync(dQm.data, custom_lut, dQm.nbytes());
+        }
         ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
         if (scale_bf16) ctx.copy_sync(dSc.data, hScBf16.data(), dSc.nbytes());
         else ctx.copy_sync(dSc.data, hScF32.data(), dSc.nbytes());
         ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
 
-        gemv_nf4_gate_up_swiglu_bf16(ctx, dWp, dSc, dX, dYe, 64);
+        gemv_nf4_gate_up_swiglu_bf16(ctx, dWp, dSc, dX, dYe, 64, use_custom ? &dQm : nullptr);
         ctx.sync_compute();
         ctx.copy_sync(hYe.data(), dYe.data, dYe.nbytes());
 
         DeviceArena work(ctx, 4 * 1024 * 1024);
         GraphBuilder gb(ctx, work);
         auto tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tX = gb.bind_external(dX), tY = gb.bind_external(dYg);
-        gb.gemv_nf4_gate_up_swiglu_bf16(tW, tS, tX, 64, {}, tY);
+        auto tQ = use_custom ? gb.bind_external(dQm) : TensorId{};
+        gb.gemv_nf4_gate_up_swiglu_bf16(tW, tS, tX, 64, tQ, tY);
         ExecutableGraph g = gb.compile(true);
-        if (ff_dim >= 4096 && rows == 1) {
+        if (ff_dim >= 4096 && rows == 1 && !use_custom) {
             check_true(g.stats().lowered_kernels == 2, "F5-2: Wide NF4 FFN lowered to 256B GEMV + SwiGLU");
         } else {
             check_true(g.stats().lowered_kernels == 1, "F5-2: Compact NF4 FFN fused in 1 kernel");
