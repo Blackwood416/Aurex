@@ -19,9 +19,9 @@ using fp16 = f16;
 
 namespace {
 
-constexpr int kLut256Half2Bytes = 256 * 4;     // 1024 B: 256-entry uint32 (fp16 hi_nib, fp16 lo_nib)
-constexpr int kNestedQmapSlmOff = 1024;        // 1024 B: 256-entry float nested_quant_map
-constexpr int kMoeBaseSlmBytes  = 2048;        // 2048 B total static LUTs in SLM
+constexpr int kNf4LutF32Bytes  = 16 * 4;        // 64 B: 16-entry exact FP32 NF4 codebook in SLM[0..64)
+constexpr int kNestedQmapSlmOff = 64;          // 1024 B: 256-entry float nested_quant_map in SLM[64..1088)
+constexpr int kMoeBaseSlmBytes  = 1088;        // 1088 B total static LUTs in SLM (64B-aligned)
 
 SYCL_ESIMD_FUNCTION inline float reduce_simd32(esimd_simd<float, 32> v) {
     esimd_simd<float, 16> s16 = v.template select<16, 1>(0) + v.template select<16, 1>(16);
@@ -569,27 +569,6 @@ struct EsimdHcInjectAddKernel {
 // 2. Nested256 NF4 Grouped MoE Decode Kernels (ESIMD)
 // =========================================================================
 
-// Standard NF4 4-bit nibble -> fp16 register decode (matches quant_int4_nf4.cpp bit-exact).
-SYCL_ESIMD_FUNCTION inline esimd_simd<fp16, 32> decode_std_nf4_h32(esimd_simd<uint8_t, 32> nib) {
-    esimd_simd<fp16, 32> r(fp16(0.0f));
-    r.merge(fp16(-1.0f),                 nib == uint8_t(0));
-    r.merge(fp16(-0.6961928009986877f),  nib == uint8_t(1));
-    r.merge(fp16(-0.5250730514526367f),  nib == uint8_t(2));
-    r.merge(fp16(-0.39491748809814453f), nib == uint8_t(3));
-    r.merge(fp16(-0.28444138169288635f), nib == uint8_t(4));
-    r.merge(fp16(-0.18477343022823334f), nib == uint8_t(5));
-    r.merge(fp16(-0.09105003625154495f), nib == uint8_t(6));
-    r.merge(fp16( 0.07958029955625534f), nib == uint8_t(8));
-    r.merge(fp16( 0.16093020141124725f), nib == uint8_t(9));
-    r.merge(fp16( 0.24611230194568634f), nib == uint8_t(10));
-    r.merge(fp16( 0.33791524171829224f), nib == uint8_t(11));
-    r.merge(fp16( 0.44070982933044434f), nib == uint8_t(12));
-    r.merge(fp16( 0.5626170039176941f),  nib == uint8_t(13));
-    r.merge(fp16( 0.7229568362236023f),  nib == uint8_t(14));
-    r.merge(fp16( 1.0f),                 nib == uint8_t(15));
-    return r;
-}
-
 // Reconstructs 4 consecutive nested block-256 NF4 scales starting at scale_idx (blocksize=64).
 // Uses SLM-cached 256-entry nested_quant_map and exact two-step FMA matching Aila load_expert_absmax.
 SYCL_ESIMD_FUNCTION inline esimd_simd<float, 4> load_nested256_scales4(
@@ -657,16 +636,12 @@ struct EsimdMoeNested256GateUpSwigluKernel {
         esimd::slm_init<kSlmBytes>();
         const int lid = static_cast<int>(it.get_local_linear_id());
 
-        // Populate 256-entry NF4 half2 byte LUT in SLM[0..1024).
-        for (int b = lid; b < 256; b += kWg) {
-            const uint16_t u0 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[(b >> 4) & 0xF]));
-            const uint16_t u1 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[b & 0xF]));
-            esimd::slm_scalar_store<uint32_t>(
-                static_cast<uint32_t>(b * 4),
-                static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16));
+        // Populate 16-entry exact FP32 NF4 codebook in SLM[0..64).
+        if (lid < 16) {
+            esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid * 4), kDefaultNf4QuantMap[lid]);
         }
 
-        // Populate 256-entry nested_quant_map in SLM[1024..2048).
+        // Populate 256-entry nested_quant_map in SLM[64..1088).
         const float* qmap_src = nested_qmap;
         if (!qmap_src) {
             const int s0 = selected ? selected[0] : 0;
@@ -746,22 +721,23 @@ struct EsimdMoeNested256GateUpSwigluKernel {
                     const int k = k_base + (sub << 6);
                     const float gsc = gscv[sub];
                     const float usc = uscv[sub];
-                    esimd_simd<uint32_t, 32> goff =
-                        esimd::convert<uint32_t>(gwb.template select<32, 1>(sub * 32).read()) << 2;
-                    esimd_simd<uint32_t, 32> gpairs = esimd::slm_gather<uint32_t, 32>(goff);
                     esimd_simd<bf16, 64> x64 = esimd::block_load<bf16, 64>(token_x + k, props_x64);
+                    const esimd_simd<float, 32> xe = esimd::convert<float>(x64.template select<32, 2>(0).read());
+                    const esimd_simd<float, 32> xo = esimd::convert<float>(x64.template select<32, 2>(1).read());
 
-                    esimd_simd<uint8_t, 32> uraw = uwb.template select<32, 1>(sub * 32).read();
-                    esimd_simd<float, 32> uwe = esimd::convert<float>(decode_std_nf4_h32(uraw >> uint8_t(4)));
-                    esimd_simd<float, 32> uwo = esimd::convert<float>(decode_std_nf4_h32(uraw & uint8_t(0xF)));
-                    u_acc += (uwe * esimd::convert<float>(x64.template select<32, 2>(0).read())
-                            + uwo * esimd::convert<float>(x64.template select<32, 2>(1).read())) * usc;
+                    const esimd_simd<uint8_t, 32> graw = gwb.template select<32, 1>(sub * 32).read();
+                    const esimd_simd<float, 32> gwe = esimd::slm_gather<float, 32>(
+                        esimd::convert<uint32_t>(graw >> uint8_t(4)) << 2);
+                    const esimd_simd<float, 32> gwo = esimd::slm_gather<float, 32>(
+                        esimd::convert<uint32_t>(graw & uint8_t(0xF)) << 2);
+                    g_acc += (gwe * xe + gwo * xo) * gsc;
 
-                    auto gh64 = gpairs.template bit_cast_view<fp16>();
-                    g_acc += (esimd::convert<float>(gh64.template select<32, 1>(0).read())
-                                  * esimd::convert<float>(x64.template select<32, 1>(0).read())
-                            + esimd::convert<float>(gh64.template select<32, 1>(32).read())
-                                  * esimd::convert<float>(x64.template select<32, 1>(32).read())) * gsc;
+                    const esimd_simd<uint8_t, 32> uraw = uwb.template select<32, 1>(sub * 32).read();
+                    const esimd_simd<float, 32> uwe = esimd::slm_gather<float, 32>(
+                        esimd::convert<uint32_t>(uraw >> uint8_t(4)) << 2);
+                    const esimd_simd<float, 32> uwo = esimd::slm_gather<float, 32>(
+                        esimd::convert<uint32_t>(uraw & uint8_t(0xF)) << 2);
+                    u_acc += (uwe * xe + uwo * xo) * usc;
                 }
             };
 
@@ -831,12 +807,8 @@ struct EsimdMoeNested256DownToRankF32Kernel {
         esimd::slm_init<kMoeBaseSlmBytes>();
         const int lid = static_cast<int>(it.get_local_linear_id());
 
-        for (int b = lid; b < 256; b += kWg) {
-            const uint16_t u0 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[(b >> 4) & 0xF]));
-            const uint16_t u1 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[b & 0xF]));
-            esimd::slm_scalar_store<uint32_t>(
-                static_cast<uint32_t>(b * 4),
-                static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16));
+        if (lid < 16) {
+            esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid * 4), kDefaultNf4QuantMap[lid]);
         }
 
         const float* qmap_src = nested_qmap;
@@ -893,15 +865,15 @@ struct EsimdMoeNested256DownToRankF32Kernel {
 #pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
                 const int k = k_base + (sub << 6);
-                esimd_simd<uint32_t, 32> off =
-                    esimd::convert<uint32_t>(wb.template select<32, 1>(sub * 32).read()) << 2;
-                esimd_simd<uint32_t, 32> pairs = esimd::slm_gather<uint32_t, 32>(off);
-                auto h64 = pairs.template bit_cast_view<fp16>();
                 esimd_simd<bf16, 64> x64 = esimd::block_load<bf16, 64>(in_h + k, props_x64);
-                acc += (esimd::convert<float>(h64.template select<32, 1>(0).read())
-                            * esimd::convert<float>(x64.template select<32, 1>(0).read())
-                      + esimd::convert<float>(h64.template select<32, 1>(32).read())
-                            * esimd::convert<float>(x64.template select<32, 1>(32).read())) * sc[sub];
+                const esimd_simd<float, 32> xe = esimd::convert<float>(x64.template select<32, 2>(0).read());
+                const esimd_simd<float, 32> xo = esimd::convert<float>(x64.template select<32, 2>(1).read());
+                const esimd_simd<uint8_t, 32> raw = wb.template select<32, 1>(sub * 32).read();
+                const esimd_simd<float, 32> we = esimd::slm_gather<float, 32>(
+                    esimd::convert<uint32_t>(raw >> uint8_t(4)) << 2);
+                const esimd_simd<float, 32> wo = esimd::slm_gather<float, 32>(
+                    esimd::convert<uint32_t>(raw & uint8_t(0xF)) << 2);
+                acc += (we * xe + wo * xo) * sc[sub];
             }
         };
 
