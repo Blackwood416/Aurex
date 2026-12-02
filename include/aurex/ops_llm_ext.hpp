@@ -1,0 +1,111 @@
+#pragma once
+
+#include "aurex/context.hpp"
+#include "aurex/types.hpp"
+
+#include <cstdint>
+
+namespace aurex {
+
+// =========================================================================
+// Phase 2 Reusable ESIMD LLM / Vision / Multimodal Building-Block Operators
+// =========================================================================
+
+// 1. Batched BF16 Embedding Lookup:
+//    out[s, h] = table[token_ids[s], h] for s in [0, seq_len), h in [0, hidden_size).
+void embedding_lookup_bf16(Context& ctx, const TensorView& table,
+                           const int32_t* token_ids, const TensorView& out,
+                           int seq_len, int hidden_size);
+
+// 2. Gated Activations (BF16, in-place safe when out == gate):
+//    swiglu_bf16: out[i] = silu(gate[i]) * up[i]
+void swiglu_bf16(Context& ctx, const TensorView& gate, const TensorView& up,
+                 const TensorView& out);
+
+//    fused_gate_up_swiglu_bf16: gate_up[rows, 2*ff_dim] -> out[rows, ff_dim]
+void fused_gate_up_swiglu_bf16(Context& ctx, const TensorView& gate_up,
+                               const TensorView& out);
+
+//    gelu_tanh_gate_mul_bf16: out[i] = gelu_tanh(gate[i]) * up[i]
+void gelu_tanh_gate_mul_bf16(Context& ctx, const TensorView& gate,
+                             const TensorView& up, const TensorView& out);
+
+//    gelu_tanh_gate_up_mul_bf16: gate_up[rows, 2*inter_dim] -> out[rows, inter_dim]
+void gelu_tanh_gate_up_mul_bf16(Context& ctx, const TensorView& gate_up,
+                                const TensorView& out);
+
+// 3. Per-Head & Unweighted RMSNorm (BF16):
+//    head_rms_norm_bf16: in-place over x[seq_len * num_heads, head_dim];
+//    weight[head_dim] may be BF16 or F32.
+void head_rms_norm_bf16(Context& ctx, const TensorView& x,
+                        const TensorView& weight, float eps,
+                        int total_heads, int head_dim);
+
+//    rms_norm_unweighted_bf16: out[r, c] = x[r, c] * rsqrt(mean(x[r]^2) + eps)
+void rms_norm_unweighted_bf16(Context& ctx, const TensorView& x,
+                              const TensorView& out, float eps);
+
+// 4. QKV / QGKV / GateUp / QGate Splits (BF16, optional BF16 or F32 bias):
+void split_qkv_bf16(Context& ctx, const TensorView& qkv,
+                    const TensorView& q, const TensorView& k, const TensorView& v,
+                    int seq_len, int q_dim, int kv_dim,
+                    const TensorView* bias = nullptr);
+
+void split_gate_up_bf16(Context& ctx, const TensorView& gate_up,
+                        const TensorView& gate, const TensorView& up,
+                        int seq_len, int ff_dim);
+
+void split_q_gate_bf16(Context& ctx, const TensorView& q_gate,
+                       const TensorView& q, const TensorView& gate,
+                       int seq_len, int num_heads, int head_dim);
+
+void split_qgkv_bf16(Context& ctx, const TensorView& src,
+                     const TensorView& q, const TensorView& gate,
+                     const TensorView& k, const TensorView& v,
+                     int seq_len, int num_heads, int num_kv_heads, int head_dim);
+
+// 5. KV Cache Write (BSHD src[seq_len, num_heads * head_dim] -> BHSD cache[num_heads, max_seq_len, head_dim]):
+void copy_to_kv_cache_bf16(Context& ctx, const TensorView& src,
+                           const TensorView& cache, int seq_len, int start_pos,
+                           int num_heads, int head_dim, int max_seq_len);
+
+//    Per-(head, token) symmetric INT8 KV cache write:
+//    scale[h, pos] = amax / 127.0f; cache_i8[h, pos, d] = round_clamp_i8(src / scale).
+void copy_to_kv_cache_int8(Context& ctx, const TensorView& src,
+                           const TensorView& cache_i8, float* scale_f32,
+                           int seq_len, int start_pos, int num_heads,
+                           int head_dim, int max_seq_len);
+
+// 6. Batched Multi-Row Argmax & Greedy Stats (ESIMD 2-Pass):
+//    logits: [rows, vocab_size] BF16, out_ids: [rows] I32.
+void argmax_rows_bf16(Context& ctx, const TensorView& logits,
+                      int32_t* out_ids, int rows, int vocab_size);
+
+struct alignas(16) GreedyStatsResult {
+    float value;
+    int32_t index;
+    uint32_t nonfinite;
+    uint32_t margin_bits;
+};
+
+constexpr int kGreedyStatsGroups = 64;
+
+//    Two-pass ESIMD greedy scan returning value, lowest-ID tie-broken index,
+//    nonfinite flag (BF16 exponent == 0xFF), and top-2 logit margin bits.
+//    partials must hold at least rows * kGreedyStatsGroups elements; result holds rows elements.
+sycl::event greedy_stats_bf16(Context& ctx, const bf16* logits, int vocab_size,
+                              GreedyStatsResult* partials, GreedyStatsResult* result,
+                              int rows = 1);
+
+// 7. Vectorized NF4 -> BF16 Weight Dequantization (row-slice, optional transpose [K, N]):
+//    packed_w: [total_out, K/2] U8 (high nibble = even k, low nibble = odd k)
+//    absmax:   flat bitsandbytes block scales indexed by flat_elem / blocksize (F32 or BF16)
+//    out_bf16: [K, num_rows] if transpose_out==true, else [num_rows, K]
+//    quant_map: optional 16-element F32 LUT (nullptr = standard bitsandbytes NF4 table)
+void dequant_nf4_bf16(Context& ctx, const uint8_t* packed_w,
+                      const void* absmax, DType absmax_dtype,
+                      bf16* out_bf16, int row_offset, int num_rows,
+                      int in_features, int blocksize, bool transpose_out = true,
+                      const float* quant_map = nullptr);
+
+} // namespace aurex

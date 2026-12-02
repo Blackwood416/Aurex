@@ -83,6 +83,21 @@ void sdpa_prefill_bf16(Context& ctx, const TensorView& Q,
                        bool causal = true, int start_pos = 0,
                        int kv_stride = 0, float scale = 0.0f);
 
+// bf16 Prefill / Bidirectional / Masked SDPA with BSHD K/V layout:
+// Q:    [seq_len_q, num_heads * head_dim] BF16
+// K/V:  [seq_len_kv, num_kv_heads * head_dim] BSHD BF16
+// Out:  [seq_len_q, num_heads * head_dim] BF16
+// mask: optional F32 [seq_len_q, seq_len_kv] additive bias (nullptr = none)
+// scale <= 0 defaults to 1.0f / sqrt(head_dim).
+void sdpa_prefill_bshd_bf16(Context& ctx, const TensorView& Q,
+                            const TensorView& K, const TensorView& V,
+                            const TensorView& Out,
+                            int num_heads, int num_kv_heads,
+                            int seq_len_q, int seq_len_kv,
+                            bool causal = false, int start_pos = 0,
+                            float scale = 0.0f,
+                            const TensorView* mask = nullptr);
+
 // bf16 RMSNorm & Fused ResidualAdd + RMSNorm (Aila semantics: f32 reduction, bf16 IO).
 void rmsnorm_bf16(Context& ctx, const TensorView& x, const TensorView& weight,
                   const TensorView& out, float eps = 1e-6f);

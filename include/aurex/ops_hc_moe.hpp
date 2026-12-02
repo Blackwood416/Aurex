@@ -150,6 +150,31 @@ void gdn_decode_esimd_bf16(
     bool sigmoid_gate,
     bool commit_history = true);
 
+// Multi-row (1..4 independent sessions) single-launch ESIMD GDN decode,
+// numerically symmetric with gdn_decode_esimd_bf16.
+struct GdnDecodeRowState {
+    float* state = nullptr;
+    float* conv_state = nullptr;
+    int conv_head = 0;
+};
+
+void gdn_decode_rows_esimd_bf16(
+    Context& ctx,
+    const bf16* linear_all,
+    const bf16* conv_w,
+    const float* norm_w,
+    const float* a_log,
+    const bf16* dt_bias,
+    const GdnDecodeRowState* row_states,
+    bf16* out,
+    int rows,
+    int q_heads,
+    int v_heads,
+    float eps,
+    float scale,
+    bool sigmoid_gate,
+    bool commit_history = true);
+
 // --- 4. MoE Front Fused (Router + SharedGate + optional Host X Copy), Top-K & Ordered Accumulate ---
 
 // Fused BF16 GEMV for router_weight[experts, hidden] + shared_gate_weight[1, hidden],

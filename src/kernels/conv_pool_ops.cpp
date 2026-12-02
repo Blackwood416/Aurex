@@ -4878,6 +4878,17 @@ void resample2d_bf16(Context& ctx, const TensorView& input, const TensorView& ou
         mode, align_corners);
 }
 
+void resample2d_f16(Context& ctx, const TensorView& input, const TensorView& output,
+                    ResampleMode mode, bool align_corners) {
+    validate_resample2d(input, output, DType::F16);
+    (void)dispatch_resample2d_impl<f16>(
+        ctx, nullptr, input.ptr<f16>(), output.ptr<f16>(),
+        static_cast<int>(input.shape[0] * input.shape[1]),
+        static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
+        static_cast<int>(output.shape[2]), static_cast<int>(output.shape[3]),
+        mode, align_corners);
+}
+
 void resample2d_f32(Context& ctx, const TensorView& input, const TensorView& output,
                     ResampleMode mode, bool align_corners) {
     validate_resample2d(input, output, DType::F32);
@@ -5071,6 +5082,18 @@ std::string append_resample2d_bf16_l0(Context& ctx, ze_command_list_handle_t cmd
     validate_resample2d(input, output, DType::BF16);
     return dispatch_resample2d_impl<bf16>(
         ctx, cmd_list, input.ptr<bf16>(), output.ptr<bf16>(),
+        static_cast<int>(input.shape[0] * input.shape[1]),
+        static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
+        static_cast<int>(output.shape[2]), static_cast<int>(output.shape[3]),
+        mode, align_corners);
+}
+
+std::string append_resample2d_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                     const TensorView& input, const TensorView& output,
+                                     ResampleMode mode, bool align_corners) {
+    validate_resample2d(input, output, DType::F16);
+    return dispatch_resample2d_impl<f16>(
+        ctx, cmd_list, input.ptr<f16>(), output.ptr<f16>(),
         static_cast<int>(input.shape[0] * input.shape[1]),
         static_cast<int>(input.shape[2]), static_cast<int>(input.shape[3]),
         static_cast<int>(output.shape[2]), static_cast<int>(output.shape[3]),

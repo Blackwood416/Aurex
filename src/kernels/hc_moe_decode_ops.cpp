@@ -932,6 +932,207 @@ struct EsimdGdnCommitConvHistoryKernel {
     }
 };
 
+struct GdnRowTable4 {
+    float* state[4];
+    float* conv_state[4];
+    int conv_head[4];
+};
+
+template <bool SigmoidGate>
+struct EsimdGdnDecodeRowsBf16Kernel {
+    static constexpr int kD = 128;
+    static constexpr int kWg = 32;
+    static constexpr int kVCols = 4;
+    static constexpr int kQOff = 0;
+    static constexpr int kKOff = 512;
+    static constexpr int kRedOff = 1024;
+    static constexpr int kRedKOff = 1152;
+    static constexpr int kSlmBytes = 1280;
+
+    const bf16* linear_all;
+    const bf16* conv_w;
+    const float* norm_w;
+    const float* a_log;
+    const bf16* dt_bias;
+    GdnRowTable4 table;
+    bf16* out;
+    int q_heads;
+    int v_heads;
+    float eps;
+    float scale;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int gid = static_cast<int>(it.get_group(0));
+        const int r = gid / v_heads;
+        const int hv = gid % v_heads;
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int c0 = tid * kVCols;
+
+        const int group_size = v_heads / q_heads;
+        const int hk = hv / group_size;
+        const int q_dim = q_heads * kD;
+        const int v_dim = v_heads * kD;
+        const int qkv_dim = 2 * q_dim + v_dim;
+        const int linear_stride = qkv_dim + v_dim + 2 * v_heads;
+
+        const bf16* row_linear_all = linear_all + static_cast<size_t>(r) * linear_stride;
+        float* row_state = table.state[r];
+        const float* row_conv_state = table.conv_state[r];
+        bf16* row_out = out + static_cast<size_t>(r) * v_dim;
+
+        const int local_head = ((table.conv_head[r] % 3) + 3) % 3;
+        const int row0 = local_head;
+        const int row1 = (local_head + 1) % 3;
+        const int row2 = (local_head + 2) % 3;
+
+        auto reduce4 = [](esimd_simd<float, 4> v) SYCL_ESIMD_FUNCTION -> float {
+            return (float(v[0]) + float(v[1])) + (float(v[2]) + float(v[3]));
+        };
+        auto silu4 = [](esimd_simd<float, 4> x) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
+            return x / (1.0f + esimd::exp(-x));
+        };
+        auto sigmoid4 = [](esimd_simd<float, 4> x) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
+            return 1.0f / (1.0f + esimd::exp(-x));
+        };
+        auto conv4 = [&](int ch_base) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
+            const esimd_simd<float, 4> t0 = esimd::block_load<float, 4>(
+                row_conv_state + static_cast<size_t>(row0) * qkv_dim + ch_base);
+            const esimd_simd<float, 4> t1 = esimd::block_load<float, 4>(
+                row_conv_state + static_cast<size_t>(row1) * qkv_dim + ch_base);
+            const esimd_simd<float, 4> t2 = esimd::block_load<float, 4>(
+                row_conv_state + static_cast<size_t>(row2) * qkv_dim + ch_base);
+            const esimd_simd<float, 4> t3 = esimd::convert<float>(
+                esimd::block_load<bf16, 4>(row_linear_all + ch_base));
+            esimd_simd<bf16, 16> w16 = esimd::block_load<bf16, 16>(
+                conv_w + static_cast<size_t>(ch_base) * 4);
+            const esimd_simd<float, 4> w0 = esimd::convert<float>(w16.template select<4, 4>(0).read());
+            const esimd_simd<float, 4> w1 = esimd::convert<float>(w16.template select<4, 4>(1).read());
+            const esimd_simd<float, 4> w2 = esimd::convert<float>(w16.template select<4, 4>(2).read());
+            const esimd_simd<float, 4> w3 = esimd::convert<float>(w16.template select<4, 4>(3).read());
+            const esimd_simd<float, 4> v = t0 * w0 + t1 * w1 + t2 * w2 + t3 * w3;
+            return silu4(v);
+        };
+
+        const esimd_simd<float, 4> q4 = conv4(hk * kD + c0);
+        const esimd_simd<float, 4> k4 = conv4(q_dim + hk * kD + c0);
+        const esimd_simd<float, 4> v_reg = conv4(2 * q_dim + hv * kD + c0);
+        const esimd_simd<float, 4> z_reg = esimd::convert<float>(
+            esimd::block_load<bf16, 4>(row_linear_all + qkv_dim + hv * kD + c0));
+
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRedOff + tid * 4), reduce4(q4 * q4));
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRedKOff + tid * 4), reduce4(k4 * k4));
+        esimd::barrier();
+
+        const float q_sq = reduce_simd32(esimd::slm_block_load<float, 32>(kRedOff));
+        const float k_sq = reduce_simd32(esimd::slm_block_load<float, 32>(kRedKOff));
+        const float q_scale = 1.0f / esimd::sqrt(q_sq + eps);
+        const float k_scale = 1.0f / esimd::sqrt(k_sq + eps);
+
+        esimd::slm_block_store<float, 4>(static_cast<uint32_t>(kQOff + c0 * 4), q4 * q_scale);
+        esimd::slm_block_store<float, 4>(static_cast<uint32_t>(kKOff + c0 * 4), k4 * k_scale);
+        esimd::barrier();
+
+        const bf16* a_ptr = row_linear_all + qkv_dim + v_dim;
+        const bf16* b_ptr = a_ptr + v_heads;
+        const float beta = 1.0f / (1.0f + esimd::exp(-static_cast<float>(b_ptr[hv])));
+        const float alpha = static_cast<float>(a_ptr[hv]);
+        const float g_pre = esimd_softplus_scalar(alpha + static_cast<float>(dt_bias[hv]))
+                          * (-esimd::exp(a_log[hv]));
+        const float decay = esimd::exp(g_pre);
+
+        constexpr esimd::properties props_s_ld{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s_st{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::write_back>};
+
+        float* s_base = row_state + static_cast<size_t>(hv) * kD * kD + c0;
+        esimd_simd<float, 4> acc(0.0f);
+
+        for (int row = 0; row < kD; row += 16) {
+            esimd_simd<float, 16> k16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kKOff + row * 4));
+            k16 *= decay;
+#pragma unroll
+            for (int g = 0; g < 16; g += 4) {
+                const esimd_simd<float, 4> r0 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 0) * kD, props_s_ld);
+                const esimd_simd<float, 4> r1 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 1) * kD, props_s_ld);
+                const esimd_simd<float, 4> r2 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 2) * kD, props_s_ld);
+                const esimd_simd<float, 4> r3 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 3) * kD, props_s_ld);
+                acc += r0 * float(k16[g + 0]);
+                acc += r1 * float(k16[g + 1]);
+                acc += r2 * float(k16[g + 2]);
+                acc += r3 * float(k16[g + 3]);
+            }
+        }
+
+        const esimd_simd<float, 4> dval = (v_reg - acc) * beta;
+        esimd_simd<float, 4> out_v(0.0f);
+
+        for (int row = 0; row < kD; row += 16) {
+            esimd_simd<float, 16> k16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kKOff + row * 4));
+            esimd_simd<float, 16> q16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kQOff + row * 4));
+#pragma unroll
+            for (int g = 0; g < 16; g += 4) {
+                const esimd_simd<float, 4> r0 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 0) * kD, props_s_ld) * decay + float(k16[g + 0]) * dval;
+                const esimd_simd<float, 4> r1 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 1) * kD, props_s_ld) * decay + float(k16[g + 1]) * dval;
+                const esimd_simd<float, 4> r2 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 2) * kD, props_s_ld) * decay + float(k16[g + 2]) * dval;
+                const esimd_simd<float, 4> r3 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 3) * kD, props_s_ld) * decay + float(k16[g + 3]) * dval;
+                esimd::block_store<float, 4>(s_base + static_cast<size_t>(row + g + 0) * kD, r0, props_s_st);
+                esimd::block_store<float, 4>(s_base + static_cast<size_t>(row + g + 1) * kD, r1, props_s_st);
+                esimd::block_store<float, 4>(s_base + static_cast<size_t>(row + g + 2) * kD, r2, props_s_st);
+                esimd::block_store<float, 4>(s_base + static_cast<size_t>(row + g + 3) * kD, r3, props_s_st);
+                out_v += r0 * float(q16[g + 0]);
+                out_v += r1 * float(q16[g + 1]);
+                out_v += r2 * float(q16[g + 2]);
+                out_v += r3 * float(q16[g + 3]);
+            }
+        }
+
+        const esimd_simd<float, 4> scaled_out = out_v * scale;
+        esimd::barrier();
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRedOff + tid * 4), reduce4(scaled_out * scaled_out));
+        esimd::barrier();
+
+        const float out_sq = reduce_simd32(esimd::slm_block_load<float, 32>(kRedOff));
+        const float out_scale = 1.0f / esimd::sqrt(out_sq / static_cast<float>(kD) + eps);
+        const esimd_simd<float, 4> nw = esimd::block_load<float, 4>(norm_w + c0);
+        const esimd_simd<float, 4> n = scaled_out * out_scale * nw;
+        const esimd_simd<float, 4> gate = SigmoidGate ? sigmoid4(z_reg) : silu4(z_reg);
+        esimd::block_store<bf16, 4>(row_out + hv * kD + c0, esimd::convert<bf16>(n * gate));
+    }
+};
+
+struct EsimdGdnCommitConvHistoryRowsKernel {
+    static constexpr int kWg = 16;
+
+    const bf16* linear_all;
+    GdnRowTable4 table;
+    int rows;
+    int qkv_dim;
+    int linear_stride;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int r = static_cast<int>(it.get_global_id(0));
+        const int base = static_cast<int>(it.get_global_id(1)) * 32;
+        if (r >= rows || base >= qkv_dim) return;
+        const int row = ((table.conv_head[r] % 3) + 3) % 3;
+        float* dst = table.conv_state[r] + static_cast<size_t>(row) * qkv_dim + base;
+        const bf16* src = linear_all + static_cast<size_t>(r) * linear_stride + base;
+        if (base + 32 <= qkv_dim) {
+            esimd_simd<bf16, 32> v = esimd::block_load<bf16, 32>(src);
+            esimd::block_store<float, 32>(dst, esimd::convert<float>(v));
+        } else {
+            for (int i = 0; base + i < qkv_dim; ++i) {
+                dst[i] = static_cast<float>(src[i]);
+            }
+        }
+    }
+};
+
 // =========================================================================
 // 4. MoE Front Fused, Softmax Top-K (512) & Ordered Accumulate (ESIMD)
 // =========================================================================
@@ -1560,6 +1761,63 @@ void gdn_decode_esimd_bf16(
             sycl::nd_range<1>(sycl::range<1>(c_wgs * EsimdGdnCommitConvHistoryKernel::kWg),
                               sycl::range<1>(EsimdGdnCommitConvHistoryKernel::kWg)),
             EsimdGdnCommitConvHistoryKernel{linear_all, conv_state, conv_head, conv_head_dev, qkv_dim});
+    }
+}
+
+void gdn_decode_rows_esimd_bf16(
+    Context& ctx, const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, const GdnDecodeRowState* row_states,
+    bf16* out, int rows, int q_heads, int v_heads, float eps, float scale,
+    bool sigmoid_gate, bool commit_history) {
+    if (!linear_all || !conv_w || !norm_w || !a_log || !dt_bias ||
+        !row_states || !out || rows < 1 || rows > 4 ||
+        q_heads <= 0 || v_heads <= 0 || (v_heads % q_heads) != 0) {
+        throw AurexException("gdn_decode_rows_esimd_bf16: invalid args");
+    }
+    if (rows == 1) {
+        gdn_decode_esimd_bf16(
+            ctx, linear_all, conv_w, norm_w, a_log, dt_bias,
+            row_states[0].state, row_states[0].conv_state, out,
+            row_states[0].conv_head, nullptr, q_heads, v_heads,
+            eps, scale, sigmoid_gate, commit_history);
+        return;
+    }
+    GdnRowTable4 tbl{};
+    for (int r = 0; r < rows; ++r) {
+        if (!row_states[r].state || !row_states[r].conv_state) {
+            throw AurexException("gdn_decode_rows_esimd_bf16: null row state");
+        }
+        tbl.state[r] = row_states[r].state;
+        tbl.conv_state[r] = row_states[r].conv_state;
+        tbl.conv_head[r] = row_states[r].conv_head;
+    }
+    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
+    constexpr int kWg = EsimdGdnDecodeRowsBf16Kernel<true>::kWg;
+    auto ndr = sycl::nd_range<1>(
+        sycl::range<1>(static_cast<size_t>(rows) * v_heads * kWg),
+        sycl::range<1>(kWg));
+    if (sigmoid_gate) {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdGdnDecodeRowsBf16Kernel<true>{
+                     linear_all, conv_w, norm_w, a_log, dt_bias, tbl, out,
+                     q_heads, v_heads, eps, eff_scale});
+    } else {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdGdnDecodeRowsBf16Kernel<false>{
+                     linear_all, conv_w, norm_w, a_log, dt_bias, tbl, out,
+                     q_heads, v_heads, eps, eff_scale});
+    }
+    if (commit_history) {
+        const int qkv_dim = (2 * q_heads + v_heads) * 128;
+        const int v_dim = v_heads * 128;
+        const int linear_stride = qkv_dim + v_dim + 2 * v_heads;
+        const size_t chunks = static_cast<size_t>((qkv_dim + 31) / 32);
+        const size_t wg = EsimdGdnCommitConvHistoryRowsKernel::kWg;
+        const size_t grid_x = ((chunks + wg - 1) / wg) * wg;
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), grid_x),
+                              sycl::range<2>(1, wg)),
+            EsimdGdnCommitConvHistoryRowsKernel{linear_all, tbl, rows, qkv_dim, linear_stride});
     }
 }
 

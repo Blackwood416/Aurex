@@ -165,6 +165,9 @@ inline void pool2d_f32(Context& ctx, const TensorView& input, const TensorView& 
 void resample2d_bf16(Context& ctx, const TensorView& input, const TensorView& output,
                      ResampleMode mode, bool align_corners = false);
 
+void resample2d_f16(Context& ctx, const TensorView& input, const TensorView& output,
+                    ResampleMode mode, bool align_corners = false);
+
 void resample2d_f32(Context& ctx, const TensorView& input, const TensorView& output,
                     ResampleMode mode, bool align_corners = false);
 
@@ -237,6 +240,10 @@ std::string append_pool2d_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list
 std::string append_resample2d_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                       const TensorView& input, const TensorView& output,
                                       ResampleMode mode, bool align_corners = false);
+
+std::string append_resample2d_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                     const TensorView& input, const TensorView& output,
+                                     ResampleMode mode, bool align_corners = false);
 
 std::string append_resample2d_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& input, const TensorView& output,

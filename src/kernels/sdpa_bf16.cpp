@@ -506,6 +506,205 @@ struct SdpaPrefillGenericKernel {
     }
 };
 
+// --- bf16 Prefill / Bidi / Masked FlashAttention with BSHD K/V ---
+// Q:    [seq_len_q, num_heads * HeadDim]
+// K/V:  [seq_len_kv, num_kv_heads * HeadDim] BSHD
+// Out:  [seq_len_q, num_heads * HeadDim]
+// Mask: optional F32 [seq_len_q, seq_len_kv] additive bias (nullptr = none)
+template <int HeadDim>
+struct SdpaPrefillBshdFlashKernel {
+    static constexpr int kSG = 16;
+    static constexpr int kWG = 128;
+    static constexpr int kRowsPerWG = kWG / kSG;
+    static constexpr int kPaddedD = ((HeadDim + kSG - 1) / kSG) * kSG;
+    static constexpr int kDPerLane = kPaddedD / kSG;
+    static constexpr int kTileKV = 16;
+
+    const bf16* Q;
+    const bf16* K;
+    const bf16* V;
+    const float* Mask;
+    bf16* O;
+    int num_heads;
+    int num_kv_heads;
+    int seq_len_q;
+    int seq_len_kv;
+    int causal;
+    int start_pos;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int total_qh = seq_len_q * num_heads;
+        const int qh = static_cast<int>(it.get_group(0)) * kRowsPerWG + sg_id;
+        if (qh >= total_qh) return;
+
+        const int q_pos = qh / num_heads;
+        const int h = qh % num_heads;
+        const int kv_h = h / (num_heads / num_kv_heads);
+        const int kv_dim = num_kv_heads * HeadDim;
+
+        const int max_key = causal ? sycl::min(seq_len_kv - 1, start_pos + q_pos) : (seq_len_kv - 1);
+        const bf16* qp = Q + (static_cast<size_t>(q_pos) * num_heads + h) * HeadDim;
+        const bf16* kp = K + static_cast<size_t>(kv_h) * HeadDim;
+        const bf16* vp = V + static_cast<size_t>(kv_h) * HeadDim;
+        const float* mp = Mask ? (Mask + static_cast<size_t>(q_pos) * seq_len_kv) : nullptr;
+        bf16* op = O + (static_cast<size_t>(q_pos) * num_heads + h) * HeadDim;
+
+        float q_reg[kDPerLane];
+        float acc[kDPerLane];
+#pragma unroll
+        for (int i = 0; i < kDPerLane; ++i) {
+            const int d = lane * kDPerLane + i;
+            q_reg[i] = (d < HeadDim) ? static_cast<float>(qp[d]) : 0.0f;
+            acc[i] = 0.0f;
+        }
+
+        float m = -INFINITY;
+        float l = 0.0f;
+
+        for (int kb = 0; kb <= max_key; kb += kTileKV) {
+            const int kend = sycl::min(kb + kTileKV, max_key + 1);
+            float tile_scores[kTileKV];
+            float tile_max = -INFINITY;
+
+            for (int u = 0; u < kTileKV; ++u) {
+                const int k_pos = kb + u;
+                if (k_pos < kend) {
+                    const bf16* krow = kp + static_cast<size_t>(k_pos) * kv_dim;
+                    float partial = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < kDPerLane; ++i) {
+                        const int d = lane * kDPerLane + i;
+                        if (d < HeadDim) {
+                            partial += q_reg[i] * static_cast<float>(krow[d]);
+                        }
+                    }
+                    float dot = sycl::reduce_over_group(sg, partial, sycl::plus<float>{}) * scale;
+                    if (mp) {
+                        dot += mp[k_pos];
+                    }
+                    tile_scores[u] = dot;
+                    tile_max = sycl::fmax(tile_max, dot);
+                } else {
+                    tile_scores[u] = -INFINITY;
+                }
+            }
+
+            if (tile_max > -INFINITY) {
+                const float m_new = sycl::fmax(m, tile_max);
+                const float rescale_prev = (m > -INFINITY) ? sycl::exp(m - m_new) : 0.0f;
+                l *= rescale_prev;
+#pragma unroll
+                for (int i = 0; i < kDPerLane; ++i) acc[i] *= rescale_prev;
+
+                for (int u = 0; u < kTileKV; ++u) {
+                    const int k_pos = kb + u;
+                    if (k_pos < kend) {
+                        const float p = sycl::exp(tile_scores[u] - m_new);
+                        l += p;
+                        const bf16* vrow = vp + static_cast<size_t>(k_pos) * kv_dim;
+#pragma unroll
+                        for (int i = 0; i < kDPerLane; ++i) {
+                            const int d = lane * kDPerLane + i;
+                            if (d < HeadDim) {
+                                acc[i] += p * static_cast<float>(vrow[d]);
+                            }
+                        }
+                    }
+                }
+                m = m_new;
+            }
+        }
+
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+#pragma unroll
+        for (int i = 0; i < kDPerLane; ++i) {
+            const int d = lane * kDPerLane + i;
+            if (d < HeadDim) {
+                op[d] = bf16(acc[i] * inv_l);
+            }
+        }
+    }
+};
+
+struct SdpaPrefillBshdGenericKernel {
+    const bf16* Q;
+    const bf16* K;
+    const bf16* V;
+    const float* Mask;
+    bf16* O;
+    int num_heads;
+    int num_kv_heads;
+    int head_dim;
+    int seq_len_q;
+    int seq_len_kv;
+    int causal;
+    int start_pos;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int qh = static_cast<int>(it.get_group(0)) * 8 + sg_id;
+        if (qh >= seq_len_q * num_heads) return;
+
+        const int q_pos = qh / num_heads;
+        const int h = qh % num_heads;
+        const int kv_h = h / (num_heads / num_kv_heads);
+        const int kv_dim = num_kv_heads * head_dim;
+        const int max_key = causal ? sycl::min(seq_len_kv - 1, start_pos + q_pos) : (seq_len_kv - 1);
+
+        const bf16* qp = Q + (static_cast<size_t>(q_pos) * num_heads + h) * head_dim;
+        const bf16* kp = K + static_cast<size_t>(kv_h) * head_dim;
+        const bf16* vp = V + static_cast<size_t>(kv_h) * head_dim;
+        const float* mp = Mask ? (Mask + static_cast<size_t>(q_pos) * seq_len_kv) : nullptr;
+        bf16* op = O + (static_cast<size_t>(q_pos) * num_heads + h) * head_dim;
+
+        float m = -INFINITY;
+        for (int t = 0; t <= max_key; ++t) {
+            const bf16* kt = kp + static_cast<size_t>(t) * kv_dim;
+            float part = 0.0f;
+            for (int d = lane; d < head_dim; d += 16) {
+                part += static_cast<float>(qp[d]) * static_cast<float>(kt[d]);
+            }
+            float s = sycl::reduce_over_group(sg, part, sycl::plus<float>{}) * scale;
+            if (mp) s += mp[t];
+            m = sycl::fmax(m, s);
+        }
+        float l = 0.0f;
+        for (int t = 0; t <= max_key; ++t) {
+            const bf16* kt = kp + static_cast<size_t>(t) * kv_dim;
+            float part = 0.0f;
+            for (int d = lane; d < head_dim; d += 16) {
+                part += static_cast<float>(qp[d]) * static_cast<float>(kt[d]);
+            }
+            float s = sycl::reduce_over_group(sg, part, sycl::plus<float>{}) * scale;
+            if (mp) s += mp[t];
+            l += sycl::exp(s - m);
+        }
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        for (int d = lane; d < head_dim; d += 16) {
+            float acc = 0.0f;
+            for (int t = 0; t <= max_key; ++t) {
+                const bf16* kt = kp + static_cast<size_t>(t) * kv_dim;
+                float part = 0.0f;
+                for (int k = 0; k < head_dim; ++k) {
+                    part += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
+                }
+                float s = part * scale;
+                if (mp) s += mp[t];
+                const float p = sycl::exp(s - m) * inv_l;
+                acc += p * static_cast<float>(vp[static_cast<size_t>(t) * kv_dim + d]);
+            }
+            op[d] = bf16(acc);
+        }
+    }
+};
+
 struct DecodeMeta {
     int B = 1;
     int head_dim = 0;
@@ -737,6 +936,61 @@ void sdpa_prefill_bf16(Context& ctx, const TensorView& Q,
             SdpaPrefillGenericKernel{Q.ptr<bf16>(), K.ptr<bf16>(), V.ptr<bf16>(),
                                      Out.ptr<bf16>(), num_heads, num_kv_heads, head_dim,
                                      seq_len_q, seq_len_kv, stride, causal_i, start_pos, sc});
+    }
+}
+
+void sdpa_prefill_bshd_bf16(Context& ctx, const TensorView& Q,
+                            const TensorView& K, const TensorView& V,
+                            const TensorView& Out,
+                            int num_heads, int num_kv_heads,
+                            int seq_len_q, int seq_len_kv,
+                            bool causal, int start_pos,
+                            float scale,
+                            const TensorView* mask) {
+    if (!Q.valid() || !K.valid() || !V.valid() || !Out.valid() ||
+        Q.dtype != DType::BF16 || K.dtype != DType::BF16 ||
+        V.dtype != DType::BF16 || Out.dtype != DType::BF16) {
+        throw AurexException("sdpa_prefill_bshd_bf16 requires valid BF16 Q, K, V, Out");
+    }
+    if (mask && mask->valid() && mask->dtype != DType::F32) {
+        throw AurexException("sdpa_prefill_bshd_bf16 requires F32 mask");
+    }
+    if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        seq_len_q <= 0 || seq_len_kv <= 0) {
+        throw AurexException("sdpa_prefill_bshd_bf16 invalid head/seq configuration");
+    }
+    const int head_dim = static_cast<int>(Q.shape[1] / num_heads);
+    const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const int causal_i = causal ? 1 : 0;
+    const float* mask_ptr = (mask && mask->valid()) ? mask->ptr<float>() : nullptr;
+
+    auto launch_flash = [&](auto tag) {
+        constexpr int D = decltype(tag)::value;
+        using KT = SdpaPrefillBshdFlashKernel<D>;
+        const int wgs = (seq_len_q * num_heads + KT::kRowsPerWG - 1) / KT::kRowsPerWG;
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * KT::kWG),
+                              sycl::range<1>(KT::kWG)),
+            KT{Q.ptr<bf16>(), K.ptr<bf16>(), V.ptr<bf16>(), mask_ptr, Out.ptr<bf16>(),
+               num_heads, num_kv_heads, seq_len_q, seq_len_kv, causal_i, start_pos, sc});
+    };
+
+    if (head_dim == 64) {
+        launch_flash(std::integral_constant<int, 64>{});
+    } else if (head_dim == 72) {
+        launch_flash(std::integral_constant<int, 72>{});
+    } else if (head_dim == 128) {
+        launch_flash(std::integral_constant<int, 128>{});
+    } else if (head_dim == 256) {
+        launch_flash(std::integral_constant<int, 256>{});
+    } else {
+        const int wgs = (seq_len_q * num_heads + 7) / 8;
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * 128),
+                              sycl::range<1>(128)),
+            SdpaPrefillBshdGenericKernel{Q.ptr<bf16>(), K.ptr<bf16>(), V.ptr<bf16>(),
+                                         mask_ptr, Out.ptr<bf16>(), num_heads, num_kv_heads,
+                                         head_dim, seq_len_q, seq_len_kv, causal_i, start_pos, sc});
     }
 }
 

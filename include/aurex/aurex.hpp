@@ -13,3 +13,4 @@
 #include "aurex/ops_moe_quant.hpp"
 #include "aurex/ops_hc_moe.hpp"
 #include "aurex/ops_eltwise_ext.hpp"
+#include "aurex/ops_llm_ext.hpp"

@@ -1,0 +1,1179 @@
+#include "aurex/ops_llm_ext.hpp"
+#include "aurex/ops.hpp"
+#include "internal/kernel_registry.hpp"
+
+#include <sycl/ext/intel/esimd.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <type_traits>
+
+namespace aurex {
+
+namespace esimd = sycl::ext::intel::esimd;
+template <typename T, int N>
+using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
+
+namespace {
+
+inline constexpr float kNf4StandardLut[16] = {
+    -1.0f,
+    -0.6961928009986877f,
+    -0.5250730514526367f,
+    -0.39491748809814453f,
+    -0.28444138169288635f,
+    -0.18477343022823334f,
+    -0.09105003625154495f,
+    0.0f,
+    0.07958029955625534f,
+    0.16093020141124725f,
+    0.24611230194568634f,
+    0.33791524171829224f,
+    0.44070982933044434f,
+    0.5626170039176941f,
+    0.7229568362236023f,
+    1.0f,
+};
+
+template <int VL>
+SYCL_ESIMD_FUNCTION inline esimd_simd<float, VL> esimd_tanh_exact(esimd_simd<float, VL> x) {
+    // Overflow-free tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))
+    esimd_simd<float, VL> ax = esimd::abs(x);
+    esimd_simd<float, VL> e = esimd::exp(-2.0f * ax);
+    esimd_simd<float, VL> mag = (1.0f - e) / (1.0f + e);
+    mag.merge(-mag, x < 0.0f);
+    return mag;
+}
+
+template <int VL>
+SYCL_ESIMD_FUNCTION inline esimd_simd<float, VL> esimd_gelu_tanh(esimd_simd<float, VL> g) {
+    constexpr float kAlpha = 0.7978845608028654f;
+    esimd_simd<float, VL> v = kAlpha * (g + 0.044715f * g * g * g);
+    return 0.5f * g * (1.0f + esimd_tanh_exact<VL>(v));
+}
+
+template <int VL>
+SYCL_ESIMD_FUNCTION inline esimd_simd<float, VL> esimd_silu(esimd_simd<float, VL> g) {
+    return g / (1.0f + esimd::exp(-g));
+}
+
+// Safe BF16 load/store helpers supporting arbitrary tail bounds and odd-stride alignment.
+template <int VL>
+SYCL_ESIMD_FUNCTION inline esimd_simd<bf16, VL> load_bf16_tail(const bf16* ptr, int remain) {
+    if (remain >= VL && ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0)) {
+        return esimd::block_load<bf16, VL>(ptr);
+    }
+    esimd_simd<bf16, VL> v(bf16(0.0f));
+    const int cnt = (remain < VL) ? remain : VL;
+    for (int i = 0; i < cnt; ++i) {
+        v[i] = ptr[i];
+    }
+    return v;
+}
+
+template <int VL>
+SYCL_ESIMD_FUNCTION inline void store_bf16_tail(bf16* ptr, esimd_simd<bf16, VL> v, int remain) {
+    if (remain >= VL && ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0)) {
+        esimd::block_store<bf16, VL>(ptr, v);
+        return;
+    }
+    const int cnt = (remain < VL) ? remain : VL;
+    for (int i = 0; i < cnt; ++i) {
+        ptr[i] = v[i];
+    }
+}
+
+// =========================================================================
+// 1. Batched BF16 Embedding Lookup
+// =========================================================================
+struct EsimdEmbeddingLookupBf16Kernel {
+    const bf16* table;
+    const int32_t* token_ids;
+    bf16* out;
+    int seq_len;
+    int hidden_size;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int s = static_cast<int>(it.get_global_id(0));
+        const int c0 = static_cast<int>(it.get_global_id(1)) * kVL;
+        if (s >= seq_len || c0 >= hidden_size) return;
+        const int tok = token_ids[s];
+        const int rem = hidden_size - c0;
+        const bf16* src = table + static_cast<size_t>(tok) * hidden_size + c0;
+        bf16* dst = out + static_cast<size_t>(s) * hidden_size + c0;
+        store_bf16_tail<kVL>(dst, load_bf16_tail<kVL>(src, rem), rem);
+    }
+};
+
+// =========================================================================
+// 2. Gated Activations: SwiGLU & GeLU-tanh Gate Mul (Separate & Fused)
+// =========================================================================
+template <bool IsGelu>
+struct EsimdGatedMulBf16Kernel {
+    const bf16* gate;
+    const bf16* up;
+    bf16* out;
+    int64_t n;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int64_t i0 = static_cast<int64_t>(it.get_global_id(0)) * kVL;
+        if (i0 >= n) return;
+        const int64_t diff = n - i0;
+        const int rem = static_cast<int>(diff < kVL ? diff : kVL);
+        esimd_simd<float, kVL> g = load_bf16_tail<kVL>(gate + i0, rem);
+        esimd_simd<float, kVL> u = load_bf16_tail<kVL>(up + i0, rem);
+        esimd_simd<float, kVL> act = IsGelu ? esimd_gelu_tanh<kVL>(g) : esimd_silu<kVL>(g);
+        store_bf16_tail<kVL>(out + i0, esimd_simd<bf16, kVL>(act * u), rem);
+    }
+};
+
+template <bool IsGelu>
+struct EsimdFusedGateUpMulBf16Kernel {
+    const bf16* gate_up;
+    bf16* out;
+    int rows;
+    int inter_dim;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int r = static_cast<int>(it.get_global_id(0));
+        const int c0 = static_cast<int>(it.get_global_id(1)) * kVL;
+        if (r >= rows || c0 >= inter_dim) return;
+        const int rem = inter_dim - c0;
+        const bf16* row_in = gate_up + static_cast<size_t>(r) * (2 * inter_dim);
+        bf16* row_out = out + static_cast<size_t>(r) * inter_dim + c0;
+        esimd_simd<float, kVL> g = load_bf16_tail<kVL>(row_in + c0, rem);
+        esimd_simd<float, kVL> u = load_bf16_tail<kVL>(row_in + inter_dim + c0, rem);
+        esimd_simd<float, kVL> act = IsGelu ? esimd_gelu_tanh<kVL>(g) : esimd_silu<kVL>(g);
+        store_bf16_tail<kVL>(row_out, esimd_simd<bf16, kVL>(act * u), rem);
+    }
+};
+
+// =========================================================================
+// 3. Per-Head RMSNorm (BF16/F32 weight) & Unweighted RMSNorm
+// =========================================================================
+template <bool F32Weight>
+struct EsimdHeadRmsNormBf16Kernel {
+    bf16* x;
+    const void* weight;
+    float eps;
+    int total_heads;
+    int head_dim;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int h = static_cast<int>(it.get_global_id(0));
+        if (h >= total_heads) return;
+        bf16* row = x + static_cast<size_t>(h) * head_dim;
+
+        float sum_sq = 0.0f;
+        for (int d = 0; d < head_dim; d += kVL) {
+            const int rem = head_dim - d;
+            esimd_simd<float, kVL> v = load_bf16_tail<kVL>(row + d, rem);
+            if (rem < kVL) {
+                esimd_simd<int, kVL> idx(0, 1);
+                v.merge(0.0f, idx >= rem);
+            }
+            sum_sq += esimd::reduce<float>(v * v, std::plus<>{});
+        }
+        const float inv_rms = 1.0f / esimd::sqrt(sum_sq / static_cast<float>(head_dim) + eps);
+
+        for (int d = 0; d < head_dim; d += kVL) {
+            const int rem = head_dim - d;
+            esimd_simd<float, kVL> v = load_bf16_tail<kVL>(row + d, rem);
+            esimd_simd<float, kVL> w(1.0f);
+            if constexpr (F32Weight) {
+                const float* wp = static_cast<const float*>(weight) + d;
+                if (rem >= kVL) {
+                    w = esimd::block_load<float, kVL>(wp);
+                } else {
+                    for (int i = 0; i < rem; ++i) w[i] = wp[i];
+                }
+            } else {
+                const bf16* wp = static_cast<const bf16*>(weight) + d;
+                w = load_bf16_tail<kVL>(wp, rem);
+            }
+            store_bf16_tail<kVL>(row + d, esimd_simd<bf16, kVL>(v * inv_rms * w), rem);
+        }
+    }
+};
+
+struct EsimdRmsNormUnweightedBf16Kernel {
+    static constexpr int kWG = 16;
+    const bf16* x;
+    bf16* out;
+    float eps;
+    int rows;
+    int cols;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        esimd::slm_init<kWG * sizeof(float)>();
+        const int row = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        if (row >= rows) return;
+        const bf16* src = x + static_cast<size_t>(row) * cols;
+        bf16* dst = out + static_cast<size_t>(row) * cols;
+
+        float local_sq = 0.0f;
+        for (int c = lid * kVL; c < cols; c += kWG * kVL) {
+            const int rem = cols - c;
+            esimd_simd<float, kVL> v = load_bf16_tail<kVL>(src + c, rem);
+            if (rem < kVL) {
+                esimd_simd<int, kVL> idx(0, 1);
+                v.merge(0.0f, idx >= rem);
+            }
+            local_sq += esimd::reduce<float>(v * v, std::plus<>{});
+        }
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid * sizeof(float)), local_sq);
+        esimd::barrier();
+        esimd_simd<float, kWG> partials = esimd::slm_block_load<float, kWG>(0);
+        const float total_sq = esimd::reduce<float>(partials, std::plus<>{});
+        const float inv_rms = 1.0f / esimd::sqrt(total_sq / static_cast<float>(cols) + eps);
+
+        for (int c = lid * kVL; c < cols; c += kWG * kVL) {
+            const int rem = cols - c;
+            esimd_simd<float, kVL> v = load_bf16_tail<kVL>(src + c, rem);
+            store_bf16_tail<kVL>(dst + c, esimd_simd<bf16, kVL>(v * inv_rms), rem);
+        }
+    }
+};
+
+// =========================================================================
+// 4. QKV / GateUp / QGate / QGKV Splits
+// =========================================================================
+// BiasMode: 0 = none, 1 = BF16 bias, 2 = F32 bias
+template <int BiasMode>
+struct EsimdSplitQkvBf16Kernel {
+    const bf16* qkv;
+    const void* bias;
+    bf16* q;
+    bf16* k;
+    bf16* v;
+    int seq_len;
+    int q_dim;
+    int kv_dim;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int s = static_cast<int>(it.get_global_id(0));
+        const int tid = static_cast<int>(it.get_global_id(1));
+        if (s >= seq_len) return;
+        const int q_chunks = (q_dim + kVL - 1) / kVL;
+        const int kv_chunks = (kv_dim + kVL - 1) / kVL;
+        const int total = q_dim + 2 * kv_dim;
+        const bf16* row = qkv + static_cast<size_t>(s) * total;
+
+        int src_off = 0;
+        bf16* dst = nullptr;
+        int rem = 0;
+        if (tid < q_chunks) {
+            const int c = tid * kVL;
+            src_off = c;
+            dst = q + static_cast<size_t>(s) * q_dim + c;
+            rem = q_dim - c;
+        } else if (tid < q_chunks + kv_chunks) {
+            const int c = (tid - q_chunks) * kVL;
+            src_off = q_dim + c;
+            dst = k + static_cast<size_t>(s) * kv_dim + c;
+            rem = kv_dim - c;
+        } else if (tid < q_chunks + 2 * kv_chunks) {
+            const int c = (tid - q_chunks - kv_chunks) * kVL;
+            src_off = q_dim + kv_dim + c;
+            dst = v + static_cast<size_t>(s) * kv_dim + c;
+            rem = kv_dim - c;
+        } else {
+            return;
+        }
+
+        if constexpr (BiasMode == 0) {
+            store_bf16_tail<kVL>(dst, load_bf16_tail<kVL>(row + src_off, rem), rem);
+        } else {
+            esimd_simd<float, kVL> val = load_bf16_tail<kVL>(row + src_off, rem);
+            esimd_simd<float, kVL> bv(0.0f);
+            if constexpr (BiasMode == 1) {
+                bv = load_bf16_tail<kVL>(static_cast<const bf16*>(bias) + src_off, rem);
+            } else {
+                const float* bp = static_cast<const float*>(bias) + src_off;
+                if (rem >= kVL) {
+                    bv = esimd::block_load<float, kVL>(bp);
+                } else {
+                    for (int i = 0; i < rem; ++i) bv[i] = bp[i];
+                }
+            }
+            store_bf16_tail<kVL>(dst, esimd_simd<bf16, kVL>(val + bv), rem);
+        }
+    }
+};
+
+struct EsimdSplitGateUpBf16Kernel {
+    const bf16* gate_up;
+    bf16* gate;
+    bf16* up;
+    int seq_len;
+    int ff_dim;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int s = static_cast<int>(it.get_global_id(0));
+        const int c = static_cast<int>(it.get_global_id(1)) * kVL;
+        if (s >= seq_len || c >= ff_dim) return;
+        const int rem = ff_dim - c;
+        const bf16* row = gate_up + static_cast<size_t>(s) * (2 * ff_dim);
+        store_bf16_tail<kVL>(gate + static_cast<size_t>(s) * ff_dim + c,
+                             load_bf16_tail<kVL>(row + c, rem), rem);
+        store_bf16_tail<kVL>(up + static_cast<size_t>(s) * ff_dim + c,
+                             load_bf16_tail<kVL>(row + ff_dim + c, rem), rem);
+    }
+};
+
+struct EsimdSplitQGateBf16Kernel {
+    const bf16* q_gate;
+    bf16* q;
+    bf16* gate;
+    int seq_len;
+    int num_heads;
+    int head_dim;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int sh = static_cast<int>(it.get_global_id(0));
+        const int d = static_cast<int>(it.get_global_id(1)) * kVL;
+        if (sh >= seq_len * num_heads || d >= head_dim) return;
+        const int rem = head_dim - d;
+        const bf16* src = q_gate + static_cast<size_t>(sh) * (2 * head_dim);
+        bf16* dq = q + static_cast<size_t>(sh) * head_dim + d;
+        bf16* dg = gate + static_cast<size_t>(sh) * head_dim + d;
+        store_bf16_tail<kVL>(dq, load_bf16_tail<kVL>(src + d, rem), rem);
+        store_bf16_tail<kVL>(dg, load_bf16_tail<kVL>(src + head_dim + d, rem), rem);
+    }
+};
+
+struct EsimdSplitQgkvBf16Kernel {
+    const bf16* src;
+    bf16* q;
+    bf16* gate;
+    bf16* k;
+    bf16* v;
+    int seq_len;
+    int num_heads;
+    int num_kv_heads;
+    int head_dim;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int s = static_cast<int>(it.get_global_id(0));
+        const int tid = static_cast<int>(it.get_global_id(1));
+        if (s >= seq_len) return;
+        const int chunks_per_head = (head_dim + kVL - 1) / kVL;
+        const int q_total_chunks = num_heads * chunks_per_head;
+        const int kv_total_chunks = num_kv_heads * chunks_per_head;
+        const size_t q_dim = static_cast<size_t>(num_heads) * head_dim;
+        const size_t kv_dim = static_cast<size_t>(num_kv_heads) * head_dim;
+        const size_t q_proj_dim = q_dim * 2;
+        const size_t total_row = q_proj_dim + 2 * kv_dim;
+        const bf16* row = src + static_cast<size_t>(s) * total_row;
+
+        if (tid < q_total_chunks) {
+            const int h = tid / chunks_per_head;
+            const int d = (tid % chunks_per_head) * kVL;
+            const int rem = head_dim - d;
+            const bf16* sq = row + static_cast<size_t>(h) * (2 * head_dim) + d;
+            const size_t dst_off = static_cast<size_t>(s) * q_dim + static_cast<size_t>(h) * head_dim + d;
+            store_bf16_tail<kVL>(q + dst_off, load_bf16_tail<kVL>(sq, rem), rem);
+            store_bf16_tail<kVL>(gate + dst_off, load_bf16_tail<kVL>(sq + head_dim, rem), rem);
+        } else if (tid < q_total_chunks + kv_total_chunks) {
+            const int kt = tid - q_total_chunks;
+            const int h = kt / chunks_per_head;
+            const int d = (kt % chunks_per_head) * kVL;
+            const int rem = head_dim - d;
+            const size_t kv_off = static_cast<size_t>(h) * head_dim + d;
+            const size_t dst_off = static_cast<size_t>(s) * kv_dim + kv_off;
+            store_bf16_tail<kVL>(k + dst_off, load_bf16_tail<kVL>(row + q_proj_dim + kv_off, rem), rem);
+            store_bf16_tail<kVL>(v + dst_off, load_bf16_tail<kVL>(row + q_proj_dim + kv_dim + kv_off, rem), rem);
+        }
+    }
+};
+
+// =========================================================================
+// 5. KV Cache Write (BF16 & Symmetric INT8)
+// =========================================================================
+struct EsimdCopyToKvCacheBf16Kernel {
+    const bf16* src;
+    bf16* cache;
+    int seq_len;
+    int start_pos;
+    int num_heads;
+    int head_dim;
+    int max_seq_len;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int sh = static_cast<int>(it.get_global_id(0));
+        const int d = static_cast<int>(it.get_global_id(1)) * kVL;
+        if (sh >= seq_len * num_heads || d >= head_dim) return;
+        const int s = sh / num_heads;
+        const int h = sh % num_heads;
+        const int rem = head_dim - d;
+        const bf16* sp = src + static_cast<size_t>(sh) * head_dim + d;
+        bf16* dp = cache + (static_cast<size_t>(h) * max_seq_len + (start_pos + s)) * head_dim + d;
+        store_bf16_tail<kVL>(dp, load_bf16_tail<kVL>(sp, rem), rem);
+    }
+};
+
+struct EsimdCopyToKvCacheInt8Kernel {
+    const bf16* src;
+    int8_t* cache_i8;
+    float* scale_f32;
+    int seq_len;
+    int start_pos;
+    int num_heads;
+    int head_dim;
+    int max_seq_len;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int sh = static_cast<int>(it.get_global_id(0));
+        if (sh >= seq_len * num_heads) return;
+        const int s = sh / num_heads;
+        const int h = sh % num_heads;
+        const bf16* sp = src + static_cast<size_t>(sh) * head_dim;
+
+        float amax = 0.0f;
+        for (int d = 0; d < head_dim; d += kVL) {
+            const int rem = head_dim - d;
+            esimd_simd<float, kVL> v = load_bf16_tail<kVL>(sp + d, rem);
+            esimd_simd<float, kVL> av = esimd::abs(v);
+            if (rem < kVL) {
+                esimd_simd<int, kVL> idx(0, 1);
+                av.merge(0.0f, idx >= rem);
+            }
+            const float m = esimd::hmax<float>(av);
+            if (m > amax) amax = m;
+        }
+        const float row_scale = amax / 127.0f;
+        const int pos = start_pos + s;
+        scale_f32[static_cast<size_t>(h) * max_seq_len + pos] = row_scale;
+
+        int8_t* dp = cache_i8 + (static_cast<size_t>(h) * max_seq_len + pos) * head_dim;
+        const bool positive_scale = (row_scale > 0.0f);
+
+        for (int d = 0; d < head_dim; d += kVL) {
+            const int rem = head_dim - d;
+            esimd_simd<int8_t, kVL> qv(int8_t(0));
+            if (positive_scale) {
+                esimd_simd<float, kVL> v = load_bf16_tail<kVL>(sp + d, rem);
+                // Exact division (v / row_scale) matches float_to_int8_kv bitwise.
+                esimd_simd<float, kVL> scaled = v / row_scale;
+                // Clamp to [-127, 127] and zero non-finite elements (matches float_to_int8_kv).
+                esimd_simd<float, kVL> clamped = esimd::min<float>(esimd::max<float>(scaled, -127.0f), 127.0f);
+                esimd_simd<float, kVL> rounded = esimd::rnde<float>(clamped);
+                rounded.merge(0.0f, !(esimd::abs(v) < 3.402823466e38f));
+                qv = esimd_simd<int8_t, kVL>(rounded);
+            }
+            if (rem >= kVL && ((reinterpret_cast<uintptr_t>(dp + d) & 3u) == 0)) {
+                esimd::block_store<int8_t, kVL>(dp + d, qv);
+            } else {
+                const int cnt = (rem < kVL) ? rem : kVL;
+                for (int i = 0; i < cnt; ++i) dp[d + i] = qv[i];
+            }
+        }
+    }
+};
+
+// =========================================================================
+// 6. Multi-Row Argmax & Greedy Stats (2-Pass ESIMD, Zero-Spill)
+// =========================================================================
+struct EsimdArgmaxRowsPass1Kernel {
+    static constexpr int kGroups = 64;
+    const bf16* logits;
+    float* partial_vals;
+    int32_t* partial_ids;
+    int rows;
+    int vocab_size;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int gid = static_cast<int>(it.get_global_id(0));
+        const int row = gid / kGroups;
+        const int grp = gid % kGroups;
+        if (row >= rows) return;
+
+        const bf16* row_ptr = logits + static_cast<size_t>(row) * vocab_size;
+        esimd_simd<float, kVL> best_v(-std::numeric_limits<float>::infinity());
+        esimd_simd<int32_t, kVL> best_i(std::numeric_limits<int32_t>::max());
+        const esimd_simd<int32_t, kVL> lane_offsets(0, 1);
+
+        for (int base = grp * kVL; base < vocab_size; base += kGroups * kVL) {
+            const int rem = vocab_size - base;
+            esimd_simd<bf16, kVL> raw = load_bf16_tail<kVL>(row_ptr + base, rem);
+            esimd_simd<uint16_t, kVL> bits = raw.template bit_cast_view<uint16_t>();
+            esimd_simd<float, kVL> vals = raw;
+            esimd_simd<int32_t, kVL> ids = lane_offsets + base;
+            // Ignore NaNs ((bits & 0x7fff) > 0x7f80) and out-of-bounds tail lanes.
+            auto valid = ((bits & uint16_t(0x7fffu)) <= uint16_t(0x7f80u)) & (lane_offsets < rem);
+            auto better = valid & ((vals > best_v) | ((vals == best_v) & (ids < best_i)));
+            best_v.merge(vals, better);
+            best_i.merge(ids, better);
+        }
+
+        float b_val = -std::numeric_limits<float>::infinity();
+        int32_t b_id = std::numeric_limits<int32_t>::max();
+        for (int i = 0; i < kVL; ++i) {
+            const float v = best_v[i];
+            const int32_t id = best_i[i];
+            if (id != std::numeric_limits<int32_t>::max() &&
+                (v > b_val || (v == b_val && id < b_id))) {
+                b_val = v;
+                b_id = id;
+            }
+        }
+        partial_vals[gid] = b_val;
+        partial_ids[gid] = b_id;
+    }
+};
+
+struct EsimdArgmaxRowsPass2Kernel {
+    static constexpr int kGroups = 64;
+    const float* partial_vals;
+    const int32_t* partial_ids;
+    int32_t* out_ids;
+    int rows;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int row = static_cast<int>(it.get_global_id(0));
+        if (row >= rows) return;
+        const int off = row * kGroups;
+        float b_val = -std::numeric_limits<float>::infinity();
+        int32_t b_id = std::numeric_limits<int32_t>::max();
+        for (int g = 0; g < kGroups; ++g) {
+            const float v = partial_vals[off + g];
+            const int32_t id = partial_ids[off + g];
+            if (id != std::numeric_limits<int32_t>::max() &&
+                (v > b_val || (v == b_val && id < b_id))) {
+                b_val = v;
+                b_id = id;
+            }
+        }
+        out_ids[row] = (b_id == std::numeric_limits<int32_t>::max()) ? 0 : b_id;
+    }
+};
+
+struct EsimdGreedyStatsPass1Kernel {
+    static constexpr int kGroups = kGreedyStatsGroups;
+    const bf16* logits;
+    GreedyStatsResult* partials;
+    int rows;
+    int vocab_size;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int kVL = 32;
+        const int gid = static_cast<int>(it.get_global_id(0));
+        const int row = gid / kGroups;
+        const int grp = gid % kGroups;
+        if (row >= rows) return;
+
+        const bf16* row_ptr = logits + static_cast<size_t>(row) * vocab_size;
+        constexpr float kNegMax = -3.402823466e38f;
+        esimd_simd<float, kVL> best_v(kNegMax);
+        esimd_simd<float, kVL> sec_v(kNegMax);
+        esimd_simd<int32_t, kVL> best_i(std::numeric_limits<int32_t>::max());
+        esimd_simd<uint32_t, kVL> bad_mask(0u);
+        const esimd_simd<int32_t, kVL> lane_offsets(0, 1);
+
+        for (int base = grp * kVL; base < vocab_size; base += kGroups * kVL) {
+            const int rem = vocab_size - base;
+            esimd_simd<bf16, kVL> raw = load_bf16_tail<kVL>(row_ptr + base, rem);
+            esimd_simd<uint16_t, kVL> bits = raw.template bit_cast_view<uint16_t>();
+            esimd_simd<float, kVL> vals = raw;
+            esimd_simd<int32_t, kVL> ids = lane_offsets + base;
+
+            auto in_bounds = (lane_offsets < rem);
+            auto invalid = in_bounds & ((bits & uint16_t(0x7f80u)) == uint16_t(0x7f80u));
+            bad_mask.merge(uint32_t(1u), invalid);
+            auto valid = in_bounds & ((bits & uint16_t(0x7f80u)) != uint16_t(0x7f80u));
+
+            auto is_new_best = valid & ((vals > best_v) | ((vals == best_v) & (ids < best_i)));
+            auto is_new_sec = valid & (!is_new_best) & (vals > sec_v);
+            sec_v.merge(best_v, is_new_best);
+            best_v.merge(vals, is_new_best);
+            best_i.merge(ids, is_new_best);
+            sec_v.merge(vals, is_new_sec);
+        }
+
+        float b_val = kNegMax;
+        float s_val = kNegMax;
+        int32_t b_id = std::numeric_limits<int32_t>::max();
+        uint32_t any_bad = (esimd::hmax<uint32_t>(bad_mask) != 0u) ? 1u : 0u;
+        for (int i = 0; i < kVL; ++i) {
+            const float ov = best_v[i];
+            const float os = sec_v[i];
+            const int32_t oi = best_i[i];
+            if (oi != std::numeric_limits<int32_t>::max()) {
+                if (ov > b_val || (ov == b_val && oi < b_id)) {
+                    s_val = (b_val > os) ? b_val : os;
+                    b_val = ov;
+                    b_id = oi;
+                } else if (ov > s_val) {
+                    s_val = ov;
+                }
+            }
+        }
+        partials[gid] = GreedyStatsResult{
+            b_val, b_id, any_bad, sycl::bit_cast<uint32_t>(s_val)};
+    }
+};
+
+struct EsimdGreedyStatsPass2Kernel {
+    static constexpr int kGroups = kGreedyStatsGroups;
+    const GreedyStatsResult* partials;
+    GreedyStatsResult* result;
+    int rows;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int row = static_cast<int>(it.get_global_id(0));
+        if (row >= rows) return;
+        const int off = row * kGroups;
+        constexpr float kNegMax = -3.402823466e38f;
+        float b_val = kNegMax;
+        float s_val = kNegMax;
+        int32_t b_id = std::numeric_limits<int32_t>::max();
+        uint32_t bad = 0u;
+        for (int g = 0; g < kGroups; ++g) {
+            const GreedyStatsResult p = partials[off + g];
+            bad |= p.nonfinite;
+            const float ov = p.value;
+            const float os = sycl::bit_cast<float>(p.margin_bits);
+            const int32_t oi = p.index;
+            if (oi != std::numeric_limits<int32_t>::max()) {
+                if (ov > b_val || (ov == b_val && oi < b_id)) {
+                    s_val = (b_val > os) ? b_val : os;
+                    b_val = ov;
+                    b_id = oi;
+                } else if (ov > s_val) {
+                    s_val = ov;
+                }
+            }
+        }
+        const float margin = (s_val > -1.0e30f) ? (b_val - s_val) : 100.0f;
+        result[row] = GreedyStatsResult{
+            b_val, b_id, bad, sycl::bit_cast<uint32_t>(margin)};
+    }
+};
+
+// =========================================================================
+// 7. Vectorized NF4 -> BF16 Dequantization (Row-Slice, Optional Transpose)
+// =========================================================================
+template <bool Bf16Absmax, bool TransposeOut, bool CustomQmap>
+struct EsimdDequantNf4Bf16Kernel {
+    const uint8_t* packed_w;
+    const void* absmax;
+    const float* quant_map;
+    bf16* out_bf16;
+    int row_offset;
+    int num_rows;
+    int in_features;
+    int blocksize;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        // Each thread decodes 16 packed bytes (= 32 weights) for 1 output row.
+        constexpr int kBytes = 16;
+        constexpr int kElems = kBytes * 2; // 32
+        const int r = static_cast<int>(it.get_global_id(0));
+        const int b0 = static_cast<int>(it.get_global_id(1)) * kBytes;
+        const int half_k = in_features / 2;
+        if (r >= num_rows || b0 >= half_k) return;
+
+        const int global_row = row_offset + r;
+        const uint8_t* w_row = packed_w + static_cast<size_t>(global_row) * half_k + b0;
+        const int rem_bytes = (half_k - b0) < kBytes ? (half_k - b0) : kBytes;
+
+        esimd_simd<float, 16> lut;
+        if constexpr (CustomQmap) {
+            lut = esimd::block_load<float, 16>(quant_map);
+        } else {
+            for (int i = 0; i < 16; ++i) lut[i] = kNf4StandardLut[i];
+        }
+
+        esimd_simd<uint8_t, kBytes> raw(0);
+        if (rem_bytes == kBytes && ((reinterpret_cast<uintptr_t>(w_row) & 3u) == 0)) {
+            raw = esimd::block_load<uint8_t, kBytes>(w_row);
+        } else {
+            for (int i = 0; i < rem_bytes; ++i) raw[i] = w_row[i];
+        }
+
+        esimd_simd<uint32_t, kBytes> hi_idx = esimd_simd<uint32_t, kBytes>(raw >> uint8_t(4));
+        esimd_simd<uint32_t, kBytes> lo_idx = esimd_simd<uint32_t, kBytes>(raw & uint8_t(0x0Fu));
+
+        // Load scales using flat bitsandbytes indexing (flat / blocksize), which also handles
+        // non-divisible shapes such as K=4304, blocksize=64.
+        const int k0 = b0 * 2;
+        const int64_t flat0 = static_cast<int64_t>(global_row) * in_features + k0;
+        esimd_simd<float, kBytes> sc_hi(0.0f);
+        esimd_simd<float, kBytes> sc_lo(0.0f);
+        if (blocksize >= kElems && (flat0 % blocksize) == 0) {
+            float sc = 0.0f;
+            const size_t s_off = static_cast<size_t>(flat0 / blocksize);
+            if constexpr (Bf16Absmax) {
+                sc = static_cast<float>(static_cast<const bf16*>(absmax)[s_off]);
+            } else {
+                sc = static_cast<const float*>(absmax)[s_off];
+            }
+            sc_hi = sc;
+            sc_lo = sc;
+        } else {
+            for (int i = 0; i < rem_bytes; ++i) {
+                const int64_t f_e = flat0 + 2 * i;
+                const size_t blk_e = static_cast<size_t>(f_e / blocksize);
+                const size_t blk_o = static_cast<size_t>((f_e + 1) / blocksize);
+                if constexpr (Bf16Absmax) {
+                    const auto* sp = static_cast<const bf16*>(absmax);
+                    sc_hi[i] = static_cast<float>(sp[blk_e]);
+                    sc_lo[i] = static_cast<float>(sp[blk_o]);
+                } else {
+                    const auto* sp = static_cast<const float*>(absmax);
+                    sc_hi[i] = sp[blk_e];
+                    sc_lo[i] = sp[blk_o];
+                }
+            }
+        }
+
+        esimd_simd<float, kBytes> v_hi;
+        esimd_simd<float, kBytes> v_lo;
+        for (int i = 0; i < kBytes; ++i) {
+            v_hi[i] = lut[hi_idx[i]] * sc_hi[i];
+            v_lo[i] = lut[lo_idx[i]] * sc_lo[i];
+        }
+
+        if constexpr (!TransposeOut) {
+            esimd_simd<bf16, kElems> out_v;
+            out_v.template select<kBytes, 2>(0) = esimd_simd<bf16, kBytes>(v_hi);
+            out_v.template select<kBytes, 2>(1) = esimd_simd<bf16, kBytes>(v_lo);
+            bf16* dst = out_bf16 + static_cast<size_t>(r) * in_features + k0;
+            store_bf16_tail<kElems>(dst, out_v, rem_bytes * 2);
+        } else {
+            // Transpose write: out[k * num_rows + r]
+            esimd_simd<bf16, kBytes> bhi(v_hi);
+            esimd_simd<bf16, kBytes> blo(v_lo);
+            for (int i = 0; i < rem_bytes; ++i) {
+                out_bf16[static_cast<size_t>(k0 + 2 * i) * num_rows + r] = bhi[i];
+                out_bf16[static_cast<size_t>(k0 + 2 * i + 1) * num_rows + r] = blo[i];
+            }
+        }
+    }
+};
+
+// Coalesced 8x8 tile-transposing NF4->BF16 dequant kernel for TransposeOut=true
+// when num_rows % 8 == 0, in_features % 8 == 0, and blocksize >= 8 (8x8 register transpose -> coalesced block_store<bf16, 8>).
+template <bool Bf16Absmax, bool CustomQmap>
+struct EsimdDequantNf4Bf16Transpose8x8Kernel {
+    const uint8_t* packed_w;
+    const void* absmax;
+    const float* quant_map;
+    bf16* out_bf16;
+    int row_offset;
+    int num_rows;
+    int in_features;
+    int blocksize;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int r0 = static_cast<int>(it.get_global_id(0)) * 8;
+        const int k0 = static_cast<int>(it.get_global_id(1)) * 8;
+        if (r0 + 8 > num_rows || k0 + 8 > in_features) return;
+
+        const int half_k = in_features / 2;
+        const int b0 = k0 / 2;
+        const int num_blocks = in_features / blocksize;
+        const int blk = k0 / blocksize;
+
+        esimd_simd<float, 16> lut;
+        if constexpr (CustomQmap) {
+            lut = esimd::block_load<float, 16>(quant_map);
+        } else {
+            for (int i = 0; i < 16; ++i) lut[i] = kNf4StandardLut[i];
+        }
+
+        // 8 output rows (k = k0..k0+7), each holds 8 values across r = r0..r0+7
+        esimd_simd<bf16, 8> out_k0, out_k1, out_k2, out_k3, out_k4, out_k5, out_k6, out_k7;
+
+        for (int dr = 0; dr < 8; ++dr) {
+            const int gr = row_offset + r0 + dr;
+            const uint8_t* wp = packed_w + static_cast<size_t>(gr) * half_k + b0;
+            const uint8_t b_0 = wp[0];
+            const uint8_t b_1 = wp[1];
+            const uint8_t b_2 = wp[2];
+            const uint8_t b_3 = wp[3];
+            float sc = 0.0f;
+            const size_t s_off = static_cast<size_t>(gr) * num_blocks + blk;
+            if constexpr (Bf16Absmax) {
+                sc = static_cast<float>(static_cast<const bf16*>(absmax)[s_off]);
+            } else {
+                sc = static_cast<const float*>(absmax)[s_off];
+            }
+            out_k0[dr] = bf16(lut[b_0 >> 4] * sc);
+            out_k1[dr] = bf16(lut[b_0 & 0x0Fu] * sc);
+            out_k2[dr] = bf16(lut[b_1 >> 4] * sc);
+            out_k3[dr] = bf16(lut[b_1 & 0x0Fu] * sc);
+            out_k4[dr] = bf16(lut[b_2 >> 4] * sc);
+            out_k5[dr] = bf16(lut[b_2 & 0x0Fu] * sc);
+            out_k6[dr] = bf16(lut[b_3 >> 4] * sc);
+            out_k7[dr] = bf16(lut[b_3 & 0x0Fu] * sc);
+        }
+
+        const size_t nr = static_cast<size_t>(num_rows);
+        esimd::block_store<bf16, 8>(out_bf16 + static_cast<size_t>(k0 + 0) * nr + r0, out_k0);
+        esimd::block_store<bf16, 8>(out_bf16 + static_cast<size_t>(k0 + 1) * nr + r0, out_k1);
+        esimd::block_store<bf16, 8>(out_bf16 + static_cast<size_t>(k0 + 2) * nr + r0, out_k2);
+        esimd::block_store<bf16, 8>(out_bf16 + static_cast<size_t>(k0 + 3) * nr + r0, out_k3);
+        esimd::block_store<bf16, 8>(out_bf16 + static_cast<size_t>(k0 + 4) * nr + r0, out_k4);
+        esimd::block_store<bf16, 8>(out_bf16 + static_cast<size_t>(k0 + 5) * nr + r0, out_k5);
+        esimd::block_store<bf16, 8>(out_bf16 + static_cast<size_t>(k0 + 6) * nr + r0, out_k6);
+        esimd::block_store<bf16, 8>(out_bf16 + static_cast<size_t>(k0 + 7) * nr + r0, out_k7);
+    }
+};
+
+} // namespace
+
+// =========================================================================
+// Public API Implementations
+// =========================================================================
+
+void embedding_lookup_bf16(Context& ctx, const TensorView& table,
+                           const int32_t* token_ids, const TensorView& out,
+                           int seq_len, int hidden_size) {
+    if (seq_len <= 0 || hidden_size <= 0) return;
+    if (!table.valid() || !out.valid() || !token_ids ||
+        table.dtype != DType::BF16 || out.dtype != DType::BF16) {
+        throw AurexException("embedding_lookup_bf16: invalid BF16 table/out or null token_ids");
+    }
+    const size_t chunks = static_cast<size_t>((hidden_size + 31) / 32);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(seq_len), chunks),
+                          sycl::range<2>(1, 1)),
+        EsimdEmbeddingLookupBf16Kernel{
+            table.ptr<bf16>(), token_ids, out.ptr<bf16>(), seq_len, hidden_size});
+}
+
+void swiglu_bf16(Context& ctx, const TensorView& gate, const TensorView& up,
+                 const TensorView& out) {
+    const int64_t n = out.numel();
+    if (n <= 0) return;
+    if (!gate.valid() || !up.valid() || !out.valid() ||
+        gate.dtype != DType::BF16 || up.dtype != DType::BF16 || out.dtype != DType::BF16) {
+        throw AurexException("swiglu_bf16: requires valid BF16 tensors");
+    }
+    const size_t threads = static_cast<size_t>((n + 31) / 32);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(threads), sycl::range<1>(1)),
+        EsimdGatedMulBf16Kernel<false>{gate.ptr<bf16>(), up.ptr<bf16>(), out.ptr<bf16>(), n});
+}
+
+void fused_gate_up_swiglu_bf16(Context& ctx, const TensorView& gate_up,
+                               const TensorView& out) {
+    if (!gate_up.valid() || !out.valid() ||
+        gate_up.dtype != DType::BF16 || out.dtype != DType::BF16 || out.ndim < 2) {
+        throw AurexException("fused_gate_up_swiglu_bf16: requires valid 2D BF16 tensors");
+    }
+    const int rows = static_cast<int>(out.shape[0]);
+    const int ff_dim = static_cast<int>(out.shape[1]);
+    if (rows <= 0 || ff_dim <= 0) return;
+    const size_t chunks = static_cast<size_t>((ff_dim + 31) / 32);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), chunks),
+                          sycl::range<2>(1, 1)),
+        EsimdFusedGateUpMulBf16Kernel<false>{gate_up.ptr<bf16>(), out.ptr<bf16>(), rows, ff_dim});
+}
+
+void gelu_tanh_gate_mul_bf16(Context& ctx, const TensorView& gate,
+                             const TensorView& up, const TensorView& out) {
+    const int64_t n = out.numel();
+    if (n <= 0) return;
+    if (!gate.valid() || !up.valid() || !out.valid() ||
+        gate.dtype != DType::BF16 || up.dtype != DType::BF16 || out.dtype != DType::BF16) {
+        throw AurexException("gelu_tanh_gate_mul_bf16: requires valid BF16 tensors");
+    }
+    const size_t threads = static_cast<size_t>((n + 31) / 32);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(threads), sycl::range<1>(1)),
+        EsimdGatedMulBf16Kernel<true>{gate.ptr<bf16>(), up.ptr<bf16>(), out.ptr<bf16>(), n});
+}
+
+void gelu_tanh_gate_up_mul_bf16(Context& ctx, const TensorView& gate_up,
+                                const TensorView& out) {
+    if (!gate_up.valid() || !out.valid() ||
+        gate_up.dtype != DType::BF16 || out.dtype != DType::BF16 || out.ndim < 2) {
+        throw AurexException("gelu_tanh_gate_up_mul_bf16: requires valid 2D BF16 tensors");
+    }
+    const int rows = static_cast<int>(out.shape[0]);
+    const int inter_dim = static_cast<int>(out.shape[1]);
+    if (rows <= 0 || inter_dim <= 0) return;
+    const size_t chunks = static_cast<size_t>((inter_dim + 31) / 32);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(rows), chunks),
+                          sycl::range<2>(1, 1)),
+        EsimdFusedGateUpMulBf16Kernel<true>{gate_up.ptr<bf16>(), out.ptr<bf16>(), rows, inter_dim});
+}
+
+void head_rms_norm_bf16(Context& ctx, const TensorView& x,
+                        const TensorView& weight, float eps,
+                        int total_heads, int head_dim) {
+    if (total_heads <= 0 || head_dim <= 0) return;
+    if (!x.valid() || !weight.valid() || x.dtype != DType::BF16 ||
+        (weight.dtype != DType::BF16 && weight.dtype != DType::F32)) {
+        throw AurexException("head_rms_norm_bf16: invalid x or weight dtype");
+    }
+    const sycl::nd_range<1> ndr(sycl::range<1>(static_cast<size_t>(total_heads)),
+                                sycl::range<1>(1));
+    if (weight.dtype == DType::F32) {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdHeadRmsNormBf16Kernel<true>{
+                     x.ptr<bf16>(), weight.data, eps, total_heads, head_dim});
+    } else {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdHeadRmsNormBf16Kernel<false>{
+                     x.ptr<bf16>(), weight.data, eps, total_heads, head_dim});
+    }
+}
+
+void rms_norm_unweighted_bf16(Context& ctx, const TensorView& x,
+                              const TensorView& out, float eps) {
+    if (!x.valid() || !out.valid() || x.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        x.ndim < 2) {
+        throw AurexException("rms_norm_unweighted_bf16: requires valid 2D BF16 x/out");
+    }
+    const int rows = static_cast<int>(x.shape[0]);
+    const int cols = static_cast<int>(x.shape[1]);
+    if (rows <= 0 || cols <= 0) return;
+    constexpr int kWG = EsimdRmsNormUnweightedBf16Kernel::kWG;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWG),
+                          sycl::range<1>(kWG)),
+        EsimdRmsNormUnweightedBf16Kernel{x.ptr<bf16>(), out.ptr<bf16>(), eps, rows, cols});
+}
+
+void split_qkv_bf16(Context& ctx, const TensorView& qkv,
+                    const TensorView& q, const TensorView& k, const TensorView& v,
+                    int seq_len, int q_dim, int kv_dim,
+                    const TensorView* bias) {
+    if (seq_len <= 0 || q_dim <= 0 || kv_dim <= 0) return;
+    const size_t total_chunks = static_cast<size_t>((q_dim + 31) / 32 + 2 * ((kv_dim + 31) / 32));
+    const sycl::nd_range<2> ndr(
+        sycl::range<2>(static_cast<size_t>(seq_len), total_chunks),
+        sycl::range<2>(1, 1));
+    if (!bias || !bias->valid()) {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdSplitQkvBf16Kernel<0>{
+                     qkv.ptr<bf16>(), nullptr, q.ptr<bf16>(), k.ptr<bf16>(), v.ptr<bf16>(),
+                     seq_len, q_dim, kv_dim});
+    } else if (bias->dtype == DType::F32) {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdSplitQkvBf16Kernel<2>{
+                     qkv.ptr<bf16>(), bias->data, q.ptr<bf16>(), k.ptr<bf16>(), v.ptr<bf16>(),
+                     seq_len, q_dim, kv_dim});
+    } else {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdSplitQkvBf16Kernel<1>{
+                     qkv.ptr<bf16>(), bias->data, q.ptr<bf16>(), k.ptr<bf16>(), v.ptr<bf16>(),
+                     seq_len, q_dim, kv_dim});
+    }
+}
+
+void split_gate_up_bf16(Context& ctx, const TensorView& gate_up,
+                        const TensorView& gate, const TensorView& up,
+                        int seq_len, int ff_dim) {
+    if (seq_len <= 0 || ff_dim <= 0) return;
+    const size_t chunks = static_cast<size_t>((ff_dim + 31) / 32);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(seq_len), chunks),
+                          sycl::range<2>(1, 1)),
+        EsimdSplitGateUpBf16Kernel{
+            gate_up.ptr<bf16>(), gate.ptr<bf16>(), up.ptr<bf16>(), seq_len, ff_dim});
+}
+
+void split_q_gate_bf16(Context& ctx, const TensorView& q_gate,
+                       const TensorView& q, const TensorView& gate,
+                       int seq_len, int num_heads, int head_dim) {
+    if (seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return;
+    const size_t chunks = static_cast<size_t>((head_dim + 31) / 32);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<2>(
+            sycl::range<2>(static_cast<size_t>(seq_len) * num_heads, chunks),
+            sycl::range<2>(1, 1)),
+        EsimdSplitQGateBf16Kernel{
+            q_gate.ptr<bf16>(), q.ptr<bf16>(), gate.ptr<bf16>(),
+            seq_len, num_heads, head_dim});
+}
+
+void split_qgkv_bf16(Context& ctx, const TensorView& src,
+                     const TensorView& q, const TensorView& gate,
+                     const TensorView& k, const TensorView& v,
+                     int seq_len, int num_heads, int num_kv_heads, int head_dim) {
+    if (seq_len <= 0 || num_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0) return;
+    const size_t chunks_per_head = static_cast<size_t>((head_dim + 31) / 32);
+    const size_t total_chunks = static_cast<size_t>(num_heads + num_kv_heads) * chunks_per_head;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(seq_len), total_chunks),
+                          sycl::range<2>(1, 1)),
+        EsimdSplitQgkvBf16Kernel{
+            src.ptr<bf16>(), q.ptr<bf16>(), gate.ptr<bf16>(),
+            k.ptr<bf16>(), v.ptr<bf16>(), seq_len, num_heads, num_kv_heads, head_dim});
+}
+
+void copy_to_kv_cache_bf16(Context& ctx, const TensorView& src,
+                           const TensorView& cache, int seq_len, int start_pos,
+                           int num_heads, int head_dim, int max_seq_len) {
+    if (seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return;
+    const size_t chunks = static_cast<size_t>((head_dim + 31) / 32);
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<2>(
+            sycl::range<2>(static_cast<size_t>(seq_len) * num_heads, chunks),
+            sycl::range<2>(1, 1)),
+        EsimdCopyToKvCacheBf16Kernel{
+            src.ptr<bf16>(), cache.ptr<bf16>(), seq_len, start_pos,
+            num_heads, head_dim, max_seq_len});
+}
+
+void copy_to_kv_cache_int8(Context& ctx, const TensorView& src,
+                           const TensorView& cache_i8, float* scale_f32,
+                           int seq_len, int start_pos, int num_heads,
+                           int head_dim, int max_seq_len) {
+    if (seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return;
+    if (!scale_f32) {
+        throw AurexException("copy_to_kv_cache_int8: null scale_f32");
+    }
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(seq_len) * num_heads),
+                          sycl::range<1>(1)),
+        EsimdCopyToKvCacheInt8Kernel{
+            src.ptr<bf16>(), cache_i8.ptr<int8_t>(), scale_f32,
+            seq_len, start_pos, num_heads, head_dim, max_seq_len});
+}
+
+void argmax_rows_bf16(Context& ctx, const TensorView& logits,
+                      int32_t* out_ids, int rows, int vocab_size) {
+    if (rows <= 0 || vocab_size <= 0 || !out_ids) return;
+    if (rows == 1) {
+        const auto lv = TensorView::make_1d(logits.data, vocab_size, DType::BF16);
+        const auto ov = TensorView::make_1d(out_ids, 1, DType::I32);
+        argmax_bf16(ctx, lv, ov);
+        return;
+    }
+    constexpr int kGroups = EsimdArgmaxRowsPass1Kernel::kGroups;
+    const size_t count = static_cast<size_t>(rows) * kGroups;
+    const size_t vals_bytes = ((count * sizeof(float) + 63u) / 64u) * 64u;
+    const size_t ids_bytes = count * sizeof(int32_t);
+    uint8_t* scratch = static_cast<uint8_t*>(ctx.scratch_buffer(vals_bytes + ids_bytes));
+    float* p_vals = reinterpret_cast<float*>(scratch);
+    int32_t* p_ids = reinterpret_cast<int32_t*>(scratch + vals_bytes);
+
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(count), sycl::range<1>(1)),
+        EsimdArgmaxRowsPass1Kernel{
+            logits.ptr<bf16>(), p_vals, p_ids, rows, vocab_size});
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows)), sycl::range<1>(1)),
+        EsimdArgmaxRowsPass2Kernel{p_vals, p_ids, out_ids, rows});
+}
+
+sycl::event greedy_stats_bf16(Context& ctx, const bf16* logits, int vocab_size,
+                              GreedyStatsResult* partials, GreedyStatsResult* result,
+                              int rows) {
+    if (vocab_size <= 0 || rows < 1 || !logits || !partials || !result) {
+        throw AurexException("greedy_stats_bf16: invalid args");
+    }
+    constexpr int kGroups = kGreedyStatsGroups;
+    ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kGroups),
+                          sycl::range<1>(1)),
+        EsimdGreedyStatsPass1Kernel{logits, partials, rows, vocab_size});
+    return ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows)), sycl::range<1>(1)),
+        EsimdGreedyStatsPass2Kernel{partials, result, rows});
+}
+
+void dequant_nf4_bf16(Context& ctx, const uint8_t* packed_w,
+                      const void* absmax, DType absmax_dtype,
+                      bf16* out_bf16, int row_offset, int num_rows,
+                      int in_features, int blocksize, bool transpose_out,
+                      const float* quant_map) {
+    if (num_rows <= 0 || in_features <= 0) return;
+    if (!packed_w || !absmax || !out_bf16 || (in_features & 1) != 0 ||
+        blocksize <= 0 ||
+        (absmax_dtype != DType::F32 && absmax_dtype != DType::BF16)) {
+        throw AurexException("dequant_nf4_bf16: invalid shape or dtype");
+    }
+    const bool bf16_s = (absmax_dtype == DType::BF16);
+    const bool custom_q = (quant_map != nullptr);
+
+    if (transpose_out && (num_rows % 8) == 0 && (in_features % 8) == 0 &&
+        blocksize >= 8 && (blocksize % 8) == 0 && (in_features % blocksize) == 0) {
+        const sycl::nd_range<2> ndr(
+            sycl::range<2>(static_cast<size_t>(num_rows / 8),
+                           static_cast<size_t>(in_features / 8)),
+            sycl::range<2>(1, 1));
+        if (bf16_s) {
+            if (custom_q) {
+                ctx.sycl_queue().parallel_for(
+                    ndr, EsimdDequantNf4Bf16Transpose8x8Kernel<true, true>{
+                             packed_w, absmax, quant_map, out_bf16,
+                             row_offset, num_rows, in_features, blocksize});
+            } else {
+                ctx.sycl_queue().parallel_for(
+                    ndr, EsimdDequantNf4Bf16Transpose8x8Kernel<true, false>{
+                             packed_w, absmax, nullptr, out_bf16,
+                             row_offset, num_rows, in_features, blocksize});
+            }
+        } else {
+            if (custom_q) {
+                ctx.sycl_queue().parallel_for(
+                    ndr, EsimdDequantNf4Bf16Transpose8x8Kernel<false, true>{
+                             packed_w, absmax, quant_map, out_bf16,
+                             row_offset, num_rows, in_features, blocksize});
+            } else {
+                ctx.sycl_queue().parallel_for(
+                    ndr, EsimdDequantNf4Bf16Transpose8x8Kernel<false, false>{
+                             packed_w, absmax, nullptr, out_bf16,
+                             row_offset, num_rows, in_features, blocksize});
+            }
+        }
+        return;
+    }
+
+    const size_t half_k = static_cast<size_t>(in_features / 2);
+    const size_t byte_chunks = (half_k + 15u) / 16u;
+    const sycl::nd_range<2> ndr(
+        sycl::range<2>(static_cast<size_t>(num_rows), byte_chunks),
+        sycl::range<2>(1, 1));
+    auto launch = [&](auto b_tag, auto t_tag, auto c_tag) {
+        constexpr bool B = decltype(b_tag)::value;
+        constexpr bool T = decltype(t_tag)::value;
+        constexpr bool C = decltype(c_tag)::value;
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdDequantNf4Bf16Kernel<B, T, C>{
+                     packed_w, absmax, quant_map, out_bf16,
+                     row_offset, num_rows, in_features, blocksize});
+    };
+    if (bf16_s) {
+        if (transpose_out) {
+            if (custom_q) launch(std::true_type{}, std::true_type{}, std::true_type{});
+            else          launch(std::true_type{}, std::true_type{}, std::false_type{});
+        } else {
+            if (custom_q) launch(std::true_type{}, std::false_type{}, std::true_type{});
+            else          launch(std::true_type{}, std::false_type{}, std::false_type{});
+        }
+    } else {
+        if (transpose_out) {
+            if (custom_q) launch(std::false_type{}, std::true_type{}, std::true_type{});
+            else          launch(std::false_type{}, std::true_type{}, std::false_type{});
+        } else {
+            if (custom_q) launch(std::false_type{}, std::false_type{}, std::true_type{});
+            else          launch(std::false_type{}, std::false_type{}, std::false_type{});
+        }
+    }
+}
+
+} // namespace aurex

@@ -1361,6 +1361,514 @@ void test_moe_front_router_accum_esimd(Context& ctx) {
 
 } // namespace
 
+void test_phase2_llm_ext_ops(Context& ctx) {
+    std::printf("\n=== [Test] Phase 2 LLM Ext ESIMD Ops + SDPA BSHD + Resample F16 + GDN Rows ===\n");
+    std::mt19937 rng(20261202);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    // 1. embedding_lookup_bf16
+    {
+        const int vocab = 64, hidden = 135, seq = 5;
+        std::vector<bf16> hTable(vocab * hidden);
+        for (auto& v : hTable) v = bf16(dist(rng));
+        std::vector<int32_t> hIds = {3, 0, 63, 17, 42};
+        auto* dTable = static_cast<bf16*>(arena.allocate(hTable.size() * 2));
+        auto* dIds = static_cast<int32_t*>(arena.allocate(hIds.size() * 4));
+        auto* dOut = static_cast<bf16*>(arena.allocate(seq * hidden * 2));
+        ctx.copy_sync(dTable, hTable.data(), hTable.size() * 2);
+        ctx.copy_sync(dIds, hIds.data(), hIds.size() * 4);
+        embedding_lookup_bf16(ctx, TensorView::make_2d(dTable, vocab, hidden, DType::BF16),
+                              dIds, TensorView::make_2d(dOut, seq, hidden, DType::BF16), seq, hidden);
+        ctx.sync_compute();
+        std::vector<bf16> got(seq * hidden);
+        ctx.copy_sync(got.data(), dOut, got.size() * 2);
+        for (int s = 0; s < seq; ++s) {
+            for (int c = 0; c < hidden; ++c) {
+                if (got[s * hidden + c] != hTable[hIds[s] * hidden + c]) {
+                    throw std::runtime_error("embedding_lookup_bf16 mismatch");
+                }
+            }
+        }
+        std::printf("  [PASS] embedding_lookup_bf16 (seq=%d, hidden=%d)\n", seq, hidden);
+    }
+
+    // 2. swiglu / fused_gate_up_swiglu / gelu_tanh_gate_mul / gelu_tanh_gate_up_mul
+    {
+        const int rows = 4, dim = 141;
+        std::vector<bf16> hG(rows * dim), hU(rows * dim), hGU(rows * 2 * dim);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < dim; ++c) {
+                bf16 g(dist(rng)), u(dist(rng));
+                hG[r * dim + c] = g;
+                hU[r * dim + c] = u;
+                hGU[r * 2 * dim + c] = g;
+                hGU[r * 2 * dim + dim + c] = u;
+            }
+        }
+        auto* dG = static_cast<bf16*>(arena.allocate(hG.size() * 2));
+        auto* dU = static_cast<bf16*>(arena.allocate(hU.size() * 2));
+        auto* dGU = static_cast<bf16*>(arena.allocate(hGU.size() * 2));
+        auto* dO1 = static_cast<bf16*>(arena.allocate(hG.size() * 2));
+        auto* dO2 = static_cast<bf16*>(arena.allocate(hG.size() * 2));
+        ctx.copy_sync(dG, hG.data(), hG.size() * 2);
+        ctx.copy_sync(dU, hU.data(), hU.size() * 2);
+        ctx.copy_sync(dGU, hGU.data(), hGU.size() * 2);
+
+        swiglu_bf16(ctx, TensorView::make_1d(dG, rows * dim, DType::BF16),
+                    TensorView::make_1d(dU, rows * dim, DType::BF16),
+                    TensorView::make_1d(dO1, rows * dim, DType::BF16));
+        fused_gate_up_swiglu_bf16(ctx, TensorView::make_2d(dGU, rows, 2 * dim, DType::BF16),
+                                  TensorView::make_2d(dO2, rows, dim, DType::BF16));
+        ctx.sync_compute();
+        std::vector<bf16> o1(rows * dim), o2(rows * dim);
+        ctx.copy_sync(o1.data(), dO1, o1.size() * 2);
+        ctx.copy_sync(o2.data(), dO2, o2.size() * 2);
+        for (int i = 0; i < rows * dim; ++i) {
+            float g = static_cast<float>(hG[i]), u = static_cast<float>(hU[i]);
+            float ref = (g / (1.0f + std::exp(-g))) * u;
+            if (std::fabs(static_cast<float>(o1[i]) - ref) > 0.03f || o1[i] != o2[i]) {
+                throw std::runtime_error("swiglu_bf16 mismatch");
+            }
+        }
+
+        gelu_tanh_gate_mul_bf16(ctx, TensorView::make_1d(dG, rows * dim, DType::BF16),
+                                TensorView::make_1d(dU, rows * dim, DType::BF16),
+                                TensorView::make_1d(dO1, rows * dim, DType::BF16));
+        gelu_tanh_gate_up_mul_bf16(ctx, TensorView::make_2d(dGU, rows, 2 * dim, DType::BF16),
+                                   TensorView::make_2d(dO2, rows, dim, DType::BF16));
+        ctx.sync_compute();
+        ctx.copy_sync(o1.data(), dO1, o1.size() * 2);
+        ctx.copy_sync(o2.data(), dO2, o2.size() * 2);
+        for (int i = 0; i < rows * dim; ++i) {
+            float g = static_cast<float>(hG[i]), u = static_cast<float>(hU[i]);
+            float v = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+            float ref = 0.5f * g * (1.0f + std::tanh(v)) * u;
+            if (std::fabs(static_cast<float>(o1[i]) - ref) > 0.03f || o1[i] != o2[i]) {
+                throw std::runtime_error("gelu_tanh_gate_mul_bf16 mismatch");
+            }
+        }
+        std::printf("  [PASS] swiglu & gelu_tanh_gate_mul (separate + fused)\n");
+    }
+
+    // 3. head_rms_norm_bf16 (BF16 & F32 weight) + rms_norm_unweighted_bf16
+    {
+        const int heads = 12, hd = 128;
+        std::vector<bf16> hX(heads * hd), hWb(hd);
+        std::vector<float> hWf(hd);
+        for (auto& v : hX) v = bf16(dist(rng));
+        for (int i = 0; i < hd; ++i) { hWf[i] = 0.5f + 0.1f * dist(rng); hWb[i] = bf16(hWf[i]); }
+        auto* dX = static_cast<bf16*>(arena.allocate(hX.size() * 2));
+        auto* dO = static_cast<bf16*>(arena.allocate(hX.size() * 2));
+        auto* dWb = static_cast<bf16*>(arena.allocate(hd * 2));
+        auto* dWf = static_cast<float*>(arena.allocate(hd * 4));
+        ctx.copy_sync(dWb, hWb.data(), hd * 2);
+        ctx.copy_sync(dWf, hWf.data(), hd * 4);
+        ctx.copy_sync(dX, hX.data(), hX.size() * 2);
+        head_rms_norm_bf16(ctx, TensorView::make_2d(dX, heads, hd, DType::BF16),
+                           TensorView::make_1d(dWf, hd, DType::F32), 1e-6f, heads, hd);
+        ctx.sync_compute();
+        std::vector<bf16> got(heads * hd);
+        ctx.copy_sync(got.data(), dX, got.size() * 2);
+        for (int h = 0; h < heads; ++h) {
+            float sq = 0.0f;
+            for (int d = 0; d < hd; ++d) { float v = static_cast<float>(hX[h * hd + d]); sq += v * v; }
+            float inv = 1.0f / std::sqrt(sq / hd + 1e-6f);
+            for (int d = 0; d < hd; ++d) {
+                float ref = static_cast<float>(hX[h * hd + d]) * inv * hWf[d];
+                if (std::fabs(static_cast<float>(got[h * hd + d]) - ref) > 0.02f) {
+                    throw std::runtime_error("head_rms_norm_bf16 mismatch");
+                }
+            }
+        }
+        ctx.copy_sync(dX, hX.data(), hX.size() * 2);
+        rms_norm_unweighted_bf16(ctx, TensorView::make_2d(dX, heads, hd, DType::BF16),
+                                 TensorView::make_2d(dO, heads, hd, DType::BF16), 1e-6f);
+        ctx.sync_compute();
+        ctx.copy_sync(got.data(), dO, got.size() * 2);
+        for (int h = 0; h < heads; ++h) {
+            float sq = 0.0f;
+            for (int d = 0; d < hd; ++d) { float v = static_cast<float>(hX[h * hd + d]); sq += v * v; }
+            float inv = 1.0f / std::sqrt(sq / hd + 1e-6f);
+            for (int d = 0; d < hd; ++d) {
+                float ref = static_cast<float>(hX[h * hd + d]) * inv;
+                if (std::fabs(static_cast<float>(got[h * hd + d]) - ref) > 0.02f) {
+                    throw std::runtime_error("rms_norm_unweighted_bf16 mismatch");
+                }
+            }
+        }
+        std::printf("  [PASS] head_rms_norm_bf16 & rms_norm_unweighted_bf16\n");
+    }
+
+    // 4. split_qkv (+ bias), split_gate_up, split_q_gate, split_qgkv
+    {
+        const int seq = 3, nh = 4, nkv = 2, hd = 72;
+        const int q_dim = nh * hd, kv_dim = nkv * hd, total = q_dim + 2 * kv_dim;
+        std::vector<bf16> hQkv(seq * total), hBias(total);
+        for (auto& v : hQkv) v = bf16(dist(rng));
+        for (auto& v : hBias) v = bf16(dist(rng));
+        auto* dQkv = static_cast<bf16*>(arena.allocate(hQkv.size() * 2));
+        auto* dBias = static_cast<bf16*>(arena.allocate(hBias.size() * 2));
+        auto* dQ = static_cast<bf16*>(arena.allocate(seq * q_dim * 2));
+        auto* dK = static_cast<bf16*>(arena.allocate(seq * kv_dim * 2));
+        auto* dV = static_cast<bf16*>(arena.allocate(seq * kv_dim * 2));
+        ctx.copy_sync(dQkv, hQkv.data(), hQkv.size() * 2);
+        ctx.copy_sync(dBias, hBias.data(), hBias.size() * 2);
+        auto b_view = TensorView::make_1d(dBias, total, DType::BF16);
+        split_qkv_bf16(ctx, TensorView::make_2d(dQkv, seq, total, DType::BF16),
+                       TensorView::make_2d(dQ, seq, q_dim, DType::BF16),
+                       TensorView::make_2d(dK, seq, kv_dim, DType::BF16),
+                       TensorView::make_2d(dV, seq, kv_dim, DType::BF16),
+                       seq, q_dim, kv_dim, &b_view);
+        ctx.sync_compute();
+        std::vector<bf16> gotQ(seq * q_dim), gotK(seq * kv_dim), gotV(seq * kv_dim);
+        ctx.copy_sync(gotQ.data(), dQ, gotQ.size() * 2);
+        ctx.copy_sync(gotK.data(), dK, gotK.size() * 2);
+        ctx.copy_sync(gotV.data(), dV, gotV.size() * 2);
+        for (int s = 0; s < seq; ++s) {
+            for (int c = 0; c < q_dim; ++c) {
+                bf16 ref(static_cast<float>(hQkv[s * total + c]) + static_cast<float>(hBias[c]));
+                if (gotQ[s * q_dim + c] != ref) throw std::runtime_error("split_qkv Q mismatch");
+            }
+            for (int c = 0; c < kv_dim; ++c) {
+                bf16 rk(static_cast<float>(hQkv[s * total + q_dim + c]) + static_cast<float>(hBias[q_dim + c]));
+                bf16 rv(static_cast<float>(hQkv[s * total + q_dim + kv_dim + c]) + static_cast<float>(hBias[q_dim + kv_dim + c]));
+                if (gotK[s * kv_dim + c] != rk || gotV[s * kv_dim + c] != rv) throw std::runtime_error("split_qkv KV mismatch");
+            }
+        }
+
+        const int qgkv_row = 2 * q_dim + 2 * kv_dim;
+        std::vector<bf16> hQgkv(seq * qgkv_row);
+        for (auto& v : hQgkv) v = bf16(dist(rng));
+        auto* dQgkv = static_cast<bf16*>(arena.allocate(hQgkv.size() * 2));
+        auto* dGate = static_cast<bf16*>(arena.allocate(seq * q_dim * 2));
+        ctx.copy_sync(dQgkv, hQgkv.data(), hQgkv.size() * 2);
+        split_qgkv_bf16(ctx, TensorView::make_2d(dQgkv, seq, qgkv_row, DType::BF16),
+                        TensorView::make_2d(dQ, seq, q_dim, DType::BF16),
+                        TensorView::make_2d(dGate, seq, q_dim, DType::BF16),
+                        TensorView::make_2d(dK, seq, kv_dim, DType::BF16),
+                        TensorView::make_2d(dV, seq, kv_dim, DType::BF16),
+                        seq, nh, nkv, hd);
+        ctx.sync_compute();
+        std::vector<bf16> gotGate(seq * q_dim);
+        ctx.copy_sync(gotQ.data(), dQ, gotQ.size() * 2);
+        ctx.copy_sync(gotGate.data(), dGate, gotGate.size() * 2);
+        ctx.copy_sync(gotK.data(), dK, gotK.size() * 2);
+        ctx.copy_sync(gotV.data(), dV, gotV.size() * 2);
+        for (int s = 0; s < seq; ++s) {
+            for (int h = 0; h < nh; ++h) {
+                for (int d = 0; d < hd; ++d) {
+                    if (gotQ[s * q_dim + h * hd + d] != hQgkv[s * qgkv_row + h * 2 * hd + d] ||
+                        gotGate[s * q_dim + h * hd + d] != hQgkv[s * qgkv_row + h * 2 * hd + hd + d]) {
+                        throw std::runtime_error("split_qgkv Q/Gate mismatch");
+                    }
+                }
+            }
+        }
+        std::printf("  [PASS] split_qkv_bf16 (with bias) & split_qgkv_bf16\n");
+    }
+
+    // 5. copy_to_kv_cache_bf16 & copy_to_kv_cache_int8
+    {
+        const int seq = 4, nh = 2, hd = 128, max_seq = 16, start_pos = 3;
+        std::vector<bf16> hSrc(seq * nh * hd);
+        for (auto& v : hSrc) v = bf16(dist(rng));
+        auto* dSrc = static_cast<bf16*>(arena.allocate(hSrc.size() * 2));
+        auto* dCache = static_cast<bf16*>(arena.allocate(nh * max_seq * hd * 2));
+        auto* dCacheI8 = static_cast<int8_t*>(arena.allocate(nh * max_seq * hd));
+        auto* dScale = static_cast<float*>(arena.allocate(nh * max_seq * 4));
+        ctx.copy_sync(dSrc, hSrc.data(), hSrc.size() * 2);
+        copy_to_kv_cache_bf16(ctx, TensorView::make_2d(dSrc, seq, nh * hd, DType::BF16),
+                              TensorView::make_3d(dCache, nh, max_seq, hd, DType::BF16),
+                              seq, start_pos, nh, hd, max_seq);
+        copy_to_kv_cache_int8(ctx, TensorView::make_2d(dSrc, seq, nh * hd, DType::BF16),
+                              TensorView::make_3d(dCacheI8, nh, max_seq, hd, DType::I8),
+                              dScale, seq, start_pos, nh, hd, max_seq);
+        ctx.sync_compute();
+        std::vector<bf16> gotC(nh * max_seq * hd);
+        std::vector<int8_t> gotI8(nh * max_seq * hd);
+        std::vector<float> gotS(nh * max_seq);
+        ctx.copy_sync(gotC.data(), dCache, gotC.size() * 2);
+        ctx.copy_sync(gotI8.data(), dCacheI8, gotI8.size());
+        ctx.copy_sync(gotS.data(), dScale, gotS.size() * 4);
+        for (int s = 0; s < seq; ++s) {
+            for (int h = 0; h < nh; ++h) {
+                float sc = gotS[h * max_seq + start_pos + s];
+                for (int d = 0; d < hd; ++d) {
+                    bf16 expected = hSrc[(s * nh + h) * hd + d];
+                    size_t idx = (static_cast<size_t>(h) * max_seq + start_pos + s) * hd + d;
+                    if (gotC[idx] != expected) throw std::runtime_error("copy_to_kv_cache_bf16 mismatch");
+                    float deq = static_cast<float>(gotI8[idx]) * sc;
+                    if (std::fabs(deq - static_cast<float>(expected)) > sc * 1.1f + 1e-4f) {
+                        throw std::runtime_error("copy_to_kv_cache_int8 mismatch");
+                    }
+                }
+            }
+        }
+        std::printf("  [PASS] copy_to_kv_cache_bf16 & copy_to_kv_cache_int8\n");
+    }
+
+    // 6. argmax_rows_bf16 & greedy_stats_bf16
+    {
+        const int rows = 3, vocab = 4099;
+        std::vector<bf16> hLogits(rows * vocab);
+        for (auto& v : hLogits) v = bf16(dist(rng));
+        hLogits[0 * vocab + 1234] = bf16(9.5f);
+        hLogits[0 * vocab + 2000] = bf16(9.5f); // tie-break must pick 1234
+        hLogits[1 * vocab + 4098] = bf16(7.0f);
+        hLogits[1 * vocab + 10]   = bf16(5.0f);
+        hLogits[2 * vocab + 55]   = bf16(std::numeric_limits<float>::quiet_NaN());
+        hLogits[2 * vocab + 777]  = bf16(8.0f);
+        auto* dLogits = static_cast<bf16*>(arena.allocate(hLogits.size() * 2));
+        auto* dIds = static_cast<int32_t*>(arena.allocate(rows * 4));
+        auto* dPart = static_cast<GreedyStatsResult*>(arena.allocate(rows * kGreedyStatsGroups * sizeof(GreedyStatsResult)));
+        auto* dRes = static_cast<GreedyStatsResult*>(arena.allocate(rows * sizeof(GreedyStatsResult)));
+        ctx.copy_sync(dLogits, hLogits.data(), hLogits.size() * 2);
+        argmax_rows_bf16(ctx, TensorView::make_2d(dLogits, rows, vocab, DType::BF16), dIds, rows, vocab);
+        greedy_stats_bf16(ctx, dLogits, vocab, dPart, dRes, rows);
+        ctx.sync_compute();
+        std::vector<int32_t> gotIds(rows);
+        std::vector<GreedyStatsResult> gotRes(rows);
+        ctx.copy_sync(gotIds.data(), dIds, rows * 4);
+        ctx.copy_sync(gotRes.data(), dRes, rows * sizeof(GreedyStatsResult));
+        if (gotIds[0] != 1234 || gotIds[1] != 4098 || gotIds[2] != 777) {
+            throw std::runtime_error("argmax_rows_bf16 mismatch");
+        }
+        if (gotRes[0].index != 1234 || gotRes[0].nonfinite != 0 ||
+            gotRes[1].index != 4098 || gotRes[2].index != 777 || gotRes[2].nonfinite == 0) {
+            throw std::runtime_error("greedy_stats_bf16 mismatch");
+        }
+        float margin1 = 0.0f;
+        std::memcpy(&margin1, &gotRes[1].margin_bits, sizeof(float));
+        if (std::fabs(margin1 - 2.0f) > 0.05f) {
+            throw std::runtime_error("greedy_stats_bf16 margin mismatch");
+        }
+        std::printf("  [PASS] argmax_rows_bf16 & greedy_stats_bf16 (tie-break, NaN, margin)\n");
+    }
+
+    // 7. dequant_nf4_bf16 (transpose=true 8x8 + transpose=false, F32 & BF16 absmax)
+    {
+        const int N = 32, K = 128, bs = 64;
+        std::vector<float> wRef(N * K);
+        for (auto& v : wRef) v = dist(rng);
+        std::vector<uint8_t> packed;
+        std::vector<float> absmax;
+        quantize_nf4_host(wRef.data(), N, K, bs, packed, absmax);
+        auto* dPack = static_cast<uint8_t*>(arena.allocate(packed.size()));
+        auto* dAbs = static_cast<float*>(arena.allocate(absmax.size() * 4));
+        auto* dOutT = static_cast<bf16*>(arena.allocate(N * K * 2));
+        auto* dOutNT = static_cast<bf16*>(arena.allocate(N * K * 2));
+        ctx.copy_sync(dPack, packed.data(), packed.size());
+        ctx.copy_sync(dAbs, absmax.data(), absmax.size() * 4);
+        dequant_nf4_bf16(ctx, dPack, dAbs, DType::F32, dOutT, 0, N, K, bs, true, nullptr);
+        dequant_nf4_bf16(ctx, dPack, dAbs, DType::F32, dOutNT, 0, N, K, bs, false, nullptr);
+        ctx.sync_compute();
+        std::vector<bf16> gotT(N * K), gotNT(N * K);
+        ctx.copy_sync(gotT.data(), dOutT, gotT.size() * 2);
+        ctx.copy_sync(gotNT.data(), dOutNT, gotNT.size() * 2);
+        for (int r = 0; r < N; ++r) {
+            for (int k = 0; k < K; ++k) {
+                if (gotT[k * N + r] != gotNT[r * K + k]) {
+                    throw std::runtime_error("dequant_nf4_bf16 transpose parity mismatch");
+                }
+            }
+        }
+        // Non-divisible K % blocksize != 0 (e.g., Gemma4Vision K=4304, bs=64 -> K%bs==16)
+        // verifying flat bitsandbytes absmax[flat / blocksize] indexing with row_offset > 0.
+        const int Nu = 16, Ku = 144, bsu = 64; // 144 % 64 == 16
+        const size_t total_u = static_cast<size_t>(Nu) * Ku;
+        const size_t nblk_u = (total_u + bsu - 1) / bsu;
+        static constexpr float kNf4LutTest[16] = {
+            -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
+            -0.28444138169288635f, -0.18477343022823334f, -0.09105003625154495f, 0.0f,
+            0.07958029955625534f, 0.16093020141124725f, 0.24611230194568634f, 0.33791524171829224f,
+            0.44070982933044434f, 0.5626170039176941f, 0.7229568362236023f, 1.0f
+        };
+        std::vector<uint8_t> hPackU(total_u / 2);
+        std::vector<float> hAbsU(nblk_u);
+        for (size_t i = 0; i < hPackU.size(); ++i) hPackU[i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+        for (size_t i = 0; i < nblk_u; ++i) hAbsU[i] = 0.25f + 0.03f * static_cast<float>(i % 17);
+        auto* dPackU = static_cast<uint8_t*>(arena.allocate(hPackU.size()));
+        auto* dAbsU = static_cast<float*>(arena.allocate(hAbsU.size() * 4));
+        const int row_off = 3, slice_rows = 10;
+        auto* dOutUT = static_cast<bf16*>(arena.allocate(slice_rows * Ku * 2));
+        auto* dOutUNT = static_cast<bf16*>(arena.allocate(slice_rows * Ku * 2));
+        ctx.copy_sync(dPackU, hPackU.data(), hPackU.size());
+        ctx.copy_sync(dAbsU, hAbsU.data(), hAbsU.size() * 4);
+        dequant_nf4_bf16(ctx, dPackU, dAbsU, DType::F32, dOutUT, row_off, slice_rows, Ku, bsu, true, nullptr);
+        dequant_nf4_bf16(ctx, dPackU, dAbsU, DType::F32, dOutUNT, row_off, slice_rows, Ku, bsu, false, nullptr);
+        ctx.sync_compute();
+        std::vector<bf16> gotUT(slice_rows * Ku), gotUNT(slice_rows * Ku);
+        ctx.copy_sync(gotUT.data(), dOutUT, gotUT.size() * 2);
+        ctx.copy_sync(gotUNT.data(), dOutUNT, gotUNT.size() * 2);
+        for (int r = 0; r < slice_rows; ++r) {
+            const int gr = row_off + r;
+            for (int k = 0; k < Ku; ++k) {
+                const size_t flat = static_cast<size_t>(gr) * Ku + k;
+                const uint8_t b = hPackU[flat / 2];
+                const int nib = ((flat & 1u) == 0u) ? (b >> 4) : (b & 0x0Fu);
+                const bf16 ref = bf16(kNf4LutTest[nib] * hAbsU[flat / bsu]);
+                if (gotUNT[r * Ku + k] != ref || gotUT[k * slice_rows + r] != ref) {
+                    throw std::runtime_error("dequant_nf4_bf16 non-divisible flat absmax mismatch");
+                }
+            }
+        }
+        std::printf("  [PASS] dequant_nf4_bf16 (8x8 coalesced transpose, row-major & non-divisible flat absmax)\n");
+    }
+
+    // 8. sdpa_prefill_bshd_bf16 (bidi D=72 + masked D=64)
+    {
+        for (int hd : {64, 72}) {
+            const int sq = 11, skv = 13, nh = 4, nkv = 2;
+            const bool use_mask = (hd == 64);
+            std::vector<bf16> hQ(sq * nh * hd), hK(skv * nkv * hd), hV(skv * nkv * hd);
+            std::vector<float> hMask(sq * skv, 0.0f);
+            for (auto& v : hQ) v = bf16(dist(rng) * 0.5f);
+            for (auto& v : hK) v = bf16(dist(rng) * 0.5f);
+            for (auto& v : hV) v = bf16(dist(rng) * 0.5f);
+            if (use_mask) {
+                for (int q = 0; q < sq; ++q)
+                    for (int k = 0; k < skv; ++k)
+                        hMask[q * skv + k] = (k > q + 2) ? -1e30f : 0.0f;
+            }
+            auto* dQ = static_cast<bf16*>(arena.allocate(hQ.size() * 2));
+            auto* dK = static_cast<bf16*>(arena.allocate(hK.size() * 2));
+            auto* dV = static_cast<bf16*>(arena.allocate(hV.size() * 2));
+            auto* dO = static_cast<bf16*>(arena.allocate(hQ.size() * 2));
+            auto* dM = static_cast<float*>(arena.allocate(hMask.size() * 4));
+            ctx.copy_sync(dQ, hQ.data(), hQ.size() * 2);
+            ctx.copy_sync(dK, hK.data(), hK.size() * 2);
+            ctx.copy_sync(dV, hV.data(), hV.size() * 2);
+            ctx.copy_sync(dM, hMask.data(), hMask.size() * 4);
+            auto m_view = TensorView::make_2d(dM, sq, skv, DType::F32);
+            const float sc = use_mask ? 1.0f : (1.0f / std::sqrt(static_cast<float>(hd)));
+            sdpa_prefill_bshd_bf16(ctx,
+                                   TensorView::make_2d(dQ, sq, nh * hd, DType::BF16),
+                                   TensorView::make_2d(dK, skv, nkv * hd, DType::BF16),
+                                   TensorView::make_2d(dV, skv, nkv * hd, DType::BF16),
+                                   TensorView::make_2d(dO, sq, nh * hd, DType::BF16),
+                                   nh, nkv, sq, skv, false, 0, sc,
+                                   use_mask ? &m_view : nullptr);
+            ctx.sync_compute();
+            std::vector<bf16> got(sq * nh * hd);
+            ctx.copy_sync(got.data(), dO, got.size() * 2);
+            for (int q = 0; q < sq; ++q) {
+                for (int h = 0; h < nh; ++h) {
+                    const int kvh = h / (nh / nkv);
+                    std::vector<float> s(skv);
+                    float mx = -1e30f;
+                    for (int k = 0; k < skv; ++k) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < hd; ++d)
+                            dot += static_cast<float>(hQ[(q * nh + h) * hd + d]) *
+                                   static_cast<float>(hK[(k * nkv + kvh) * hd + d]);
+                        s[k] = dot * sc + (use_mask ? hMask[q * skv + k] : 0.0f);
+                        mx = std::max(mx, s[k]);
+                    }
+                    float l = 0.0f;
+                    for (int k = 0; k < skv; ++k) { s[k] = std::exp(s[k] - mx); l += s[k]; }
+                    for (int d = 0; d < hd; ++d) {
+                        float ref = 0.0f;
+                        for (int k = 0; k < skv; ++k)
+                            ref += (s[k] / l) * static_cast<float>(hV[(k * nkv + kvh) * hd + d]);
+                        if (std::fabs(static_cast<float>(got[(q * nh + h) * hd + d]) - ref) > 0.025f) {
+                            throw std::runtime_error("sdpa_prefill_bshd_bf16 mismatch");
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("  [PASS] sdpa_prefill_bshd_bf16 (bidi D=72 & masked D=64)\n");
+    }
+
+    // 9. resample2d_f16 (2x nearest)
+    {
+        const int C = 4, H = 5, W = 7;
+        std::vector<f16> hIn(C * H * W);
+        for (auto& v : hIn) v = f16(dist(rng));
+        auto* dIn = static_cast<f16*>(arena.allocate(hIn.size() * 2));
+        auto* dOut = static_cast<f16*>(arena.allocate(C * 2 * H * 2 * W * 2));
+        ctx.copy_sync(dIn, hIn.data(), hIn.size() * 2);
+        resample2d_f16(ctx,
+                       TensorView::make_4d(dIn, 1, C, H, W, DType::F16),
+                       TensorView::make_4d(dOut, 1, C, 2 * H, 2 * W, DType::F16),
+                       ResampleMode::Nearest, false);
+        ctx.sync_compute();
+        std::vector<f16> got(C * 4 * H * W);
+        ctx.copy_sync(got.data(), dOut, got.size() * 2);
+        for (int c = 0; c < C; ++c)
+            for (int oh = 0; oh < 2 * H; ++oh)
+                for (int ow = 0; ow < 2 * W; ++ow) {
+                    f16 ref = hIn[(c * H + (oh / 2)) * W + (ow / 2)];
+                    if (got[(c * 2 * H + oh) * (2 * W) + ow] != ref) {
+                        throw std::runtime_error("resample2d_f16 mismatch");
+                    }
+                }
+        std::printf("  [PASS] resample2d_f16 (2x nearest)\n");
+    }
+
+    // 10. gdn_decode_rows_esimd_bf16 (rows=3 bitwise parity vs single-row gdn_decode_esimd_bf16)
+    {
+        constexpr int D = 128, qH = 4, vH = 8, rows = 3;
+        constexpr int qDim = qH * D, vDim = vH * D, qkvDim = 2 * qDim + vDim;
+        constexpr int linStride = qkvDim + vDim + 2 * vH;
+        std::vector<bf16> hLin(rows * linStride), hConvW(qkvDim * 4), hDtBias(vH);
+        std::vector<float> hNormW(D), hALog(vH);
+        for (auto& v : hLin) v = bf16(dist(rng) * 0.25f);
+        for (auto& v : hConvW) v = bf16(dist(rng) * 0.25f);
+        for (auto& v : hDtBias) v = bf16(dist(rng) * 0.25f);
+        for (auto& v : hNormW) v = 0.5f + 0.1f * dist(rng);
+        for (auto& v : hALog) v = -1.0f + 0.2f * dist(rng);
+        auto* dLin = static_cast<bf16*>(arena.allocate(hLin.size() * 2));
+        auto* dConvW = static_cast<bf16*>(arena.allocate(hConvW.size() * 2));
+        auto* dDtBias = static_cast<bf16*>(arena.allocate(hDtBias.size() * 2));
+        auto* dNormW = static_cast<float*>(arena.allocate(hNormW.size() * 4));
+        auto* dALog = static_cast<float*>(arena.allocate(hALog.size() * 4));
+        ctx.copy_sync(dLin, hLin.data(), hLin.size() * 2);
+        ctx.copy_sync(dConvW, hConvW.data(), hConvW.size() * 2);
+        ctx.copy_sync(dDtBias, hDtBias.data(), hDtBias.size() * 2);
+        ctx.copy_sync(dNormW, hNormW.data(), hNormW.size() * 4);
+        ctx.copy_sync(dALog, hALog.data(), hALog.size() * 4);
+
+        GdnDecodeRowState batchStates[rows]{};
+        GdnDecodeRowState refStates[rows]{};
+        for (int r = 0; r < rows; ++r) {
+            std::vector<float> s0(vH * D * D), c0(3 * qkvDim);
+            for (auto& v : s0) v = dist(rng) * 0.1f;
+            for (auto& v : c0) v = dist(rng) * 0.1f;
+            batchStates[r].state = static_cast<float*>(arena.allocate(s0.size() * 4));
+            batchStates[r].conv_state = static_cast<float*>(arena.allocate(c0.size() * 4));
+            batchStates[r].conv_head = r;
+            refStates[r].state = static_cast<float*>(arena.allocate(s0.size() * 4));
+            refStates[r].conv_state = static_cast<float*>(arena.allocate(c0.size() * 4));
+            refStates[r].conv_head = r;
+            ctx.copy_sync(batchStates[r].state, s0.data(), s0.size() * 4);
+            ctx.copy_sync(batchStates[r].conv_state, c0.data(), c0.size() * 4);
+            ctx.copy_sync(refStates[r].state, s0.data(), s0.size() * 4);
+            ctx.copy_sync(refStates[r].conv_state, c0.data(), c0.size() * 4);
+        }
+        auto* dOutBatch = static_cast<bf16*>(arena.allocate(rows * vDim * 2));
+        auto* dOutRef = static_cast<bf16*>(arena.allocate(rows * vDim * 2));
+        gdn_decode_rows_esimd_bf16(ctx, dLin, dConvW, dNormW, dALog, dDtBias,
+                                   batchStates, dOutBatch, rows, qH, vH, 1e-6f, 0.0f, false, true);
+        for (int r = 0; r < rows; ++r) {
+            gdn_decode_esimd_bf16(ctx, dLin + static_cast<size_t>(r) * linStride,
+                                  dConvW, dNormW, dALog, dDtBias,
+                                  refStates[r].state, refStates[r].conv_state,
+                                  dOutRef + static_cast<size_t>(r) * vDim,
+                                  r, nullptr, qH, vH, 1e-6f, 0.0f, false, true);
+        }
+        ctx.sync_compute();
+        std::vector<bf16> outB(rows * vDim), outR(rows * vDim);
+        ctx.copy_sync(outB.data(), dOutBatch, outB.size() * 2);
+        ctx.copy_sync(outR.data(), dOutRef, outR.size() * 2);
+        if (std::memcmp(outB.data(), outR.data(), outB.size() * 2) != 0) {
+            throw std::runtime_error("gdn_decode_rows_esimd_bf16 output bitwise mismatch");
+        }
+        std::printf("  [PASS] gdn_decode_rows_esimd_bf16 (rows=%d bitwise parity vs single-row)\n", rows);
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         bool do_bench = false;
@@ -1383,6 +1891,7 @@ int main(int argc, char** argv) {
         test_moe_nested256_esimd(ctx);
         test_gdn_decode_esimd(ctx);
         test_moe_front_router_accum_esimd(ctx);
+        test_phase2_llm_ext_ops(ctx);
 
         if (do_bench) {
             constexpr int N = 248320, K = 2560, G = 64, NG = K / G;
