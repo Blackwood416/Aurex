@@ -1,0 +1,291 @@
+#pragma once
+
+#include "aurex/context.hpp"
+#include "aurex/types.hpp"
+
+#include <level_zero/ze_api.h>
+
+#include <cstdint>
+#include <string>
+
+namespace aurex {
+
+// =========================================================================
+// Hyper-Connection Decode, Nested256 NF4 Grouped MoE Decode & ESIMD GDN
+// =========================================================================
+
+// Binary-compatible nested block-256 NF4 scale descriptor (matches Aila ops::MoeNestedScaleDev).
+struct MoeNestedScaleDesc {
+    const uint8_t* codes = nullptr;
+    const float* nested_absmax = nullptr;
+    const float* nested_quant_map = nullptr;
+    float offset = 0.0f;
+    int blocksize = 256;
+};
+
+// Binary-compatible expert slot descriptor (matches Aila ops::MoeExpertSlotDev).
+struct MoeNf4NestedSlotDesc {
+    const uint8_t* gate_up_packed = nullptr;
+    const float* gate_up_absmax = nullptr;
+    const uint8_t* down_packed = nullptr;
+    const float* down_absmax = nullptr;
+    MoeNestedScaleDesc gate_up_nested{};
+    MoeNestedScaleDesc down_nested{};
+};
+
+// --- 1. Hyper-Connection Decode Ops (ESIMD) ---
+
+// Fused optional residual inject-add (H += inj * y) + grouped RMSNorm -> out_N.
+// H      : [rows, groups, group_dim] BF16 (updated in-place when y && inj are non-null)
+// y      : optional [rows, group_dim] BF16
+// inj    : optional [rows, groups] F32
+// norm_w : optional [groups, group_dim] F32
+// out_N  : [rows, groups, group_dim] BF16
+void hc_inject_add_grouped_rms_norm_bf16(
+    Context& ctx,
+    bf16* H,
+    const bf16* y,
+    const float* inj,
+    const float* norm_w,
+    bf16* out_N,
+    float eps,
+    int rows,
+    int groups,
+    int group_dim,
+    bool plus_one = true);
+
+// Fused Hyper-Connection down projection + optional block_inject projection:
+//   act[r, row] = bf16(v * sigmoid(v)), v = float(bf16(dot(w_down[row], N[r]))) / groups
+//   inj[r, g]   = 2 * sigmoid(v),       v = float(bf16(dot(w_inject[g], N[r]))) / groups
+// Supports rows = 1..4 with weight reuse.
+void hc_decode_down_inject_bf16(
+    Context& ctx,
+    const bf16* N,
+    const bf16* w_down,
+    const bf16* w_inject,
+    bf16* act,
+    float* inj,
+    int lowrank,
+    int group_dim,
+    int groups,
+    int rows = 1);
+
+// Fused Hyper-Connection up projection + sigmoid gate + stream mix reduction:
+//   x[r, d] = bf16(mean_g(bf16(sigmoid(bf16(dot(w_up[g*D+d], act[r])))) * N[r, g*D+d]))
+// Supports rows = 1..4 with weight reuse.
+sycl::event hc_decode_up_mix_bf16(
+    Context& ctx,
+    const bf16* act,
+    const bf16* w_up,
+    const bf16* N,
+    bf16* x,
+    int lowrank,
+    int group_dim,
+    int groups,
+    int rows = 1);
+
+// --- 2. Nested256 NF4 Grouped MoE Decode Ops (ESIMD) ---
+
+// Grouped NF4 (blocksize=64, nested_blocksize=256) Gate+Up+SwiGLU for active experts.
+// slots          : device or USM-host-accessible array of MoeNf4NestedSlotDesc
+// selected       : optional [num_experts] int32 slot index map (<0 skips rank); if null, slot_idx = expert_idx
+// token_ids      : optional [num_experts] int32 token row index into x; if null, token = 0
+// nested_qmap    : optional [256] float shared nested quant map (if null, read from slots[0].gate_up_nested)
+// x              : [num_tokens, hidden] BF16 (64B aligned)
+// h              : [num_experts, intermediate] BF16
+sycl::event moe_nf4_nested256_gate_up_swiglu_bf16(
+    Context& ctx,
+    const MoeNf4NestedSlotDesc* slots,
+    const int* selected,
+    const int* token_ids,
+    const float* nested_qmap,
+    const bf16* x,
+    bf16* h,
+    int num_experts,
+    int hidden,
+    int intermediate,
+    const sycl::event* dep_event = nullptr);
+
+// Grouped NF4 (blocksize=64, nested_blocksize=256) Down projection to F32 rank accumulator.
+// ranks          : optional [num_experts] int32 output rank index; if null, rank = expert_idx
+// token_ids      : optional [num_experts] int32 output token index; if null, token = 0
+// down_acc       : [num_tokens, top_k, hidden] F32
+sycl::event moe_nf4_nested256_down_to_rank_f32(
+    Context& ctx,
+    const MoeNf4NestedSlotDesc* slots,
+    const int* selected,
+    const int* ranks,
+    const int* token_ids,
+    const float* nested_qmap,
+    const bf16* h,
+    float* down_acc,
+    int num_experts,
+    int top_k,
+    int intermediate,
+    int hidden,
+    const sycl::event* dep_event = nullptr);
+
+// --- 3. ESIMD Single-Pass GRF-Resident Gated DeltaNet Decode ---
+
+// Single-token GDN decode (head_dim=128, kernel=4, conv_rows=3, v_heads % q_heads == 0).
+// Reads S[v_heads, 128, 128] once into GRF (16 threads/head x 8 cols = 32B coalesced block_load/store).
+// sigmoid_gate=true uses sigmoid(z) (Qwen4Exp); sigmoid_gate=false uses silu(z) (Qwen3.5).
+// If conv_head_dev is non-null, reads conv_head = conv_head_dev[0] % 3 on device; otherwise uses conv_head.
+void gdn_decode_esimd_bf16(
+    Context& ctx,
+    const bf16* linear_all,
+    const bf16* conv_w,
+    const float* norm_w,
+    const float* a_log,
+    const bf16* dt_bias,
+    float* state,
+    float* conv_state,
+    bf16* out,
+    int conv_head,
+    const int* conv_head_dev,
+    int q_heads,
+    int v_heads,
+    float eps,
+    float scale,
+    bool sigmoid_gate,
+    bool commit_history = true);
+
+// --- 4. MoE Front Fused (Router + SharedGate + optional Host X Copy), Top-K & Ordered Accumulate ---
+
+// Fused BF16 GEMV for router_weight[experts, hidden] + shared_gate_weight[1, hidden],
+// optionally copying x[rows, hidden] into pinned host buffer optional_x_host.
+// Supports hidden % 64 == 0, rows in 1..4.
+void moe_front_fused_bf16(
+    Context& ctx,
+    const bf16* router_w,
+    const bf16* shared_gate_w,
+    const bf16* x,
+    bf16* router_scores,
+    bf16* shared_gate,
+    bf16* optional_x_host,
+    int hidden,
+    int experts,
+    int rows = 1);
+
+// ESIMD 512-expert softmax + Top-K (top_k in 1..16). Writes expert_ids[tokens, top_k] & expert_weights[tokens, top_k].
+sycl::event router_softmax_topk512_bf16(
+    Context& ctx,
+    const bf16* router_scores,
+    int* expert_ids,
+    float* expert_weights,
+    int tokens,
+    int top_k,
+    bool norm_topk_prob = true);
+
+// ESIMD ordered accumulation across top_k ranks from GPU down_acc[top_k, hidden] and optional CPU pinned
+// cpu_values[cpu_rows, hidden] (selected per rank by rank_to_row[k] >= 0), plus optional fused shared expert:
+//   y[d] = bf16(float(bf16(sum_k weights[k] * src[k, d])) + sigmoid(shared_gate[0]) * shared_out[d])
+sycl::event moe_ordered_accumulate_bf16(
+    Context& ctx,
+    const float* down_acc,
+    const float* cpu_values,
+    const int* rank_to_row,
+    const float* weights,
+    const bf16* shared_out,
+    const bf16* shared_gate,
+    bf16* y,
+    int top_k,
+    int hidden,
+    const sycl::event* dep_event = nullptr);
+
+// =========================================================================
+// Native Level Zero Regular / Immediate Command List Recording Interfaces
+// =========================================================================
+namespace detail {
+
+std::string append_hc_inject_add_grouped_rms_norm_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    bf16* H, const bf16* y, const float* inj, const float* norm_w,
+    bf16* out_N, float eps, int rows, int groups, int group_dim, bool plus_one = true);
+
+std::string append_hc_decode_down_inject_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* N, const bf16* w_down, const bf16* w_inject,
+    bf16* act, float* inj, int lowrank, int group_dim, int groups, int rows = 1);
+
+std::string append_hc_decode_up_mix_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* act, const bf16* w_up, const bf16* N,
+    bf16* x, int lowrank, int group_dim, int groups, int rows = 1);
+
+std::string append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeNf4NestedSlotDesc* slots, const int* selected,
+    const int* token_ids, const float* nested_qmap,
+    const bf16* x, bf16* h, int num_experts, int hidden, int intermediate);
+
+std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeNf4NestedSlotDesc* slots, const int* selected,
+    const int* ranks, const int* token_ids, const float* nested_qmap,
+    const bf16* h, float* down_acc, int num_experts, int top_k,
+    int intermediate, int hidden);
+
+std::string append_gdn_decode_esimd_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale,
+    bool sigmoid_gate, bool commit_history = true);
+
+std::string append_moe_front_fused_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* router_w, const bf16* shared_gate_w, const bf16* x,
+    bf16* router_scores, bf16* shared_gate, bf16* optional_x_host,
+    int hidden, int experts, int rows = 1);
+
+std::string append_router_softmax_topk512_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* router_scores, int* expert_ids, float* expert_weights,
+    int tokens, int top_k, bool norm_topk_prob = true);
+
+std::string append_moe_ordered_accumulate_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const float* down_acc, const float* cpu_values, const int* rank_to_row,
+    const float* weights, const bf16* shared_out, const bf16* shared_gate,
+    bf16* y, int top_k, int hidden);
+
+// Core GEMV / Attention L0 command-list emitters (implemented in aurex library).
+std::string append_gemv_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_nk, const TensorView& x, const TensorView& y);
+
+std::string append_gemv_nf4_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& absmax,
+    const TensorView& x, const TensorView& y,
+    int group_size, const TensorView* quant_map);
+
+std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& absmax,
+    const TensorView& x, const TensorView& y,
+    int group_size, const TensorView* quant_map);
+
+std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& full_qkv, const TensorView& q_norm, const TensorView& k_norm,
+    const TensorView& k_cache, const TensorView& v_cache,
+    const TensorView& q_out, const TensorView& gate_out,
+    const GraphControl* d_ctrl,
+    int num_heads_q, int num_heads_kv, int head_dim, int rotary_dim,
+    float theta, float eps);
+
+std::string append_sdpa_decode_bf16_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& Q, const TensorView& K_cache, const TensorView& V_cache,
+    const TensorView& Out, const GraphControl* d_ctrl,
+    int num_heads, int num_kv_heads, int max_seq_len, float scale);
+
+std::string append_sigmoid_mul_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& x, const TensorView& gate, const TensorView& out);
+
+} // namespace detail
+} // namespace aurex

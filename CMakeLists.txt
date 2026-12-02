@@ -89,6 +89,7 @@ add_library(aurex STATIC
     src/kernels/quant_int4_nf4.cpp
     src/kernels/quant_nf4_gemm.cpp
     src/kernels/hybrid_decode_ops.cpp
+    src/kernels/hc_moe_decode_ops.cpp
 )
 add_library(Aurex::aurex ALIAS aurex)
 
