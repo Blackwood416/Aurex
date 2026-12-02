@@ -836,6 +836,93 @@ struct EsimdDequantNf4Bf16Transpose8x8Kernel {
     }
 };
 
+// =========================================================================
+// 8. Block-64 Symmetric BF16 -> INT8 + F32 Scale Quantization (exact RTE)
+// =========================================================================
+struct EsimdQuantizeQ8_64Bf16Kernel {
+    const uint16_t* input_bits;
+    int8_t* q8_out;
+    float* scales_out;
+    size_t num_blocks;
+    const int* selected;
+    int blocks_per_rank;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t block = it.get_global_linear_id();
+        if (block >= num_blocks) return;
+        if (selected != nullptr && blocks_per_rank > 0) {
+            const int rank = static_cast<int>(block / static_cast<size_t>(blocks_per_rank));
+            if (selected[rank] < 0) return;
+        }
+        const size_t base = block * 64u;
+        esimd_simd<uint16_t, 32> b0 = esimd::block_load<uint16_t, 32>(input_bits + base);
+        esimd_simd<uint16_t, 32> b1 = esimd::block_load<uint16_t, 32>(input_bits + base + 32u);
+        b0.merge(uint16_t(0), (b0 & uint16_t(0x7f80u)) == uint16_t(0x7f80u));
+        b1.merge(uint16_t(0), (b1 & uint16_t(0x7f80u)) == uint16_t(0x7f80u));
+
+        esimd_simd<float, 32> v0 = esimd::convert<float>(b0.template bit_cast_view<bf16>().read());
+        esimd_simd<float, 32> v1 = esimd::convert<float>(b1.template bit_cast_view<bf16>().read());
+        esimd_simd<float, 32> amax = esimd::max<float>(esimd::abs(v0), esimd::abs(v1));
+        const float maximum = esimd::hmax<float>(amax);
+        scales_out[block] = maximum / 127.0f;
+
+        esimd_simd<int8_t, 32> q0(int8_t(0));
+        esimd_simd<int8_t, 32> q1(int8_t(0));
+        if (maximum > 0.0f) {
+            auto quant32 = [&](esimd_simd<float, 32> v) SYCL_ESIMD_FUNCTION {
+                esimd_simd<float, 32> ratio;
+                if (maximum > 0x1p120f) {
+                    ratio = esimd::div_ieee(v * (127.0f / 256.0f),
+                                            esimd_simd<float, 32>(maximum / 256.0f));
+                } else {
+                    ratio = esimd::div_ieee(v * 127.0f, esimd_simd<float, 32>(maximum));
+                }
+                ratio = esimd::max<float>(esimd::min<float>(ratio, 127.0f), -127.0f);
+                esimd_simd<float, 32> rnd = esimd::rnde<float>(ratio);
+                return esimd::convert<int8_t>(esimd::convert<int32_t>(rnd));
+            };
+            q0 = quant32(v0);
+            q1 = quant32(v1);
+        }
+        esimd::block_store<int8_t, 32>(q8_out + base, q0);
+        esimd::block_store<int8_t, 32>(q8_out + base + 32u, q1);
+    }
+};
+
+// =========================================================================
+// 9. F32 Gate+Up -> BF16 or F16 SwiGLU
+// =========================================================================
+template <typename OutT>
+struct EsimdFusedGateUpSwigluF32To16Kernel {
+    const float* gate_up_f32;
+    OutT* out;
+    int rows;
+    int intermediate;
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        const int r = static_cast<int>(it.get_global_id(0));
+        const int c0 = static_cast<int>(it.get_global_id(1)) * 32;
+        if (r >= rows || c0 >= intermediate) return;
+        const int rem = (intermediate - c0) < 32 ? (intermediate - c0) : 32;
+        const size_t src_base = static_cast<size_t>(r) * (2 * static_cast<size_t>(intermediate));
+        const float* gp = gate_up_f32 + src_base + c0;
+        const float* up = gate_up_f32 + src_base + intermediate + c0;
+        OutT* dst = out + static_cast<size_t>(r) * intermediate + c0;
+        if (rem == 32 && ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0)) {
+            esimd_simd<float, 32> g = esimd::block_load<float, 32>(gp);
+            esimd_simd<float, 32> u = esimd::block_load<float, 32>(up);
+            esimd_simd<float, 32> silu = g / (1.0f + esimd::exp(-g));
+            esimd::block_store<OutT, 32>(dst, esimd::convert<OutT>(silu * u));
+        } else {
+            for (int i = 0; i < rem; ++i) {
+                const float g = gp[i];
+                const float silu = g / (1.0f + esimd::exp(-g));
+                dst[i] = OutT(silu * up[i]);
+            }
+        }
+    }
+};
+
 } // namespace
 
 // =========================================================================
@@ -1174,6 +1261,42 @@ void dequant_nf4_bf16(Context& ctx, const uint8_t* packed_w,
             else          launch(std::false_type{}, std::false_type{}, std::false_type{});
         }
     }
+}
+
+sycl::event quantize_q8_64_bf16(Context& ctx, const bf16* input,
+                                int8_t* q8_out, float* scales_out,
+                                size_t num_blocks,
+                                const int* selected,
+                                int blocks_per_rank) {
+    if (num_blocks == 0) return {};
+    if (!input || !q8_out || !scales_out) {
+        throw AurexException("quantize_q8_64_bf16: null pointer");
+    }
+    return ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(num_blocks), sycl::range<1>(1)),
+        EsimdQuantizeQ8_64Bf16Kernel{
+            reinterpret_cast<const uint16_t*>(input), q8_out, scales_out,
+            num_blocks, selected, blocks_per_rank});
+}
+
+sycl::event fused_gate_up_swiglu_f32_to_16(Context& ctx, const float* gate_up_f32,
+                                          void* out, DType out_dtype,
+                                          int rows, int intermediate) {
+    if (rows <= 0 || intermediate <= 0) return {};
+    if (!gate_up_f32 || !out || (out_dtype != DType::BF16 && out_dtype != DType::F16)) {
+        throw AurexException("fused_gate_up_swiglu_f32_to_16: invalid args or out_dtype");
+    }
+    const size_t chunks = static_cast<size_t>((intermediate + 31) / 32);
+    const sycl::nd_range<2> ndr(
+        sycl::range<2>(static_cast<size_t>(rows), chunks), sycl::range<2>(1, 1));
+    if (out_dtype == DType::F16) {
+        return ctx.sycl_queue().parallel_for(
+            ndr, EsimdFusedGateUpSwigluF32To16Kernel<f16>{
+                     gate_up_f32, static_cast<f16*>(out), rows, intermediate});
+    }
+    return ctx.sycl_queue().parallel_for(
+        ndr, EsimdFusedGateUpSwigluF32To16Kernel<bf16>{
+                 gate_up_f32, static_cast<bf16*>(out), rows, intermediate});
 }
 
 } // namespace aurex

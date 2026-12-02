@@ -1867,6 +1867,311 @@ void test_phase2_llm_ext_ops(Context& ctx) {
         }
         std::printf("  [PASS] gdn_decode_rows_esimd_bf16 (rows=%d bitwise parity vs single-row)\n", rows);
     }
+
+    // 11. Phase 3: hc_mix_reduce_bf16, hc_inject_add_bf16, generic HC grouped_rms/down_inject/up_mix
+    {
+        const int rows = 2, G = 4, D = 37;
+        std::vector<bf16> hN(rows * G * D), hMix(rows * G * D), hY(rows * D), hH(rows * G * D);
+        std::vector<float> hInjF(rows * G), hNormW(G * D);
+        std::vector<bf16> hInjB(rows * G);
+        for (auto& v : hN) v = bf16(dist(rng) * 0.5f);
+        for (auto& v : hMix) v = bf16(dist(rng) * 0.5f);
+        for (auto& v : hY) v = bf16(dist(rng) * 0.5f);
+        for (auto& v : hH) v = bf16(dist(rng) * 0.5f);
+        for (size_t i = 0; i < hInjF.size(); ++i) { hInjF[i] = 0.5f + 0.2f * dist(rng); hInjB[i] = bf16(hInjF[i]); }
+        for (auto& v : hNormW) v = 0.1f * dist(rng);
+
+        auto* dN = static_cast<bf16*>(arena.allocate(hN.size() * 2));
+        auto* dMix = static_cast<bf16*>(arena.allocate(hMix.size() * 2));
+        auto* dOut = static_cast<bf16*>(arena.allocate(rows * D * 2));
+        auto* dH = static_cast<bf16*>(arena.allocate(hH.size() * 2));
+        auto* dY = static_cast<bf16*>(arena.allocate(hY.size() * 2));
+        auto* dInjF = static_cast<float*>(arena.allocate(hInjF.size() * 4));
+        auto* dInjB = static_cast<bf16*>(arena.allocate(hInjB.size() * 2));
+        auto* dNormW = static_cast<float*>(arena.allocate(hNormW.size() * 4));
+        auto* dNormOut = static_cast<bf16*>(arena.allocate(hH.size() * 2));
+        ctx.copy_sync(dN, hN.data(), hN.size() * 2);
+        ctx.copy_sync(dMix, hMix.data(), hMix.size() * 2);
+        ctx.copy_sync(dY, hY.data(), hY.size() * 2);
+        ctx.copy_sync(dInjF, hInjF.data(), hInjF.size() * 4);
+        ctx.copy_sync(dInjB, hInjB.data(), hInjB.size() * 2);
+        ctx.copy_sync(dNormW, hNormW.data(), hNormW.size() * 4);
+
+        for (bool sig : {false, true}) {
+            hc_mix_reduce_bf16(ctx, dN, dMix, dOut, rows, D, G, sig);
+            ctx.sync_compute();
+            std::vector<bf16> got(rows * D);
+            ctx.copy_sync(got.data(), dOut, got.size() * 2);
+            for (int r = 0; r < rows; ++r) {
+                for (int d = 0; d < D; ++d) {
+                    float s = 0.0f;
+                    for (int g = 0; g < G; ++g) {
+                        size_t off = (static_cast<size_t>(r) * G + g) * D + d;
+                        float m = static_cast<float>(hMix[off]);
+                        if (sig) m = static_cast<float>(bf16(1.0f / (1.0f + std::exp(-m))));
+                        s += m * static_cast<float>(hN[off]);
+                    }
+                    float ref = static_cast<float>(bf16(s / G));
+                    if (std::fabs(static_cast<float>(got[r * D + d]) - ref) > 0.015f) {
+                        throw std::runtime_error("hc_mix_reduce_bf16 mismatch");
+                    }
+                }
+            }
+        }
+        ctx.copy_sync(dH, hH.data(), hH.size() * 2);
+        hc_inject_add_bf16(ctx, dH, dY, dInjF, DType::F32, rows, D, G);
+        hc_inject_add_bf16(ctx, dH, dY, dInjB, DType::BF16, rows, D, G);
+        hc_inject_add_grouped_rms_norm_bf16(ctx, dH, nullptr, nullptr, dNormW, dNormOut, 1e-6f, rows, G, D, true);
+        ctx.sync_compute();
+        std::vector<bf16> gotH(hH.size()), gotN(hH.size());
+        ctx.copy_sync(gotH.data(), dH, gotH.size() * 2);
+        ctx.copy_sync(gotN.data(), dNormOut, gotN.size() * 2);
+        for (int r = 0; r < rows; ++r) {
+            for (int g = 0; g < G; ++g) {
+                double sq = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    size_t off = (static_cast<size_t>(r) * G + g) * D + d;
+                    bf16 h1 = bf16(static_cast<float>(hH[off]) + hInjF[r * G + g] * static_cast<float>(hY[r * D + d]));
+                    bf16 h2 = bf16(static_cast<float>(h1) + static_cast<float>(hInjB[r * G + g]) * static_cast<float>(hY[r * D + d]));
+                    if (gotH[off] != h2) throw std::runtime_error("hc_inject_add_bf16 mismatch");
+                    sq += static_cast<double>(static_cast<float>(h2)) * static_cast<float>(h2);
+                }
+                float inv = 1.0f / std::sqrt(static_cast<float>(sq / D) + 1e-6f);
+                for (int d = 0; d < D; ++d) {
+                    size_t off = (static_cast<size_t>(r) * G + g) * D + d;
+                    float ref = static_cast<float>(gotH[off]) * inv * (1.0f + hNormW[g * D + d]);
+                    if (std::fabs(static_cast<float>(gotN[off]) - ref) > 0.02f) {
+                        throw std::runtime_error("hc_inject_add_grouped_rms_norm_bf16 odd D mismatch");
+                    }
+                }
+            }
+        }
+        // Generic HC down_inject & up_mix (odd lowrank=19, groups=3, D=21)
+        const int lr = 19, gg = 3, dd = 21, rr = 2;
+        std::vector<bf16> gn(rr * gg * dd), gwd(lr * gg * dd), gwi(gg * gg * dd), gwu(gg * dd * lr);
+        for (auto& v : gn) v = bf16(dist(rng) * 0.25f);
+        for (auto& v : gwd) v = bf16(dist(rng) * 0.25f);
+        for (auto& v : gwi) v = bf16(dist(rng) * 0.25f);
+        for (auto& v : gwu) v = bf16(dist(rng) * 0.25f);
+        auto* dGn = static_cast<bf16*>(arena.allocate(gn.size() * 2));
+        auto* dGwd = static_cast<bf16*>(arena.allocate(gwd.size() * 2));
+        auto* dGwi = static_cast<bf16*>(arena.allocate(gwi.size() * 2));
+        auto* dGwu = static_cast<bf16*>(arena.allocate(gwu.size() * 2));
+        auto* dGact = static_cast<bf16*>(arena.allocate((rr * lr + 4) * 2));
+        auto* dGinj = static_cast<float*>(arena.allocate(rr * gg * 4));
+        auto* dGx = static_cast<bf16*>(arena.allocate(rr * dd * 2));
+        ctx.copy_sync(dGn, gn.data(), gn.size() * 2);
+        ctx.copy_sync(dGwd, gwd.data(), gwd.size() * 2);
+        ctx.copy_sync(dGwi, gwi.data(), gwi.size() * 2);
+        ctx.copy_sync(dGwu, gwu.data(), gwu.size() * 2);
+        hc_decode_down_inject_bf16(ctx, dGn, dGwd, dGwi, dGact + 1, dGinj, lr, dd, gg, rr);
+        hc_decode_up_mix_bf16(ctx, dGact + 1, dGwu, dGn, dGx, lr, dd, gg, rr);
+        ctx.sync_compute();
+        std::vector<bf16> gotGact(rr * lr), gotGx(rr * dd);
+        ctx.copy_sync(gotGact.data(), dGact + 1, gotGact.size() * 2);
+        ctx.copy_sync(gotGx.data(), dGx, gotGx.size() * 2);
+        for (int r = 0; r < rr; ++r) {
+            for (int i = 0; i < lr; ++i) {
+                float acc = 0.0f;
+                for (int k = 0; k < gg * dd; ++k)
+                    acc += static_cast<float>(gwd[i * gg * dd + k]) * static_cast<float>(gn[r * gg * dd + k]);
+                float v = static_cast<float>(bf16(acc)) / gg;
+                float ref = v / (1.0f + std::exp(-v));
+                if (std::fabs(static_cast<float>(gotGact[r * lr + i]) - ref) > 0.02f) {
+                    throw std::runtime_error("hc_decode_down_inject_bf16 generic mismatch");
+                }
+            }
+            for (int d = 0; d < dd; ++d) {
+                float mixs = 0.0f;
+                for (int g = 0; g < gg; ++g) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < lr; ++k)
+                        acc += static_cast<float>(gwu[(g * dd + d) * lr + k]) * static_cast<float>(gotGact[r * lr + k]);
+                    float u = static_cast<float>(bf16(acc));
+                    float m = static_cast<float>(bf16(1.0f / (1.0f + std::exp(-u))));
+                    mixs += m * static_cast<float>(gn[r * gg * dd + g * dd + d]);
+                }
+                if (std::fabs(static_cast<float>(gotGx[r * dd + d]) - mixs / gg) > 0.02f) {
+                    throw std::runtime_error("hc_decode_up_mix_bf16 generic mismatch");
+                }
+            }
+        }
+        std::printf("  [PASS] Phase 3 HC ops (mix_reduce, inject_add, generic grouped_rms/down_inject/up_mix)\n");
+    }
+
+    // 12. Phase 3: moe_ordered_accumulate_rows_bf16 + moe_merge_compact_down_q36_f32
+    {
+        const int T = 3, topK = 4, H = 53;
+        std::vector<float> hDown(T * topK * H), hW(T * topK), hCpu(2 * H);
+        std::vector<bf16> hSh(T * H), hSg(T);
+        for (auto& v : hDown) v = dist(rng) * 0.5f;
+        for (auto& v : hW) v = 0.25f + 0.1f * dist(rng);
+        for (auto& v : hCpu) v = dist(rng) * 0.5f;
+        for (auto& v : hSh) v = bf16(dist(rng) * 0.5f);
+        for (auto& v : hSg) v = bf16(dist(rng));
+        auto* dDown = static_cast<float*>(arena.allocate(hDown.size() * 4));
+        auto* dW = static_cast<float*>(arena.allocate(hW.size() * 4));
+        auto* dCpu = static_cast<float*>(arena.allocate(hCpu.size() * 4));
+        auto* dSh = static_cast<bf16*>(arena.allocate(hSh.size() * 2));
+        auto* dSg = static_cast<bf16*>(arena.allocate(hSg.size() * 2));
+        auto* dY = static_cast<bf16*>(arena.allocate(T * H * 2));
+        ctx.copy_sync(dDown, hDown.data(), hDown.size() * 4);
+        ctx.copy_sync(dW, hW.data(), hW.size() * 4);
+        ctx.copy_sync(dCpu, hCpu.data(), hCpu.size() * 4);
+        ctx.copy_sync(dSh, hSh.data(), hSh.size() * 2);
+        ctx.copy_sync(dSg, hSg.data(), hSg.size() * 2);
+
+        MoeCpuHostRowsDesc hr[3]{};
+        for (int t = 0; t < T; ++t) {
+            hr[t].values = dCpu;
+            hr[t].rows = 2;
+            hr[t].rank_to_row[1] = (t % 2);
+            hr[t].has_host_weights = 1;
+            for (int k = 0; k < topK; ++k) hr[t].host_weights[k] = hW[t * topK + k];
+        }
+        moe_ordered_accumulate_rows_bf16(ctx, dDown, nullptr, dY, T, topK, H, dSh, dSg, hr);
+        ctx.sync_compute();
+        std::vector<bf16> gotY(T * H);
+        ctx.copy_sync(gotY.data(), dY, gotY.size() * 2);
+        for (int t = 0; t < T; ++t) {
+            float ga = 1.0f / (1.0f + std::exp(-static_cast<float>(hSg[t])));
+            for (int d = 0; d < H; ++d) {
+                float acc = 0.0f;
+                for (int k = 0; k < topK; ++k) {
+                    int cr = hr[t].rank_to_row[k];
+                    float val = (cr >= 0) ? hCpu[cr * H + d] : hDown[(t * topK + k) * H + d];
+                    acc += hW[t * topK + k] * val;
+                }
+                bf16 r = bf16(acc);
+                float ref = static_cast<float>(bf16(static_cast<float>(r) + ga * static_cast<float>(hSh[t * H + d])));
+                if (std::fabs(static_cast<float>(gotY[t * H + d]) - ref) > 0.02f) {
+                    throw std::runtime_error("moe_ordered_accumulate_rows_bf16 mismatch");
+                }
+            }
+        }
+
+        // Q36 compact merge
+        const int acts = 4, Hm = 32, tm = 2, km = 2;
+        std::vector<float> hMd(acts * Hm), hMw(tm * km, 0.5f);
+        for (auto& v : hMd) v = dist(rng) * 0.5f;
+        std::vector<int> hTok = {0, 1, 0, 1};
+        std::vector<int> hInv = {0, 2, 1, 3};
+        auto* dMd = static_cast<float*>(arena.allocate(hMd.size() * 4));
+        auto* dMw = static_cast<float*>(arena.allocate(hMw.size() * 4));
+        auto* dTok = static_cast<int*>(arena.allocate(hTok.size() * 4));
+        auto* dInv = static_cast<int*>(arena.allocate(hInv.size() * 4));
+        auto* dSum = static_cast<int64_t*>(arena.allocate(tm * Hm * 8));
+        auto* dBad = static_cast<int*>(arena.allocate(4));
+        ctx.copy_sync(dMd, hMd.data(), hMd.size() * 4);
+        ctx.copy_sync(dMw, hMw.data(), hMw.size() * 4);
+        ctx.copy_sync(dTok, hTok.data(), hTok.size() * 4);
+        ctx.copy_sync(dInv, hInv.data(), hInv.size() * 4);
+        ctx.sycl_queue().memset(dSum, 0, tm * Hm * 8);
+        ctx.sycl_queue().memset(dBad, 0, 4);
+        moe_merge_compact_down_q36_f32(ctx, dMd, dTok, dInv, dMw, dSum, dBad, 0, acts, km, Hm);
+        ctx.sync_compute();
+        std::vector<int64_t> gotSum(tm * Hm);
+        int gotBad = -1;
+        ctx.copy_sync(gotSum.data(), dSum, gotSum.size() * 8);
+        ctx.copy_sync(&gotBad, dBad, 4);
+        if (gotBad != 0) throw std::runtime_error("moe_merge_compact_down_q36_f32 unexpected invalid");
+        for (int t = 0; t < tm; ++t) {
+            for (int j = 0; j < Hm; ++j) {
+                int64_t ref = 0;
+                for (int k = 0; k < km; ++k) {
+                    int p = hInv[t * km + k];
+                    ref += static_cast<int64_t>(std::nearbyint(0.5f * hMd[p * Hm + j] * 68719476736.0f));
+                }
+                if (std::llabs(gotSum[t * Hm + j] - ref) > 1) {
+                    throw std::runtime_error("moe_merge_compact_down_q36_f32 sum mismatch");
+                }
+            }
+        }
+        std::printf("  [PASS] moe_ordered_accumulate_rows_bf16 & moe_merge_compact_down_q36_f32\n");
+    }
+
+    // 13. Phase 3: quantize_q8_64_bf16 & fused_gate_up_swiglu_f32_to_16
+    {
+        const size_t nblk = 6;
+        std::vector<bf16> hIn(nblk * 64);
+        for (auto& v : hIn) v = bf16(dist(rng) * 3.0f);
+        for (int i = 0; i < 64; ++i) hIn[64 + i] = bf16(0.0f); // zero block
+        hIn[2 * 64 + 7] = bf16(std::numeric_limits<float>::quiet_NaN());
+        hIn[2 * 64 + 9] = bf16(std::numeric_limits<float>::infinity());
+        // Extreme finite BF16 max + exact half-tie (63.5 -> 64) in block 3
+        for (int i = 0; i < 64; ++i) hIn[3 * 64 + i] = bf16(0.0f);
+        auto bf16_from_bits = [](uint16_t b) { bf16 v; std::memcpy(&v, &b, 2); return v; };
+        hIn[3 * 64 + 0] = bf16_from_bits(0x7f7fu);
+        hIn[3 * 64 + 1] = bf16_from_bits(0xff7fu);
+        hIn[3 * 64 + 2] = bf16_from_bits(0x7effu);
+        hIn[3 * 64 + 3] = bf16_from_bits(0xfeffu);
+        hIn[3 * 64 + 4] = bf16_from_bits(0x7f80u);
+        hIn[3 * 64 + 5] = bf16_from_bits(0x7fc1u);
+        std::vector<int> hSel = {0, -1, 1}; // 2 blocks/rank -> rank 1 (blocks 2,3) skipped
+        auto* dIn = static_cast<bf16*>(arena.allocate(hIn.size() * 2));
+        auto* dQ8 = static_cast<int8_t*>(arena.allocate(hIn.size()));
+        auto* dSc = static_cast<float*>(arena.allocate(nblk * 4));
+        auto* dSel = static_cast<int*>(arena.allocate(hSel.size() * 4));
+        ctx.copy_sync(dIn, hIn.data(), hIn.size() * 2);
+        ctx.copy_sync(dSel, hSel.data(), hSel.size() * 4);
+        ctx.sycl_queue().memset(dQ8, 0x55, hIn.size());
+        quantize_q8_64_bf16(ctx, dIn, dQ8, dSc, nblk, dSel, 2);
+        ctx.sync_compute();
+        std::vector<int8_t> gotQ(hIn.size());
+        std::vector<float> gotS(nblk);
+        ctx.copy_sync(gotQ.data(), dQ8, gotQ.size());
+        ctx.copy_sync(gotS.data(), dSc, gotS.size() * 4);
+        if (gotQ[2 * 64] != 0x55) throw std::runtime_error("quantize_q8_64_bf16 did not skip masked rank");
+        if (gotS[1] != 0.0f || gotQ[64] != 0) throw std::runtime_error("quantize_q8_64_bf16 zero block mismatch");
+        quantize_q8_64_bf16(ctx, dIn, dQ8, dSc, nblk);
+        ctx.sync_compute();
+        ctx.copy_sync(gotQ.data(), dQ8, gotQ.size());
+        ctx.copy_sync(gotS.data(), dSc, gotS.size() * 4);
+        if (gotQ[2 * 64 + 7] != 0 || gotQ[2 * 64 + 9] != 0) {
+            throw std::runtime_error("quantize_q8_64_bf16 NaN/Inf not zeroed");
+        }
+        if (gotQ[3 * 64 + 0] != 127 || gotQ[3 * 64 + 1] != -127 ||
+            gotQ[3 * 64 + 2] != 64  || gotQ[3 * 64 + 3] != -64  ||
+            gotQ[3 * 64 + 4] != 0   || gotQ[3 * 64 + 5] != 0) {
+            throw std::runtime_error("quantize_q8_64_bf16 extreme max/half-tie mismatch");
+        }
+        for (size_t b = 0; b < nblk; ++b) {
+            float mx = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                float f = static_cast<float>(hIn[b * 64 + i]);
+                if (std::isfinite(f)) mx = std::max(mx, std::fabs(f));
+            }
+            if (std::fabs(gotS[b] - mx / 127.0f) > 1e-6f) throw std::runtime_error("quantize_q8_64_bf16 scale mismatch");
+        }
+
+        // fused_gate_up_swiglu_f32_to_16 (BF16 & F16)
+        const int r = 3, inter = 71;
+        std::vector<float> hGu(r * 2 * inter);
+        for (auto& v : hGu) v = dist(rng) * 2.0f;
+        auto* dGu = static_cast<float*>(arena.allocate(hGu.size() * 4));
+        auto* dOB = static_cast<bf16*>(arena.allocate(r * inter * 2));
+        auto* dOH = static_cast<f16*>(arena.allocate(r * inter * 2));
+        ctx.copy_sync(dGu, hGu.data(), hGu.size() * 4);
+        fused_gate_up_swiglu_f32_to_16(ctx, dGu, dOB, DType::BF16, r, inter);
+        fused_gate_up_swiglu_f32_to_16(ctx, dGu, dOH, DType::F16, r, inter);
+        ctx.sync_compute();
+        std::vector<bf16> gotOB(r * inter);
+        std::vector<f16> gotOH(r * inter);
+        ctx.copy_sync(gotOB.data(), dOB, gotOB.size() * 2);
+        ctx.copy_sync(gotOH.data(), dOH, gotOH.size() * 2);
+        for (int i = 0; i < r; ++i) {
+            for (int j = 0; j < inter; ++j) {
+                float g = hGu[i * 2 * inter + j];
+                float u = hGu[i * 2 * inter + inter + j];
+                float ref = (g / (1.0f + std::exp(-g))) * u;
+                if (std::fabs(static_cast<float>(gotOB[i * inter + j]) - ref) > 0.03f ||
+                    std::fabs(static_cast<float>(gotOH[i * inter + j]) - ref) > 0.02f) {
+                    throw std::runtime_error("fused_gate_up_swiglu_f32_to_16 mismatch");
+                }
+            }
+        }
+        std::printf("  [PASS] quantize_q8_64_bf16 & fused_gate_up_swiglu_f32_to_16 (BF16 + F16)\n");
+    }
 }
 
 int main(int argc, char** argv) {

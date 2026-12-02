@@ -108,4 +108,19 @@ void dequant_nf4_bf16(Context& ctx, const uint8_t* packed_w,
                       int in_features, int blocksize, bool transpose_out = true,
                       const float* quant_map = nullptr);
 
+// 8. Block-64 Symmetric BF16 -> INT8 + F32 Scale Quantization (exact RTE, NaN/Inf -> 0):
+//    input: [num_blocks * 64] BF16, q8_out: [num_blocks * 64] I8, scales_out: [num_blocks] F32.
+//    Optional rank mask: if selected != nullptr and blocks_per_rank > 0, skips blocks where selected[block / blocks_per_rank] < 0.
+sycl::event quantize_q8_64_bf16(Context& ctx, const bf16* input,
+                                int8_t* q8_out, float* scales_out,
+                                size_t num_blocks,
+                                const int* selected = nullptr,
+                                int blocks_per_rank = 0);
+
+// 9. F32 Gate+Up -> BF16 or F16 SwiGLU:
+//    gate_up_f32: [rows, 2 * intermediate] F32, out: [rows, intermediate] BF16 or F16.
+sycl::event fused_gate_up_swiglu_f32_to_16(Context& ctx, const float* gate_up_f32,
+                                          void* out, DType out_dtype,
+                                          int rows, int intermediate);
+
 } // namespace aurex

@@ -54,6 +54,32 @@ void hc_inject_add_grouped_rms_norm_bf16(
     int group_dim,
     bool plus_one = true);
 
+// Hyper-Connection stream mix reduction:
+//   out[r, d] = bf16((1 / groups) * sum_g (m * N[r, g * group_dim + d]))
+// where m = apply_sigmoid_to_mix ? float(bf16(sigmoid(mix))) : float(mix).
+void hc_mix_reduce_bf16(
+    Context& ctx,
+    const bf16* N,
+    const bf16* mix,
+    bf16* out,
+    int rows,
+    int group_dim,
+    int groups,
+    bool apply_sigmoid_to_mix = false);
+
+// Hyper-Connection residual injection add:
+//   H[r, g * group_dim + d] = bf16(H[r, g * group_dim + d] + inj[r, g] * y[r, d])
+// Supports inj_dtype == DType::F32 or DType::BF16.
+void hc_inject_add_bf16(
+    Context& ctx,
+    bf16* H,
+    const bf16* y,
+    const void* inj,
+    DType inj_dtype,
+    int rows,
+    int group_dim,
+    int groups);
+
 // Fused Hyper-Connection down projection + optional block_inject projection:
 //   act[r, row] = bf16(v * sigmoid(v)), v = float(bf16(dot(w_down[row], N[r]))) / groups
 //   inj[r, g]   = 2 * sigmoid(v),       v = float(bf16(dot(w_inject[g], N[r]))) / groups
@@ -214,6 +240,49 @@ sycl::event moe_ordered_accumulate_bf16(
     const bf16* shared_out,
     const bf16* shared_gate,
     bf16* y,
+    int top_k,
+    int hidden,
+    const sycl::event* dep_event = nullptr);
+
+// Per-token CPU pinned host rows descriptor for multi-token ordered MoE accumulate (top_k <= 16).
+struct MoeCpuHostRowsDesc {
+    const float* values = nullptr;
+    int rows = 0;
+    int rank_to_row[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    float host_weights[16] = {};
+    int has_host_weights = 0;
+};
+
+// Multi-token ordered MoE accumulate (tokens >= 1, arbitrary hidden, optional host rows / shared expert).
+// - When host_rows != nullptr (tokens in 1..4): uses per-token host_rows[t] (falling back to weights if !has_host_weights).
+// - When host_rows == nullptr: uses device weights[tokens, top_k] and optional single-token cpu_values_t0/rank_to_row_t0.
+sycl::event moe_ordered_accumulate_rows_bf16(
+    Context& ctx,
+    const float* down_acc,
+    const float* weights,
+    bf16* y,
+    int tokens,
+    int top_k,
+    int hidden,
+    const bf16* shared_out = nullptr,
+    const bf16* shared_gate = nullptr,
+    const MoeCpuHostRowsDesc* host_rows = nullptr,
+    const float* cpu_values_t0 = nullptr,
+    const int* rank_to_row_t0 = nullptr,
+    const sycl::event* dep_event = nullptr);
+
+// Deterministic race-free Q36 fixed-point merge of compact MoE prefill down tiles into int64_t sum[tokens, hidden].
+// Each token is owned by its first activation in [first, first + acts). Flags *invalid = 1 on |term| > 2^20 or NaN/Inf.
+sycl::event moe_merge_compact_down_q36_f32(
+    Context& ctx,
+    const float* down,
+    const int* tokens,
+    const int* inverse,
+    const float* weights,
+    int64_t* sum_q36,
+    int* invalid,
+    int first,
+    int acts,
     int top_k,
     int hidden,
     const sycl::event* dep_event = nullptr);
