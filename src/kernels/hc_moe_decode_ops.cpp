@@ -20,9 +20,39 @@ using fp16 = f16;
 
 namespace {
 
-constexpr int kNf4LutF32Bytes  = 16 * 4;        // 64 B: 16-entry exact FP32 NF4 codebook in SLM[0..64)
-constexpr int kNestedQmapSlmOff = 64;          // 1024 B: 256-entry float nested_quant_map in SLM[64..1088)
-constexpr int kMoeBaseSlmBytes  = 1088;        // 1088 B total static LUTs in SLM (64B-aligned)
+constexpr int kNf4LutHalf2Bytes = 256 * 4;       // 1024 B: 256-entry half2 byte-pair NF4 LUT in SLM[0..1024)
+constexpr int kNestedQmapSlmOff = 1024;        // 1024 B: 256-entry float nested_quant_map in SLM[1024..2048)
+constexpr int kMoeBaseSlmBytes  = 2048;        // 2048 B total static LUTs in SLM (64B-aligned)
+
+SYCL_ESIMD_FUNCTION inline esimd_simd<fp16, 32> decode_std_nf4_h32(esimd_simd<uint8_t, 32> nib) {
+    auto m0 = (nib & uint8_t(1)) != uint8_t(0);
+    auto m1 = (nib & uint8_t(2)) != uint8_t(0);
+    auto m2 = (nib & uint8_t(4)) != uint8_t(0);
+    auto m3 = (nib & uint8_t(8)) != uint8_t(0);
+    esimd_simd<fp16, 32> t0 = esimd::merge(
+        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[1])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[0])),  m0);
+    esimd_simd<fp16, 32> t1 = esimd::merge(
+        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[3])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[2])),  m0);
+    esimd_simd<fp16, 32> t2 = esimd::merge(
+        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[5])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[4])),  m0);
+    esimd_simd<fp16, 32> t3 = esimd::merge(
+        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[7])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[6])),  m0);
+    esimd_simd<fp16, 32> t4 = esimd::merge(
+        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[9])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[8])),  m0);
+    esimd_simd<fp16, 32> t5 = esimd::merge(
+        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[11])), esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[10])), m0);
+    esimd_simd<fp16, 32> t6 = esimd::merge(
+        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[13])), esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[12])), m0);
+    esimd_simd<fp16, 32> t7 = esimd::merge(
+        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[15])), esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[14])), m0);
+    esimd_simd<fp16, 32> u0 = esimd::merge(t1, t0, m1);
+    esimd_simd<fp16, 32> u1 = esimd::merge(t3, t2, m1);
+    esimd_simd<fp16, 32> u2 = esimd::merge(t5, t4, m1);
+    esimd_simd<fp16, 32> u3 = esimd::merge(t7, t6, m1);
+    esimd_simd<fp16, 32> v0 = esimd::merge(u1, u0, m2);
+    esimd_simd<fp16, 32> v1 = esimd::merge(u3, u2, m2);
+    return esimd::merge(v1, v0, m3);
+}
 
 SYCL_ESIMD_FUNCTION inline float reduce_simd32(esimd_simd<float, 32> v) {
     esimd_simd<float, 16> s16 = v.template select<16, 1>(0) + v.template select<16, 1>(16);
@@ -683,12 +713,16 @@ struct EsimdMoeNested256GateUpSwigluKernel {
         esimd::slm_init<kSlmBytes>();
         const int lid = static_cast<int>(it.get_local_linear_id());
 
-        // Populate 16-entry exact FP32 NF4 codebook in SLM[0..64).
-        if (lid < 16) {
-            esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid * 4), kDefaultNf4QuantMap[lid]);
+        // Populate 256-entry half2 byte-pair NF4 codebook in SLM[0..1024).
+        for (int b = lid; b < 256; b += kWg) {
+            const uint16_t u0 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[(b >> 4) & 0xF]));
+            const uint16_t u1 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[b & 0xF]));
+            esimd::slm_scalar_store<uint32_t>(
+                static_cast<uint32_t>(b * 4),
+                static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16));
         }
 
-        // Populate 256-entry nested_quant_map in SLM[64..1088).
+        // Populate 256-entry nested_quant_map in SLM[1024..2048).
         const float* qmap_src = nested_qmap;
         if (!qmap_src) {
             const int s0 = selected ? selected[0] : 0;
@@ -768,23 +802,23 @@ struct EsimdMoeNested256GateUpSwigluKernel {
                     const int k = k_base + (sub << 6);
                     const float gsc = gscv[sub];
                     const float usc = uscv[sub];
+                    // Issue 256-entry half2 SLM gather for gate while decoding up via pure ALU.
+                    esimd_simd<uint32_t, 32> goff =
+                        esimd::convert<uint32_t>(gwb.template select<32, 1>(sub * 32).read()) << 2;
+                    esimd_simd<uint32_t, 32> gpairs = esimd::slm_gather<uint32_t, 32>(goff);
+
                     esimd_simd<bf16, 64> x64 = esimd::block_load<bf16, 64>(token_x + k, props_x64);
-                    const esimd_simd<float, 32> xe = esimd::convert<float>(x64.template select<32, 2>(0).read());
-                    const esimd_simd<float, 32> xo = esimd::convert<float>(x64.template select<32, 2>(1).read());
-
-                    const esimd_simd<uint8_t, 32> graw = gwb.template select<32, 1>(sub * 32).read();
-                    const esimd_simd<float, 32> gwe = esimd::slm_gather<float, 32>(
-                        esimd::convert<uint32_t>(graw >> uint8_t(4)) << 2);
-                    const esimd_simd<float, 32> gwo = esimd::slm_gather<float, 32>(
-                        esimd::convert<uint32_t>(graw & uint8_t(0xF)) << 2);
-                    g_acc += (gwe * xe + gwo * xo) * gsc;
-
                     const esimd_simd<uint8_t, 32> uraw = uwb.template select<32, 1>(sub * 32).read();
-                    const esimd_simd<float, 32> uwe = esimd::slm_gather<float, 32>(
-                        esimd::convert<uint32_t>(uraw >> uint8_t(4)) << 2);
-                    const esimd_simd<float, 32> uwo = esimd::slm_gather<float, 32>(
-                        esimd::convert<uint32_t>(uraw & uint8_t(0xF)) << 2);
-                    u_acc += (uwe * xe + uwo * xo) * usc;
+                    const esimd_simd<float, 32> uwe = esimd::convert<float>(decode_std_nf4_h32(uraw >> uint8_t(4)));
+                    const esimd_simd<float, 32> uwo = esimd::convert<float>(decode_std_nf4_h32(uraw & uint8_t(0xF)));
+                    u_acc += (uwe * esimd::convert<float>(x64.template select<32, 2>(0).read())
+                            + uwo * esimd::convert<float>(x64.template select<32, 2>(1).read())) * usc;
+
+                    auto gh64 = gpairs.template bit_cast_view<fp16>();
+                    g_acc += (esimd::convert<float>(gh64.template select<32, 1>(0).read())
+                                  * esimd::convert<float>(x64.template select<32, 1>(0).read())
+                            + esimd::convert<float>(gh64.template select<32, 1>(32).read())
+                                  * esimd::convert<float>(x64.template select<32, 1>(32).read())) * gsc;
                 }
             };
 
@@ -833,10 +867,14 @@ struct EsimdMoeNested256GateUpSwigluKernel {
 };
 
 // Grouped Nested256 NF4 Down projection to F32 rank accumulator.
-// 1 thread per (expert, out_row), 16 threads/WG. Processes 128 weights (64 B) per step.
-// For Qwen4Exp intermediate=640, hidden=2560, 4 active experts -> 10,240 threads (640 WGs).
+// 4 consecutive output rows per thread (kWg=32 -> 128 output rows/WG):
+//   - Reuses in_h[0..intermediate) 4x in registers (4x fewer loads & bf16->f32 converts)
+//   - 256-entry half2 byte-pair NF4 LUT in SLM[0..1024) + nested_quant_map in SLM[1024..2048)
+//   - Zero 32-wide predicate masks (avoids IGC multi-row flag-register miscompilation)
+//   - Single coalesced 16B vector block_store<float, 4> to down_acc!
 struct EsimdMoeNested256DownToRankF32Kernel {
-    static constexpr int kWg = 16;
+    static constexpr int kWg = 32;
+    static constexpr int kRowsPerThread = 4;
 
     const MoeNf4NestedSlotDesc* slots;
     const int* selected;
@@ -854,8 +892,13 @@ struct EsimdMoeNested256DownToRankF32Kernel {
         esimd::slm_init<kMoeBaseSlmBytes>();
         const int lid = static_cast<int>(it.get_local_linear_id());
 
-        if (lid < 16) {
-            esimd::slm_scalar_store<float>(static_cast<uint32_t>(lid * 4), kDefaultNf4QuantMap[lid]);
+        // Populate 256-entry half2 byte-pair NF4 codebook in SLM[0..1024) (8 stores/thread at kWg=32).
+        for (int b = lid; b < 256; b += kWg) {
+            const uint16_t u0 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[(b >> 4) & 0xF]));
+            const uint16_t u1 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[b & 0xF]));
+            esimd::slm_scalar_store<uint32_t>(
+                static_cast<uint32_t>(b * 4),
+                static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16));
         }
 
         const float* qmap_src = nested_qmap;
@@ -863,28 +906,27 @@ struct EsimdMoeNested256DownToRankF32Kernel {
             const int s0 = selected ? selected[0] : 0;
             if (s0 >= 0) qmap_src = slots[s0].down_nested.nested_quant_map;
         }
-        if (qmap_src) {
-            for (int i = lid * 16; i < 256; i += kWg * 16) {
-                esimd_simd<float, 16> v = esimd::block_load<float, 16>(qmap_src + i);
-                esimd::slm_block_store<float, 16>(static_cast<uint32_t>(kNestedQmapSlmOff + i * 4), v);
-            }
+        if (qmap_src && lid < 16) {
+            esimd_simd<float, 16> v = esimd::block_load<float, 16>(qmap_src + lid * 16);
+            esimd::slm_block_store<float, 16>(static_cast<uint32_t>(kNestedQmapSlmOff + lid * 64), v);
         }
         esimd::barrier();
 
-        const int global_row = static_cast<int>(it.get_global_linear_id());
-        const int total_rows = num_experts * hidden;
-        if (global_row >= total_rows) return;
+        const int row_quads_per_exp = hidden >> 2;
+        const int global_quad = static_cast<int>(it.get_global_linear_id());
+        const int total_quads = num_experts * row_quads_per_exp;
+        if (global_quad >= total_quads) return;
 
-        const int expert_idx = global_row / hidden;
-        const int row = global_row % hidden;
+        const int expert_idx = global_quad / row_quads_per_exp;
+        const int row0 = (global_quad % row_quads_per_exp) << 2;
         const int slot_idx = selected ? selected[expert_idx] : expert_idx;
         if (slot_idx < 0) return;
 
         const MoeNf4NestedSlotDesc& slot = slots[slot_idx];
         const int half_k = intermediate >> 1;
         const int blocks_per_row = intermediate >> 6;
-        const uint8_t* dw_row = slot.down_packed + static_cast<size_t>(row) * half_k;
-        const size_t sbase = static_cast<size_t>(row) * blocks_per_row;
+        const uint8_t* dw_base = slot.down_packed + static_cast<size_t>(row0) * half_k;
+        const size_t sbase0 = static_cast<size_t>(row0) * blocks_per_row;
         const uint8_t* codes = slot.down_nested.codes;
         const float* n_abs = slot.down_nested.nested_absmax;
         const float n_off = slot.down_nested.offset;
@@ -899,50 +941,59 @@ struct EsimdMoeNested256DownToRankF32Kernel {
             esimd::cache_hint_L1<esimd::cache_hint::cached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
-        auto load_w64 = [&](int k) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, 64> {
-            auto u = esimd::block_load<uint32_t, 16>(
-                reinterpret_cast<const uint32_t*>(dw_row + (k >> 1)), props_w64);
-            return u.template bit_cast_view<uint8_t>().read();
-        };
+        esimd_simd<float, 32> acc0(0.0f), acc1(0.0f), acc2(0.0f), acc3(0.0f);
 
-        esimd_simd<float, 32> acc(0.0f);
-        auto process_128 = [&](esimd_simd<uint8_t, 64>& wb, int k_base,
-                               float sc0, float sc1) SYCL_ESIMD_FUNCTION {
-            const float sc[2] = {sc0, sc1};
-#pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int k = k_base + (sub << 6);
-                esimd_simd<bf16, 64> x64 = esimd::block_load<bf16, 64>(in_h + k, props_x64);
-                const esimd_simd<float, 32> xe = esimd::convert<float>(x64.template select<32, 2>(0).read());
-                const esimd_simd<float, 32> xo = esimd::convert<float>(x64.template select<32, 2>(1).read());
-                const esimd_simd<uint8_t, 32> raw = wb.template select<32, 1>(sub * 32).read();
-                const esimd_simd<float, 32> we = esimd::slm_gather<float, 32>(
-                    esimd::convert<uint32_t>(raw >> uint8_t(4)) << 2);
-                const esimd_simd<float, 32> wo = esimd::slm_gather<float, 32>(
-                    esimd::convert<uint32_t>(raw & uint8_t(0xF)) << 2);
-                acc += (we * xe + wo * xo) * sc[sub];
-            }
-        };
+        const int num_steps = intermediate >> 7; // intermediate / 128 (4 for I=512, 5 for I=640)
+        for (int s = 0; s < num_steps; ++s) {
+            const int k_base = s << 7;
+            // Load and convert 128 bf16 activations ONCE, reused across all 4 output rows!
+            esimd_simd<bf16, 64> x0_64 = esimd::block_load<bf16, 64>(in_h + k_base, props_x64);
+            esimd_simd<bf16, 64> x1_64 = esimd::block_load<bf16, 64>(in_h + k_base + 64, props_x64);
+            const esimd_simd<float, 32> x0_lo = esimd::convert<float>(x0_64.template select<32, 1>(0).read());
+            const esimd_simd<float, 32> x0_hi = esimd::convert<float>(x0_64.template select<32, 1>(32).read());
+            const esimd_simd<float, 32> x1_lo = esimd::convert<float>(x1_64.template select<32, 1>(0).read());
+            const esimd_simd<float, 32> x1_hi = esimd::convert<float>(x1_64.template select<32, 1>(32).read());
 
-        const int num_steps = intermediate >> 7; // intermediate / 128 (640 / 128 = 5)
-        auto w_cur = load_w64(0);
-        float sc0 = 0.0f, sc1 = 0.0f;
-        load_nested256_scales2(codes, n_abs, n_off, sbase, sc0, sc1);
-        for (int s = 0; s < num_steps - 1; ++s) {
-            auto w_nxt = load_w64((s + 1) << 7);
-            float nsc0 = 0.0f, nsc1 = 0.0f;
-            load_nested256_scales2(codes, n_abs, n_off, sbase + ((s + 1) << 1), nsc0, nsc1);
-            process_128(w_cur, s << 7, sc0, sc1);
-            w_cur = w_nxt;
-            sc0 = nsc0;
-            sc1 = nsc1;
+            // Prefetch all 4 rows' 64B weights concurrently to saturate memory pipes.
+            auto wu0 = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(0) * half_k + (k_base >> 1)), props_w64);
+            auto wu1 = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(1) * half_k + (k_base >> 1)), props_w64);
+            auto wu2 = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(2) * half_k + (k_base >> 1)), props_w64);
+            auto wu3 = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(3) * half_k + (k_base >> 1)), props_w64);
+
+            auto step_row = [&](esimd_simd<float, 32> cur_acc, size_t si,
+                                esimd_simd<uint32_t, 16> wu) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 32> {
+                float sc0 = 0.0f, sc1 = 0.0f;
+                load_nested256_scales2(codes, n_abs, n_off, si, sc0, sc1);
+                esimd_simd<uint8_t, 64> wb = wu.template bit_cast_view<uint8_t>().read();
+                esimd_simd<uint32_t, 32> p0 = esimd::slm_gather<uint32_t, 32>(
+                    esimd::convert<uint32_t>(wb.template select<32, 1>(0).read()) << 2);
+                esimd_simd<uint32_t, 32> p1 = esimd::slm_gather<uint32_t, 32>(
+                    esimd::convert<uint32_t>(wb.template select<32, 1>(32).read()) << 2);
+                auto h0 = p0.template bit_cast_view<fp16>();
+                auto h1 = p1.template bit_cast_view<fp16>();
+                cur_acc += (esimd::convert<float>(h0.template select<32, 1>(0).read()) * x0_lo
+                          + esimd::convert<float>(h0.template select<32, 1>(32).read()) * x0_hi) * sc0;
+                cur_acc += (esimd::convert<float>(h1.template select<32, 1>(0).read()) * x1_lo
+                          + esimd::convert<float>(h1.template select<32, 1>(32).read()) * x1_hi) * sc1;
+                return cur_acc;
+            };
+
+            acc0 = step_row(acc0, sbase0 + static_cast<size_t>(0) * blocks_per_row + (s << 1), wu0);
+            acc1 = step_row(acc1, sbase0 + static_cast<size_t>(1) * blocks_per_row + (s << 1), wu1);
+            acc2 = step_row(acc2, sbase0 + static_cast<size_t>(2) * blocks_per_row + (s << 1), wu2);
+            acc3 = step_row(acc3, sbase0 + static_cast<size_t>(3) * blocks_per_row + (s << 1), wu3);
         }
-        process_128(w_cur, (num_steps - 1) << 7, sc0, sc1);
+
+        esimd_simd<float, 4> out4;
+        out4[0] = reduce_simd32(acc0);
+        out4[1] = reduce_simd32(acc1);
+        out4[2] = reduce_simd32(acc2);
+        out4[3] = reduce_simd32(acc3);
 
         const int token = token_ids ? token_ids[expert_idx] : 0;
         const int rank = ranks ? ranks[expert_idx] : expert_idx;
-        const size_t out_pos = (static_cast<size_t>(token) * top_k + rank) * hidden + row;
-        down_acc[out_pos] = reduce_simd32(acc);
+        const size_t out_pos = (static_cast<size_t>(token) * top_k + rank) * hidden + row0;
+        esimd::block_store<float, 4>(down_acc + out_pos, out4);
     }
 };
 
@@ -996,6 +1047,7 @@ struct EsimdGdnDecodeBf16Kernel {
     int v_heads;
     float eps;
     float scale;
+    const float* state_in;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
@@ -1079,7 +1131,8 @@ struct EsimdGdnDecodeBf16Kernel {
             esimd::cache_hint_L1<esimd::cache_hint::streaming>,
             esimd::cache_hint_L2<esimd::cache_hint::write_back>};
 
-        float* s_base = state + static_cast<size_t>(hv) * kD * kD + c0;
+        const float* s_in_base = (state_in ? state_in : state) + static_cast<size_t>(hv) * kD * kD + c0;
+        float* s_out_base = state + static_cast<size_t>(hv) * kD * kD + c0;
         esimd_simd<float, 4> acc(0.0f);
 
         // Pass 1: 4-way batched coalesced read (populates L1/L2 for Pass 2).
@@ -1088,10 +1141,10 @@ struct EsimdGdnDecodeBf16Kernel {
             k16 *= decay;
 #pragma unroll
             for (int g = 0; g < 16; g += 4) {
-                const esimd_simd<float, 4> r0 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 0) * kD, props_s_ld);
-                const esimd_simd<float, 4> r1 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 1) * kD, props_s_ld);
-                const esimd_simd<float, 4> r2 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 2) * kD, props_s_ld);
-                const esimd_simd<float, 4> r3 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 3) * kD, props_s_ld);
+                const esimd_simd<float, 4> r0 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 0) * kD, props_s_ld);
+                const esimd_simd<float, 4> r1 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 1) * kD, props_s_ld);
+                const esimd_simd<float, 4> r2 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 2) * kD, props_s_ld);
+                const esimd_simd<float, 4> r3 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 3) * kD, props_s_ld);
                 acc += r0 * float(k16[g + 0]);
                 acc += r1 * float(k16[g + 1]);
                 acc += r2 * float(k16[g + 2]);
@@ -1108,14 +1161,14 @@ struct EsimdGdnDecodeBf16Kernel {
             esimd_simd<float, 16> q16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kQOff + row * 4));
 #pragma unroll
             for (int g = 0; g < 16; g += 4) {
-                const esimd_simd<float, 4> r0 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 0) * kD, props_s_ld) * decay + float(k16[g + 0]) * dval;
-                const esimd_simd<float, 4> r1 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 1) * kD, props_s_ld) * decay + float(k16[g + 1]) * dval;
-                const esimd_simd<float, 4> r2 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 2) * kD, props_s_ld) * decay + float(k16[g + 2]) * dval;
-                const esimd_simd<float, 4> r3 = esimd::block_load<float, 4>(s_base + static_cast<size_t>(row + g + 3) * kD, props_s_ld) * decay + float(k16[g + 3]) * dval;
-                esimd::block_store<float, 4>(s_base + static_cast<size_t>(row + g + 0) * kD, r0, props_s_st);
-                esimd::block_store<float, 4>(s_base + static_cast<size_t>(row + g + 1) * kD, r1, props_s_st);
-                esimd::block_store<float, 4>(s_base + static_cast<size_t>(row + g + 2) * kD, r2, props_s_st);
-                esimd::block_store<float, 4>(s_base + static_cast<size_t>(row + g + 3) * kD, r3, props_s_st);
+                const esimd_simd<float, 4> r0 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 0) * kD, props_s_ld) * decay + float(k16[g + 0]) * dval;
+                const esimd_simd<float, 4> r1 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 1) * kD, props_s_ld) * decay + float(k16[g + 1]) * dval;
+                const esimd_simd<float, 4> r2 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 2) * kD, props_s_ld) * decay + float(k16[g + 2]) * dval;
+                const esimd_simd<float, 4> r3 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 3) * kD, props_s_ld) * decay + float(k16[g + 3]) * dval;
+                esimd::block_store<float, 4>(s_out_base + static_cast<size_t>(row + g + 0) * kD, r0, props_s_st);
+                esimd::block_store<float, 4>(s_out_base + static_cast<size_t>(row + g + 1) * kD, r1, props_s_st);
+                esimd::block_store<float, 4>(s_out_base + static_cast<size_t>(row + g + 2) * kD, r2, props_s_st);
+                esimd::block_store<float, 4>(s_out_base + static_cast<size_t>(row + g + 3) * kD, r3, props_s_st);
                 out_v += r0 * float(q16[g + 0]);
                 out_v += r1 * float(q16[g + 1]);
                 out_v += r2 * float(q16[g + 2]);
@@ -1159,6 +1212,244 @@ struct EsimdGdnCommitConvHistoryKernel {
         } else {
             for (int i = 0; base + i < qkv_dim; ++i) {
                 dst[i] = static_cast<float>(linear_all[base + i]);
+            }
+        }
+    }
+};
+
+// Fused 2-step sequential ESIMD GDN decode (for MTP rows=2 verify windows).
+// Reads S from VRAM once, executes step 0 and step 1 in L2, and writes S back once.
+template <bool SigmoidGate>
+struct EsimdGdnDecode2StepBf16Kernel {
+    static constexpr int kD = 128;
+    static constexpr int kWg = 32;
+    static constexpr int kVCols = 4;
+    static constexpr int kQ0Off = 0;       // 512 B
+    static constexpr int kK0Off = 512;     // 512 B
+    static constexpr int kQ1Off = 1024;    // 512 B
+    static constexpr int kK1Off = 1536;    // 512 B
+    static constexpr int kRed0Off = 2048;  // 128 B
+    static constexpr int kRed1Off = 2176;  // 128 B
+    static constexpr int kRed2Off = 2304;  // 128 B
+    static constexpr int kRed3Off = 2432;  // 128 B
+    static constexpr int kSlmBytes = 2560;
+
+    const bf16* linear_all;
+    const bf16* conv_w;
+    const float* norm_w;
+    const float* a_log;
+    const bf16* dt_bias;
+    float* state;
+    const float* conv_state;
+    bf16* out;
+    int conv_head;
+    const int* conv_head_dev;
+    int q_heads;
+    int v_heads;
+    float eps;
+    float scale;
+    const float* state_in;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int hv = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int c0 = tid * kVCols;
+
+        const int group_size = v_heads / q_heads;
+        const int hk = hv / group_size;
+        const int q_dim = q_heads * kD;
+        const int v_dim = v_heads * kD;
+        const int qkv_dim = 2 * q_dim + v_dim;
+        const int linear_stride = qkv_dim + v_dim + 2 * v_heads;
+        const bf16* lin0 = linear_all;
+        const bf16* lin1 = linear_all + linear_stride;
+
+        const int raw_head = conv_head_dev ? conv_head_dev[0] : conv_head;
+        const int local_head = ((raw_head % 3) + 3) % 3;
+        const int row0 = local_head;
+        const int row1 = (local_head + 1) % 3;
+        const int row2 = (local_head + 2) % 3;
+
+        auto reduce4 = [](esimd_simd<float, 4> v) SYCL_ESIMD_FUNCTION -> float {
+            return (float(v[0]) + float(v[1])) + (float(v[2]) + float(v[3]));
+        };
+        auto silu4 = [](esimd_simd<float, 4> x) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
+            return x / (1.0f + esimd::exp(-x));
+        };
+        auto sigmoid4 = [](esimd_simd<float, 4> x) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
+            return 1.0f / (1.0f + esimd::exp(-x));
+        };
+        auto conv4_2step = [&](int ch_base, esimd_simd<float, 4>& o0, esimd_simd<float, 4>& o1) SYCL_ESIMD_FUNCTION {
+            const esimd_simd<float, 4> t0 = esimd::block_load<float, 4>(
+                conv_state + static_cast<size_t>(row0) * qkv_dim + ch_base);
+            const esimd_simd<float, 4> t1 = esimd::block_load<float, 4>(
+                conv_state + static_cast<size_t>(row1) * qkv_dim + ch_base);
+            const esimd_simd<float, 4> t2 = esimd::block_load<float, 4>(
+                conv_state + static_cast<size_t>(row2) * qkv_dim + ch_base);
+            const esimd_simd<float, 4> t3 = esimd::convert<float>(
+                esimd::block_load<bf16, 4>(lin0 + ch_base));
+            const esimd_simd<float, 4> t4 = esimd::convert<float>(
+                esimd::block_load<bf16, 4>(lin1 + ch_base));
+            esimd_simd<bf16, 16> w16 = esimd::block_load<bf16, 16>(
+                conv_w + static_cast<size_t>(ch_base) * 4);
+            const esimd_simd<float, 4> w0 = esimd::convert<float>(w16.template select<4, 4>(0).read());
+            const esimd_simd<float, 4> w1 = esimd::convert<float>(w16.template select<4, 4>(1).read());
+            const esimd_simd<float, 4> w2 = esimd::convert<float>(w16.template select<4, 4>(2).read());
+            const esimd_simd<float, 4> w3 = esimd::convert<float>(w16.template select<4, 4>(3).read());
+            o0 = silu4(t0 * w0 + t1 * w1 + t2 * w2 + t3 * w3);
+            o1 = silu4(t1 * w0 + t2 * w1 + t3 * w2 + t4 * w3);
+        };
+
+        esimd_simd<float, 4> q0, q1, k0, k1, v0, v1;
+        conv4_2step(hk * kD + c0, q0, q1);
+        conv4_2step(q_dim + hk * kD + c0, k0, k1);
+        conv4_2step(2 * q_dim + hv * kD + c0, v0, v1);
+
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRed0Off + tid * 4), reduce4(q0 * q0));
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRed1Off + tid * 4), reduce4(k0 * k0));
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRed2Off + tid * 4), reduce4(q1 * q1));
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRed3Off + tid * 4), reduce4(k1 * k1));
+        esimd::barrier();
+
+        const float q0_scale = 1.0f / esimd::sqrt(reduce_simd32(esimd::slm_block_load<float, 32>(kRed0Off)) + eps);
+        const float k0_scale = 1.0f / esimd::sqrt(reduce_simd32(esimd::slm_block_load<float, 32>(kRed1Off)) + eps);
+        const float q1_scale = 1.0f / esimd::sqrt(reduce_simd32(esimd::slm_block_load<float, 32>(kRed2Off)) + eps);
+        const float k1_scale = 1.0f / esimd::sqrt(reduce_simd32(esimd::slm_block_load<float, 32>(kRed3Off)) + eps);
+
+        esimd::slm_block_store<float, 4>(static_cast<uint32_t>(kQ0Off + c0 * 4), q0 * q0_scale);
+        esimd::slm_block_store<float, 4>(static_cast<uint32_t>(kK0Off + c0 * 4), k0 * k0_scale);
+        esimd::slm_block_store<float, 4>(static_cast<uint32_t>(kQ1Off + c0 * 4), q1 * q1_scale);
+        esimd::slm_block_store<float, 4>(static_cast<uint32_t>(kK1Off + c0 * 4), k1 * k1_scale);
+        esimd::barrier();
+
+        const float neg_exp_a = -esimd::exp(a_log[hv]);
+        const float dtb = static_cast<float>(dt_bias[hv]);
+
+        const bf16* a0_ptr = lin0 + qkv_dim + v_dim;
+        const float beta0 = 1.0f / (1.0f + esimd::exp(-static_cast<float>((a0_ptr + v_heads)[hv])));
+        const float decay0 = esimd::exp(esimd_softplus_scalar(static_cast<float>(a0_ptr[hv]) + dtb) * neg_exp_a);
+
+        const bf16* a1_ptr = lin1 + qkv_dim + v_dim;
+        const float beta1 = 1.0f / (1.0f + esimd::exp(-static_cast<float>((a1_ptr + v_heads)[hv])));
+        const float decay1 = esimd::exp(esimd_softplus_scalar(static_cast<float>(a1_ptr[hv]) + dtb) * neg_exp_a);
+        const float decay01 = decay0 * decay1;
+
+        constexpr esimd::properties props_s_ld{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s_st{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::write_back>};
+
+        const float* s_in_base = (state_in ? state_in : state) + static_cast<size_t>(hv) * kD * kD + c0;
+        float* s_out_base = state + static_cast<size_t>(hv) * kD * kD + c0;
+
+        // Pass 1 (WY-form): Single VRAM read of S0 populates L2 and accumulates
+        //   acc0     = d0      * (k0^T S0)
+        //   out0_raw = d0      * (q0^T S0)
+        //   acc1_raw = (d0*d1) * (k1^T S0)
+        // plus scalar inner products dot_q0_k0 = q0^T k0 and dot_k1_k0 = k1^T k0.
+        esimd_simd<float, 4> acc0(0.0f);
+        esimd_simd<float, 4> out0_raw(0.0f);
+        esimd_simd<float, 4> acc1_raw(0.0f);
+        float dot_q0_k0 = 0.0f;
+        float dot_k1_k0 = 0.0f;
+        for (int row = 0; row < kD; row += 16) {
+            const esimd_simd<float, 16> k0_16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kK0Off + row * 4));
+            const esimd_simd<float, 16> q0_16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kQ0Off + row * 4));
+            const esimd_simd<float, 16> k1_16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kK1Off + row * 4));
+            dot_q0_k0 += reduce_simd16(q0_16 * k0_16);
+            dot_k1_k0 += reduce_simd16(k1_16 * k0_16);
+            const esimd_simd<float, 16> k0_d = k0_16 * decay0;
+            const esimd_simd<float, 16> q0_d = q0_16 * decay0;
+            const esimd_simd<float, 16> k1_d = k1_16 * decay01;
+#pragma unroll
+            for (int g = 0; g < 16; g += 4) {
+                const esimd_simd<float, 4> r0 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 0) * kD, props_s_ld);
+                const esimd_simd<float, 4> r1 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 1) * kD, props_s_ld);
+                const esimd_simd<float, 4> r2 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 2) * kD, props_s_ld);
+                const esimd_simd<float, 4> r3 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 3) * kD, props_s_ld);
+                acc0     += r0 * float(k0_d[g + 0]) + r1 * float(k0_d[g + 1]) + r2 * float(k0_d[g + 2]) + r3 * float(k0_d[g + 3]);
+                out0_raw += r0 * float(q0_d[g + 0]) + r1 * float(q0_d[g + 1]) + r2 * float(q0_d[g + 2]) + r3 * float(q0_d[g + 3]);
+                acc1_raw += r0 * float(k1_d[g + 0]) + r1 * float(k1_d[g + 1]) + r2 * float(k1_d[g + 2]) + r3 * float(k1_d[g + 3]);
+            }
+        }
+        const esimd_simd<float, 4> dval0 = (v0 - acc0) * beta0;
+        const esimd_simd<float, 4> out0 = out0_raw + dot_q0_k0 * dval0;
+        const esimd_simd<float, 4> acc1 = acc1_raw + (decay1 * dot_k1_k0) * dval0;
+        const esimd_simd<float, 4> dval1 = (v1 - acc1) * beta1;
+        const esimd_simd<float, 4> dval0_d1 = dval0 * decay1;
+
+        // Pass 2: Read S0 from L2, apply combined rank-2 update, write S2 once, and compute out1!
+        esimd_simd<float, 4> out1(0.0f);
+        for (int row = 0; row < kD; row += 16) {
+            const esimd_simd<float, 16> k0_16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kK0Off + row * 4));
+            const esimd_simd<float, 16> k1_16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kK1Off + row * 4));
+            const esimd_simd<float, 16> q1_16 = esimd::slm_block_load<float, 16>(static_cast<uint32_t>(kQ1Off + row * 4));
+#pragma unroll
+            for (int g = 0; g < 16; g += 4) {
+                const esimd_simd<float, 4> s0 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 0) * kD, props_s_ld) * decay01 + float(k0_16[g + 0]) * dval0_d1 + float(k1_16[g + 0]) * dval1;
+                const esimd_simd<float, 4> s1 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 1) * kD, props_s_ld) * decay01 + float(k0_16[g + 1]) * dval0_d1 + float(k1_16[g + 1]) * dval1;
+                const esimd_simd<float, 4> s2 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 2) * kD, props_s_ld) * decay01 + float(k0_16[g + 2]) * dval0_d1 + float(k1_16[g + 2]) * dval1;
+                const esimd_simd<float, 4> s3 = esimd::block_load<float, 4>(s_in_base + static_cast<size_t>(row + g + 3) * kD, props_s_ld) * decay01 + float(k0_16[g + 3]) * dval0_d1 + float(k1_16[g + 3]) * dval1;
+                esimd::block_store<float, 4>(s_out_base + static_cast<size_t>(row + g + 0) * kD, s0, props_s_st);
+                esimd::block_store<float, 4>(s_out_base + static_cast<size_t>(row + g + 1) * kD, s1, props_s_st);
+                esimd::block_store<float, 4>(s_out_base + static_cast<size_t>(row + g + 2) * kD, s2, props_s_st);
+                esimd::block_store<float, 4>(s_out_base + static_cast<size_t>(row + g + 3) * kD, s3, props_s_st);
+                out1 += s0 * float(q1_16[g + 0]) + s1 * float(q1_16[g + 1]) + s2 * float(q1_16[g + 2]) + s3 * float(q1_16[g + 3]);
+            }
+        }
+
+        const esimd_simd<float, 4> sc_out0 = out0 * scale;
+        const esimd_simd<float, 4> sc_out1 = out1 * scale;
+        esimd::barrier();
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRed0Off + tid * 4), reduce4(sc_out0 * sc_out0));
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kRed1Off + tid * 4), reduce4(sc_out1 * sc_out1));
+        esimd::barrier();
+
+        const float inv0 = 1.0f / esimd::sqrt(reduce_simd32(esimd::slm_block_load<float, 32>(kRed0Off)) / static_cast<float>(kD) + eps);
+        const float inv1 = 1.0f / esimd::sqrt(reduce_simd32(esimd::slm_block_load<float, 32>(kRed1Off)) / static_cast<float>(kD) + eps);
+        const esimd_simd<float, 4> nw = esimd::block_load<float, 4>(norm_w + c0);
+        const esimd_simd<float, 4> z0 = esimd::convert<float>(esimd::block_load<bf16, 4>(lin0 + qkv_dim + hv * kD + c0));
+        const esimd_simd<float, 4> z1 = esimd::convert<float>(esimd::block_load<bf16, 4>(lin1 + qkv_dim + hv * kD + c0));
+        const esimd_simd<float, 4> g0 = SigmoidGate ? sigmoid4(z0) : silu4(z0);
+        const esimd_simd<float, 4> g1 = SigmoidGate ? sigmoid4(z1) : silu4(z1);
+        esimd::block_store<bf16, 4>(out + hv * kD + c0, esimd::convert<bf16>(sc_out0 * inv0 * nw * g0));
+        esimd::block_store<bf16, 4>(out + v_dim + hv * kD + c0, esimd::convert<bf16>(sc_out1 * inv1 * nw * g1));
+    }
+};
+
+// ESIMD 2-step conv history commit: writes linear_all[0] -> conv_state[row0] and linear_all[1] -> conv_state[row1].
+struct EsimdGdnCommitConvHistory2StepKernel {
+    static constexpr int kWg = 16;
+
+    const bf16* linear_all;
+    float* conv_state;
+    int conv_head;
+    const int* conv_head_dev;
+    int qkv_dim;
+    int linear_stride;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int base = static_cast<int>(it.get_global_linear_id()) * 32;
+        if (base >= qkv_dim) return;
+        const int raw_head = conv_head_dev ? conv_head_dev[0] : conv_head;
+        const int row0 = ((raw_head % 3) + 3) % 3;
+        const int row1 = (row0 + 1) % 3;
+        float* dst0 = conv_state + static_cast<size_t>(row0) * qkv_dim + base;
+        float* dst1 = conv_state + static_cast<size_t>(row1) * qkv_dim + base;
+        const bf16* src0 = linear_all + base;
+        const bf16* src1 = linear_all + linear_stride + base;
+        if (base + 32 <= qkv_dim) {
+            esimd::block_store<float, 32>(dst0, esimd::convert<float>(esimd::block_load<bf16, 32>(src0)));
+            esimd::block_store<float, 32>(dst1, esimd::convert<float>(esimd::block_load<bf16, 32>(src1)));
+        } else {
+            for (int i = 0; base + i < qkv_dim; ++i) {
+                dst0[i] = static_cast<float>(src0[i]);
+                dst1[i] = static_cast<float>(src1[i]);
             }
         }
     }
@@ -1370,11 +1661,12 @@ struct EsimdGdnCommitConvHistoryRowsKernel {
 // =========================================================================
 
 // Fused BF16 GEMV for router_w[experts, hidden] + shared_gate_w[1, hidden] + optional x -> x_host copy.
-// RowsPerWG = 8, KSplit = 2 -> 16 threads/WG. For experts=512 -> 65 WGs (1040 HW threads).
-template <int StaticRows>
+// Parameterized by (RowsPerWG, KSplit): (2, 8) for experts<=256 (129 WGs = 2064 threads),
+// (4, 4) for experts>256 (129 WGs = 2064 threads).
+template <int StaticRows, int RowsPerWG, int KSplit>
 struct EsimdMoeFrontFusedKernel {
-    static constexpr int kRowsPerWg = 8;
-    static constexpr int kKSplit = 2;
+    static constexpr int kRowsPerWg = RowsPerWG;
+    static constexpr int kKSplit = KSplit;
     static constexpr int kWg = kRowsPerWg * kKSplit; // 16
     static constexpr int kSlmBytes = kWg * StaticRows * 4;
 
@@ -1428,11 +1720,8 @@ struct EsimdMoeFrontFusedKernel {
                 ? (router_w + static_cast<size_t>(row) * hidden)
                 : shared_gate_w;
             esimd_simd<bf16, 64> w_cur = esimd::block_load<bf16, 64>(w_row + (b_start << 6), props_w64);
-            for (int b = b_start; b < b_end; ++b) {
-                esimd_simd<bf16, 64> w_nxt;
-                if (b + 1 < b_end) {
-                    w_nxt = esimd::block_load<bf16, 64>(w_row + ((b + 1) << 6), props_w64);
-                }
+            for (int b = b_start; b < b_end - 1; ++b) {
+                esimd_simd<bf16, 64> w_nxt = esimd::block_load<bf16, 64>(w_row + ((b + 1) << 6), props_w64);
                 const esimd_simd<float, 32> w_lo = esimd::convert<float>(w_cur.template select<32, 1>(0).read());
                 const esimd_simd<float, 32> w_hi = esimd::convert<float>(w_cur.template select<32, 1>(32).read());
                 const int k_off = b << 6;
@@ -1443,7 +1732,20 @@ struct EsimdMoeFrontFusedKernel {
                     acc[r] += w_lo * esimd::convert<float>(x_cur.template select<32, 1>(0).read());
                     acc[r] += w_hi * esimd::convert<float>(x_cur.template select<32, 1>(32).read());
                 }
-                if (b + 1 < b_end) w_cur = w_nxt;
+                w_cur = w_nxt;
+            }
+            {
+                const int last_b = b_end - 1;
+                const esimd_simd<float, 32> w_lo = esimd::convert<float>(w_cur.template select<32, 1>(0).read());
+                const esimd_simd<float, 32> w_hi = esimd::convert<float>(w_cur.template select<32, 1>(32).read());
+                const int k_off = last_b << 6;
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    esimd_simd<bf16, 64> x_cur = esimd::block_load<bf16, 64>(
+                        x + static_cast<size_t>(r) * hidden + k_off, props_x64);
+                    acc[r] += w_lo * esimd::convert<float>(x_cur.template select<32, 1>(0).read());
+                    acc[r] += w_hi * esimd::convert<float>(x_cur.template select<32, 1>(32).read());
+                }
             }
         }
 
@@ -1458,8 +1760,12 @@ struct EsimdMoeFrontFusedKernel {
         if (valid_row && k_tid == 0) {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
-                const float total = sums[r] + esimd::slm_scalar_load<float>(
-                    static_cast<uint32_t>(((local_row * kKSplit + 1) * StaticRows + r) * 4));
+                float total = sums[r];
+#pragma unroll
+                for (int t = 1; t < kKSplit; ++t) {
+                    total += esimd::slm_scalar_load<float>(
+                        static_cast<uint32_t>(((local_row * kKSplit + t) * StaticRows + r) * 4));
+                }
                 if (row < experts) {
                     router_scores[static_cast<size_t>(r) * experts + row] = bf16(total);
                 } else {
@@ -1471,18 +1777,17 @@ struct EsimdMoeFrontFusedKernel {
 };
 
 // ESIMD 256/512-expert Softmax + Top-K (1 WG = 16 threads, each thread owns NumExperts/16 experts in GRF).
-// Zero SLM expert-array scans: local argmax in registers + 16-way reduction in 128B SLM.
+// Double-buffered SLM reduces Top-K barriers from 3/iter to 1/iter (cuts 27 barriers -> 10 barriers).
 template <int NumExperts>
 struct EsimdRouterSoftmaxTopKKernel {
     static_assert(NumExperts == 256 || NumExperts == 512, "NumExperts must be 256 or 512");
     static constexpr int kWg = 16;
     static constexpr int kPerThread = NumExperts / kWg; // 16 or 32
-    static constexpr int kValOff = 0;    // 16 * 4 = 64 B
-    static constexpr int kIdxOff = 64;   // 16 * 4 = 64 B
-    static constexpr int kWinOff = 128;  // 4 B broadcast winner idx
-    static constexpr int kOutVOff = 132; // 16 * 4 = 64 B top_k probs
-    static constexpr int kOutIOff = 196; // 16 * 4 = 64 B top_k ids
-    static constexpr int kSlmBytes = 260;
+    // Double-buffered (val[16], idx[16]) slots = 2 * 128 B = 256 B; zero WAR barrier between Top-K iters.
+    static constexpr int kBufStride = 128;
+    static constexpr int kValOff0 = 0;
+    static constexpr int kIdxOff0 = 64;
+    static constexpr int kSlmBytes = 256;
 
     const bf16* router_scores;
     int* expert_ids;
@@ -1499,7 +1804,7 @@ struct EsimdRouterSoftmaxTopKKernel {
         esimd_simd<float, kPerThread> s = esimd::convert<float>(
             esimd::block_load<bf16, kPerThread>(router_scores + static_cast<size_t>(token) * NumExperts + base));
 
-        // 1. Softmax max
+        // 1. Softmax max (uses slot 0)
         auto reduce_max16 = [](esimd_simd<float, 16> m16) SYCL_ESIMD_FUNCTION -> float {
             esimd_simd<float, 8> m8 = esimd::max<float>(m16.template select<8, 1>(0).read(), m16.template select<8, 1>(8).read());
             esimd_simd<float, 4> m4 = esimd::max<float>(m8.template select<4, 1>(0).read(), m8.template select<4, 1>(4).read());
@@ -1513,26 +1818,25 @@ struct EsimdRouterSoftmaxTopKKernel {
         } else {
             local_max = reduce_max16(s);
         }
-        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff + tid * 4), local_max);
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff0 + tid * 4), local_max);
         esimd::barrier();
-        const float max_val = reduce_max16(esimd::slm_block_load<float, 16>(kValOff));
+        const float max_val = reduce_max16(esimd::slm_block_load<float, 16>(kValOff0));
 
-        // 2. Exp + sum -> probs in GRF
+        // 2. Exp + sum (uses slot 1 -> zero WAR barrier needed after max_val load!)
         esimd_simd<float, kPerThread> p = esimd::exp(s - max_val);
-        esimd::barrier();
         float local_sum = 0.0f;
         if constexpr (kPerThread == 32) {
             local_sum = reduce_simd32(p);
         } else {
             local_sum = reduce_simd16(p);
         }
-        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff + tid * 4), local_sum);
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kBufStride + kValOff0 + tid * 4), local_sum);
         esimd::barrier();
-        const float sum_exp = reduce_simd16(esimd::slm_block_load<float, 16>(kValOff));
+        const float sum_exp = reduce_simd16(esimd::slm_block_load<float, 16>(kBufStride + kValOff0));
         const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
         p *= inv_sum;
 
-        // 3. Top-K in registers (tie-break: lower expert index wins)
+        // 3. Top-K in registers (tie-break: lower expert index wins); only 1 barrier per k via ping-pong slots!
         auto argmax_pair = [](esimd_simd<float, 16> v16, esimd_simd<int32_t, 16> i16,
                               float& out_v, int32_t& out_i) SYCL_ESIMD_FUNCTION {
             auto v_lo = v16.template select<8, 1>(0);
@@ -1566,8 +1870,11 @@ struct EsimdRouterSoftmaxTopKKernel {
         };
 
         esimd_simd<int32_t, kPerThread> idxs(base, 1);
+        int* dst_ids = expert_ids + static_cast<size_t>(token) * top_k;
+        float* dst_w = expert_weights + static_cast<size_t>(token) * top_k;
         float top_sum = 0.0f;
         for (int k = 0; k < top_k; ++k) {
+            const uint32_t slot_off = static_cast<uint32_t>((k & 1) * kBufStride);
             float lv = -1.0e38f;
             int32_t li = 999999;
             if constexpr (kPerThread == 32) {
@@ -1582,34 +1889,27 @@ struct EsimdRouterSoftmaxTopKKernel {
             } else {
                 argmax_pair(p, idxs, lv, li);
             }
-            esimd::barrier();
-            esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff + tid * 4), lv);
-            esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kIdxOff + tid * 4), li);
+            esimd::slm_scalar_store<float>(slot_off + kValOff0 + static_cast<uint32_t>(tid * 4), lv);
+            esimd::slm_scalar_store<int32_t>(slot_off + kIdxOff0 + static_cast<uint32_t>(tid * 4), li);
             esimd::barrier();
 
+            esimd_simd<float, 16> gv = esimd::slm_block_load<float, 16>(slot_off + kValOff0);
+            esimd_simd<int32_t, 16> gi = esimd::slm_block_load<int32_t, 16>(slot_off + kIdxOff0);
+            float win_v = -1.0e38f;
+            int32_t win_i = 999999;
+            argmax_pair(gv, gi, win_v, win_i);
             if (tid == 0) {
-                esimd_simd<float, 16> gv = esimd::slm_block_load<float, 16>(kValOff);
-                esimd_simd<int32_t, 16> gi = esimd::slm_block_load<int32_t, 16>(kIdxOff);
-                float win_v = -1.0e38f;
-                int32_t win_i = 999999;
-                argmax_pair(gv, gi, win_v, win_i);
-                esimd::slm_scalar_store<int32_t>(kWinOff, win_i);
-                esimd::slm_scalar_store<float>(static_cast<uint32_t>(kOutVOff + k * 4), win_v);
-                esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kOutIOff + k * 4), win_i);
+                dst_ids[k] = win_i;
+                dst_w[k] = win_v;
                 top_sum += win_v;
             }
-            esimd::barrier();
-            const int32_t winner = esimd::slm_scalar_load<int32_t>(kWinOff);
-            p.merge(-1.0e38f, idxs == winner);
+            p.merge(-1.0e38f, idxs == win_i);
         }
 
-        if (tid == 0) {
-            const float norm_inv = (norm_topk_prob && top_sum > 0.0f) ? (1.0f / top_sum) : 1.0f;
-            int* dst_ids = expert_ids + static_cast<size_t>(token) * top_k;
-            float* dst_w = expert_weights + static_cast<size_t>(token) * top_k;
+        if (tid == 0 && norm_topk_prob && top_sum > 0.0f) {
+            const float norm_inv = 1.0f / top_sum;
             for (int k = 0; k < top_k; ++k) {
-                dst_ids[k] = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kOutIOff + k * 4));
-                dst_w[k] = esimd::slm_scalar_load<float>(static_cast<uint32_t>(kOutVOff + k * 4)) * norm_inv;
+                dst_w[k] *= norm_inv;
             }
         }
     }
@@ -1836,19 +2136,20 @@ struct EsimdMoeMergeCompactDownQ36Kernel {
     }
 };
 
-template <int StaticRows>
-std::string append_moe_front_impl(
+template <int StaticRows, int RowsPerWG, int KSplit>
+std::string append_moe_front_cfg_impl(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* router_w, const bf16* shared_gate_w, const bf16* x,
     bf16* router_scores, bf16* shared_gate, bf16* optional_x_host,
     int hidden, int experts) {
-    using K = EsimdMoeFrontFusedKernel<StaticRows>;
+    using K = EsimdMoeFrontFusedKernel<StaticRows, RowsPerWG, KSplit>;
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
             K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0});
     }
-    const std::string key = "esimd_moe_front_fused_r" + std::to_string(StaticRows);
+    const std::string key = "esimd_moe_front_fused_r" + std::to_string(StaticRows) +
+                            "_w" + std::to_string(RowsPerWG) + "k" + std::to_string(KSplit);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 8).ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(router_w), &router_w), "moe_front arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(shared_gate_w), &shared_gate_w), "moe_front arg1");
@@ -1863,6 +2164,20 @@ std::string append_moe_front_impl(
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(moe_front)");
     return key;
+}
+
+template <int StaticRows>
+std::string append_moe_front_impl(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* router_w, const bf16* shared_gate_w, const bf16* x,
+    bf16* router_scores, bf16* shared_gate, bf16* optional_x_host,
+    int hidden, int experts) {
+    if (experts <= 256 && (hidden >> 6) >= 8) {
+        return append_moe_front_cfg_impl<StaticRows, 2, 8>(
+            ctx, cmd_list, router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts);
+    }
+    return append_moe_front_cfg_impl<StaticRows, 4, 4>(
+        ctx, cmd_list, router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts);
 }
 
 // =========================================================================
@@ -1959,20 +2274,21 @@ std::string append_gdn_esimd_impl(
     const bf16* linear_all, const bf16* conv_w, const float* norm_w,
     const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
     bf16* out, int conv_head, const int* conv_head_dev,
-    int q_heads, int v_heads, float eps, float scale, bool commit_history) {
+    int q_heads, int v_heads, float eps, float scale, bool commit_history,
+    const float* state_in) {
     using K = EsimdGdnDecodeBf16Kernel<SigmoidGate>;
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
             K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-              0, nullptr, 0, 0, 0.0f, 0.0f});
+              0, nullptr, 0, 0, 0.0f, 0.0f, nullptr});
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
             EsimdGdnCommitConvHistoryKernel{nullptr, nullptr, 0, nullptr, 0});
     }
     const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
     const std::string key = SigmoidGate ? "esimd_gdn_decode_bf16_sigmoid" : "esimd_gdn_decode_bf16_silu";
-    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 14).ze_kernel;
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 15).ze_kernel;
     const float* cs_const = conv_state;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(linear_all), &linear_all), "gdn arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(conv_w), &conv_w), "gdn arg1");
@@ -1988,6 +2304,7 @@ std::string append_gdn_esimd_impl(
     ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(v_heads), &v_heads), "gdn arg11");
     ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "gdn arg12");
     ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(eff_scale), &eff_scale), "gdn arg13");
+    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(state_in), &state_in), "gdn arg14");
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(gdn)");
     ze_group_count_t d{static_cast<uint32_t>(v_heads), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gdn)");
@@ -2009,6 +2326,71 @@ std::string append_gdn_esimd_impl(
         ze_check(zeKernelSetGroupSize(zk_c, EsimdGdnCommitConvHistoryKernel::kWg, 1, 1), "setGroupSize(gdn_c)");
         ze_group_count_t dc{c_wgs, 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk_c, &dc, nullptr, 0, nullptr), "append(gdn_c)");
+    }
+    return key;
+}
+
+template <bool SigmoidGate>
+std::string append_gdn_2step_esimd_impl(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale, bool commit_history,
+    const float* state_in) {
+    using K = EsimdGdnDecode2StepBf16Kernel<SigmoidGate>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
+            K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+              0, nullptr, 0, 0, 0.0f, 0.0f, nullptr});
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            EsimdGdnCommitConvHistory2StepKernel{nullptr, nullptr, 0, nullptr, 0, 0});
+    }
+    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
+    const std::string key = SigmoidGate ? "esimd_gdn_decode_2step_bf16_sigmoid" : "esimd_gdn_decode_2step_bf16_silu";
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 15).ze_kernel;
+    const float* cs_const = conv_state;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(linear_all), &linear_all), "gdn2 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(conv_w), &conv_w), "gdn2 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(norm_w), &norm_w), "gdn2 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(a_log), &a_log), "gdn2 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(dt_bias), &dt_bias), "gdn2 arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(state), &state), "gdn2 arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(cs_const), &cs_const), "gdn2 arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(out), &out), "gdn2 arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(conv_head), &conv_head), "gdn2 arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(conv_head_dev), &conv_head_dev), "gdn2 arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(q_heads), &q_heads), "gdn2 arg10");
+    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(v_heads), &v_heads), "gdn2 arg11");
+    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "gdn2 arg12");
+    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(eff_scale), &eff_scale), "gdn2 arg13");
+    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(state_in), &state_in), "gdn2 arg14");
+    ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(gdn2)");
+    ze_group_count_t d{static_cast<uint32_t>(v_heads), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gdn2)");
+
+    if (commit_history) {
+        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(gdn2_commit)");
+        const int qkv_dim = (2 * q_heads + v_heads) * 128;
+        const int v_dim = v_heads * 128;
+        const int linear_stride = qkv_dim + v_dim + 2 * v_heads;
+        ze_kernel_handle_t zk_c =
+            ctx.kernel_registry().get_or_load<EsimdGdnCommitConvHistory2StepKernel>(
+                ctx, "esimd_gdn_commit_conv_history_2step", 6).ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdn2_c arg0");
+        ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdn2_c arg1");
+        ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdn2_c arg2");
+        ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdn2_c arg3");
+        ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdn2_c arg4");
+        ze_check(zeKernelSetArgumentValue(zk_c, 5, sizeof(linear_stride), &linear_stride), "gdn2_c arg5");
+        const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
+        const uint32_t c_wgs = (total_threads + EsimdGdnCommitConvHistory2StepKernel::kWg - 1)
+                             / EsimdGdnCommitConvHistory2StepKernel::kWg;
+        ze_check(zeKernelSetGroupSize(zk_c, EsimdGdnCommitConvHistory2StepKernel::kWg, 1, 1), "setGroupSize(gdn2_c)");
+        ze_group_count_t dc{c_wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk_c, &dc, nullptr, 0, nullptr), "append(gdn2_c)");
     }
     return key;
 }
@@ -2091,8 +2473,8 @@ void hc_decode_down_inject_bf16(
                 N, w_down, w_inject, act, inj, lowrank, group_dim, groups, rows});
         return;
     }
-    constexpr int kRowsPerWg = 2;
-    constexpr int kWg = 16;
+    constexpr int kRowsPerWg = EsimdHcDecodeDownInjectKernel<1>::kRowsPerWg;
+    constexpr int kWg = EsimdHcDecodeDownInjectKernel<1>::kWg;
     const size_t wgs = static_cast<size_t>((total_rows + kRowsPerWg - 1) / kRowsPerWg);
     auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg));
     switch (rows) {
@@ -2130,7 +2512,7 @@ sycl::event hc_decode_up_mix_bf16(
             sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(group_dim)), sycl::range<1>(1)),
             EsimdHcDecodeUpMixGenericKernel{act, w_up, N, x, lowrank, group_dim, groups, rows});
     }
-    constexpr int kWg = 16;
+    constexpr int kWg = EsimdHcDecodeUpMixKernel<1, 256>::kWg;
     const size_t wgs = static_cast<size_t>((group_dim + kWg - 1) / kWg);
     auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg));
     if (lowrank == 256) {
@@ -2171,7 +2553,7 @@ sycl::event moe_nf4_nested256_gate_up_swiglu_bf16(
                     slots, selected, token_ids, nested_qmap, x, h, num_experts, hidden, intermediate});
         });
     } else {
-        constexpr int kRows = 16;
+        constexpr int kRows = 32;
         constexpr int kKSplit = 1;
         constexpr int kWg = kRows * kKSplit;
         const size_t wgs = static_cast<size_t>((total_rows + kRows - 1) / kRows);
@@ -2192,12 +2574,12 @@ sycl::event moe_nf4_nested256_down_to_rank_f32(
     int intermediate, int hidden, const sycl::event* dep_event) {
     if (num_experts <= 0) return {};
     if (!slots || !h || !down_acc || intermediate <= 0 || (intermediate & 127) != 0 ||
-        hidden <= 0 || top_k <= 0) {
+        hidden <= 0 || (hidden & 3) != 0 || top_k <= 0) {
         throw AurexException("moe_nf4_nested256_down_to_rank_f32: invalid args");
     }
     constexpr int kWg = EsimdMoeNested256DownToRankF32Kernel::kWg;
-    const size_t total_rows = static_cast<size_t>(num_experts) * hidden;
-    const size_t wgs = (total_rows + kWg - 1) / kWg;
+    const size_t total_quads = static_cast<size_t>(num_experts) * (hidden >> 2);
+    const size_t wgs = (total_quads + kWg - 1) / kWg;
     return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
         if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
         cgh.parallel_for(
@@ -2213,7 +2595,7 @@ void gdn_decode_esimd_bf16(
     const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
     bf16* out, int conv_head, const int* conv_head_dev,
     int q_heads, int v_heads, float eps, float scale,
-    bool sigmoid_gate, bool commit_history) {
+    bool sigmoid_gate, bool commit_history, const float* state_in) {
     if (!linear_all || !conv_w || !norm_w || !a_log || !dt_bias ||
         !state || !conv_state || !out || q_heads <= 0 || v_heads <= 0 ||
         (v_heads % q_heads) != 0) {
@@ -2226,12 +2608,12 @@ void gdn_decode_esimd_bf16(
         ctx.sycl_queue().parallel_for(
             ndr, EsimdGdnDecodeBf16Kernel<true>{
                 linear_all, conv_w, norm_w, a_log, dt_bias, state, conv_state, out,
-                conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale});
+                conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale, state_in});
     } else {
         ctx.sycl_queue().parallel_for(
             ndr, EsimdGdnDecodeBf16Kernel<false>{
                 linear_all, conv_w, norm_w, a_log, dt_bias, state, conv_state, out,
-                conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale});
+                conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale, state_in});
     }
     if (commit_history) {
         const int qkv_dim = (2 * q_heads + v_heads) * 128;
@@ -2242,6 +2624,46 @@ void gdn_decode_esimd_bf16(
             sycl::nd_range<1>(sycl::range<1>(c_wgs * EsimdGdnCommitConvHistoryKernel::kWg),
                               sycl::range<1>(EsimdGdnCommitConvHistoryKernel::kWg)),
             EsimdGdnCommitConvHistoryKernel{linear_all, conv_state, conv_head, conv_head_dev, qkv_dim});
+    }
+}
+
+void gdn_decode_2step_esimd_bf16(
+    Context& ctx, const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale,
+    bool sigmoid_gate, bool commit_history, const float* state_in) {
+    if (!linear_all || !conv_w || !norm_w || !a_log || !dt_bias ||
+        !state || !conv_state || !out || q_heads <= 0 || v_heads <= 0 ||
+        (v_heads % q_heads) != 0) {
+        throw AurexException("gdn_decode_2step_esimd_bf16: invalid args");
+    }
+    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
+    constexpr int kWg = EsimdGdnDecode2StepBf16Kernel<true>::kWg;
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(v_heads) * kWg), sycl::range<1>(kWg));
+    if (sigmoid_gate) {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdGdnDecode2StepBf16Kernel<true>{
+                linear_all, conv_w, norm_w, a_log, dt_bias, state, conv_state, out,
+                conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale, state_in});
+    } else {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdGdnDecode2StepBf16Kernel<false>{
+                linear_all, conv_w, norm_w, a_log, dt_bias, state, conv_state, out,
+                conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale, state_in});
+    }
+    if (commit_history) {
+        const int qkv_dim = (2 * q_heads + v_heads) * 128;
+        const int v_dim = v_heads * 128;
+        const int linear_stride = qkv_dim + v_dim + 2 * v_heads;
+        const size_t total_threads = static_cast<size_t>((qkv_dim + 31) / 32);
+        const size_t c_wgs = (total_threads + EsimdGdnCommitConvHistory2StepKernel::kWg - 1)
+                           / EsimdGdnCommitConvHistory2StepKernel::kWg;
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(c_wgs * EsimdGdnCommitConvHistory2StepKernel::kWg),
+                              sycl::range<1>(EsimdGdnCommitConvHistory2StepKernel::kWg)),
+            EsimdGdnCommitConvHistory2StepKernel{
+                linear_all, conv_state, conv_head, conv_head_dev, qkv_dim, linear_stride});
     }
 }
 
@@ -2310,31 +2732,27 @@ void moe_front_fused_bf16(
         hidden <= 0 || (hidden & 63) != 0 || experts <= 0 || rows < 1 || rows > 4) {
         throw AurexException("moe_front_fused_bf16: invalid args");
     }
-    constexpr int kRowsPerWg = 8;
-    constexpr int kWg = 16;
-    const size_t wgs = static_cast<size_t>((experts + 1 + kRowsPerWg - 1) / kRowsPerWg);
-    auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg));
+    auto launch_front = [&](auto r_tag) {
+        constexpr int R = decltype(r_tag)::value;
+        if (experts <= 256 && (hidden >> 6) >= 8) {
+            using K = EsimdMoeFrontFusedKernel<R, 2, 8>;
+            const size_t wgs = static_cast<size_t>((experts + 1 + K::kRowsPerWg - 1) / K::kRowsPerWg);
+            auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * K::kWg), sycl::range<1>(K::kWg));
+            ctx.sycl_queue().parallel_for(
+                ndr, K{router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts});
+        } else {
+            using K = EsimdMoeFrontFusedKernel<R, 4, 4>;
+            const size_t wgs = static_cast<size_t>((experts + 1 + K::kRowsPerWg - 1) / K::kRowsPerWg);
+            auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * K::kWg), sycl::range<1>(K::kWg));
+            ctx.sycl_queue().parallel_for(
+                ndr, K{router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts});
+        }
+    };
     switch (rows) {
-        case 1:
-            ctx.sycl_queue().parallel_for(
-                ndr, EsimdMoeFrontFusedKernel<1>{
-                    router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts});
-            return;
-        case 2:
-            ctx.sycl_queue().parallel_for(
-                ndr, EsimdMoeFrontFusedKernel<2>{
-                    router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts});
-            return;
-        case 3:
-            ctx.sycl_queue().parallel_for(
-                ndr, EsimdMoeFrontFusedKernel<3>{
-                    router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts});
-            return;
-        default:
-            ctx.sycl_queue().parallel_for(
-                ndr, EsimdMoeFrontFusedKernel<4>{
-                    router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts});
-            return;
+        case 1: launch_front(std::integral_constant<int, 1>{}); return;
+        case 2: launch_front(std::integral_constant<int, 2>{}); return;
+        case 3: launch_front(std::integral_constant<int, 3>{}); return;
+        default: launch_front(std::integral_constant<int, 4>{}); return;
     }
 }
 
@@ -2535,7 +2953,7 @@ std::string append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
         return append_moe_gu_impl<8, 2>(
             ctx, cmd_list, slots, selected, token_ids, nested_qmap, x, h, num_experts, hidden, intermediate);
     }
-    return append_moe_gu_impl<16, 1>(
+    return append_moe_gu_impl<32, 1>(
         ctx, cmd_list, slots, selected, token_ids, nested_qmap, x, h, num_experts, hidden, intermediate);
 }
 
@@ -2564,8 +2982,8 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
     ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(top_k), &top_k), "moe_dn arg8");
     ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(intermediate), &intermediate), "moe_dn arg9");
     ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(hidden), &hidden), "moe_dn arg10");
-    const uint32_t total_rows = static_cast<uint32_t>(num_experts * hidden);
-    const uint32_t wgs = (total_rows + K::kWg - 1) / K::kWg;
+    const uint32_t total_quads = static_cast<uint32_t>(num_experts * (hidden >> 2));
+    const uint32_t wgs = (total_quads + K::kWg - 1) / K::kWg;
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_dn)");
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(moe_dn)");
@@ -2578,15 +2996,32 @@ std::string append_gdn_decode_esimd_bf16_l0(
     const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
     bf16* out, int conv_head, const int* conv_head_dev,
     int q_heads, int v_heads, float eps, float scale,
-    bool sigmoid_gate, bool commit_history) {
+    bool sigmoid_gate, bool commit_history, const float* state_in) {
     if (sigmoid_gate) {
         return append_gdn_esimd_impl<true>(
             ctx, cmd_list, linear_all, conv_w, norm_w, a_log, dt_bias, state, conv_state,
-            out, conv_head, conv_head_dev, q_heads, v_heads, eps, scale, commit_history);
+            out, conv_head, conv_head_dev, q_heads, v_heads, eps, scale, commit_history, state_in);
     }
     return append_gdn_esimd_impl<false>(
         ctx, cmd_list, linear_all, conv_w, norm_w, a_log, dt_bias, state, conv_state,
-        out, conv_head, conv_head_dev, q_heads, v_heads, eps, scale, commit_history);
+        out, conv_head, conv_head_dev, q_heads, v_heads, eps, scale, commit_history, state_in);
+}
+
+std::string append_gdn_decode_2step_esimd_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale,
+    bool sigmoid_gate, bool commit_history, const float* state_in) {
+    if (sigmoid_gate) {
+        return append_gdn_2step_esimd_impl<true>(
+            ctx, cmd_list, linear_all, conv_w, norm_w, a_log, dt_bias, state, conv_state,
+            out, conv_head, conv_head_dev, q_heads, v_heads, eps, scale, commit_history, state_in);
+    }
+    return append_gdn_2step_esimd_impl<false>(
+        ctx, cmd_list, linear_all, conv_w, norm_w, a_log, dt_bias, state, conv_state,
+        out, conv_head, conv_head_dev, q_heads, v_heads, eps, scale, commit_history, state_in);
 }
 
 std::string append_moe_front_fused_bf16_l0(
@@ -2731,5 +3166,131 @@ std::string append_copy_row_by_ctrl_bf16_l0(
     return key;
 }
 
+template <bool SigmoidGate>
+std::string append_gdn_2step_esimd_impl(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale, bool commit_history) {
+    using K = EsimdGdnDecode2StepBf16Kernel<SigmoidGate>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
+            K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+              0, nullptr, 0, 0, 0.0f, 0.0f});
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            EsimdGdnCommitConvHistory2StepKernel{nullptr, nullptr, 0, nullptr, 0, 0});
+    }
+    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
+    const std::string key = SigmoidGate ? "esimd_gdn_decode_2step_bf16_sigmoid" : "esimd_gdn_decode_2step_bf16_silu";
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 14).ze_kernel;
+    const float* cs_const = conv_state;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(linear_all), &linear_all), "gdn2 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(conv_w), &conv_w), "gdn2 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(norm_w), &norm_w), "gdn2 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(a_log), &a_log), "gdn2 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(dt_bias), &dt_bias), "gdn2 arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(state), &state), "gdn2 arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(cs_const), &cs_const), "gdn2 arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(out), &out), "gdn2 arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(conv_head), &conv_head), "gdn2 arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(conv_head_dev), &conv_head_dev), "gdn2 arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(q_heads), &q_heads), "gdn2 arg10");
+    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(v_heads), &v_heads), "gdn2 arg11");
+    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "gdn2 arg12");
+    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(eff_scale), &eff_scale), "gdn2 arg13");
+    ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(gdn2)");
+    ze_group_count_t d{static_cast<uint32_t>(v_heads), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gdn2)");
+
+    if (commit_history) {
+        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(gdn2_commit)");
+        const int qkv_dim = (2 * q_heads + v_heads) * 128;
+        const int v_dim = v_heads * 128;
+        const int linear_stride = qkv_dim + v_dim + 2 * v_heads;
+        ze_kernel_handle_t zk_c =
+            ctx.kernel_registry().get_or_load<EsimdGdnCommitConvHistory2StepKernel>(
+                ctx, "esimd_gdn_commit_conv_history_2step", 6).ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdn2_c arg0");
+        ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdn2_c arg1");
+        ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdn2_c arg2");
+        ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdn2_c arg3");
+        ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdn2_c arg4");
+        ze_check(zeKernelSetArgumentValue(zk_c, 5, sizeof(linear_stride), &linear_stride), "gdn2_c arg5");
+        const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
+        const uint32_t c_wgs = (total_threads + EsimdGdnCommitConvHistory2StepKernel::kWg - 1)
+                             / EsimdGdnCommitConvHistory2StepKernel::kWg;
+        ze_check(zeKernelSetGroupSize(zk_c, EsimdGdnCommitConvHistory2StepKernel::kWg, 1, 1), "setGroupSize(gdn2_c)");
+        ze_group_count_t dc{c_wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk_c, &dc, nullptr, 0, nullptr), "append(gdn2_c)");
+    }
+    return key;
+}
+
 } // namespace detail
+template <bool SigmoidGate>
+std::string append_gdn_2step_esimd_impl(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale, bool commit_history) {
+    using K = EsimdGdnDecode2StepBf16Kernel<SigmoidGate>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
+            K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+              0, nullptr, 0, 0, 0.0f, 0.0f});
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            EsimdGdnCommitConvHistory2StepKernel{nullptr, nullptr, 0, nullptr, 0, 0});
+    }
+    const float eff_scale = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
+    const std::string key = SigmoidGate ? "esimd_gdn_decode_2step_bf16_sigmoid" : "esimd_gdn_decode_2step_bf16_silu";
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 14).ze_kernel;
+    const float* cs_const = conv_state;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(linear_all), &linear_all), "gdn2 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(conv_w), &conv_w), "gdn2 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(norm_w), &norm_w), "gdn2 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(a_log), &a_log), "gdn2 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(dt_bias), &dt_bias), "gdn2 arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(state), &state), "gdn2 arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(cs_const), &cs_const), "gdn2 arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(out), &out), "gdn2 arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(conv_head), &conv_head), "gdn2 arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(conv_head_dev), &conv_head_dev), "gdn2 arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(q_heads), &q_heads), "gdn2 arg10");
+    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(v_heads), &v_heads), "gdn2 arg11");
+    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "gdn2 arg12");
+    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(eff_scale), &eff_scale), "gdn2 arg13");
+    ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(gdn2)");
+    ze_group_count_t d{static_cast<uint32_t>(v_heads), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gdn2)");
+
+    if (commit_history) {
+        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(gdn2_commit)");
+        const int qkv_dim = (2 * q_heads + v_heads) * 128;
+        const int v_dim = v_heads * 128;
+        const int linear_stride = qkv_dim + v_dim + 2 * v_heads;
+        ze_kernel_handle_t zk_c =
+            ctx.kernel_registry().get_or_load<EsimdGdnCommitConvHistory2StepKernel>(
+                ctx, "esimd_gdn_commit_conv_history_2step", 6).ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdn2_c arg0");
+        ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdn2_c arg1");
+        ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdn2_c arg2");
+        ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdn2_c arg3");
+        ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdn2_c arg4");
+        ze_check(zeKernelSetArgumentValue(zk_c, 5, sizeof(linear_stride), &linear_stride), "gdn2_c arg5");
+        const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
+        const uint32_t c_wgs = (total_threads + EsimdGdnCommitConvHistory2StepKernel::kWg - 1)
+                             / EsimdGdnCommitConvHistory2StepKernel::kWg;
+        ze_check(zeKernelSetGroupSize(zk_c, EsimdGdnCommitConvHistory2StepKernel::kWg, 1, 1), "setGroupSize(gdn2_c)");
+        ze_group_count_t dc{c_wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk_c, &dc, nullptr, 0, nullptr), "append(gdn2_c)");
+    }
+    return key;
+}
+
 } // namespace aurex

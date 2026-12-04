@@ -174,7 +174,30 @@ void gdn_decode_esimd_bf16(
     float eps,
     float scale,
     bool sigmoid_gate,
-    bool commit_history = true);
+    bool commit_history = true,
+    const float* state_in = nullptr);
+
+// Fused 2-step sequential GDN decode (for MTP rows=2 verify windows / rollback replay).
+// Reads state_in (or state if null) once from VRAM, runs both steps via 2-pass WY update, writes state once.
+void gdn_decode_2step_esimd_bf16(
+    Context& ctx,
+    const bf16* linear_all,
+    const bf16* conv_w,
+    const float* norm_w,
+    const float* a_log,
+    const bf16* dt_bias,
+    float* state,
+    float* conv_state,
+    bf16* out,
+    int conv_head,
+    const int* conv_head_dev,
+    int q_heads,
+    int v_heads,
+    float eps,
+    float scale,
+    bool sigmoid_gate,
+    bool commit_history = true,
+    const float* state_in = nullptr);
 
 // Multi-row (1..4 independent sessions) single-launch ESIMD GDN decode,
 // numerically symmetric with gdn_decode_esimd_bf16.
@@ -336,7 +359,19 @@ std::string append_gdn_decode_esimd_bf16_l0(
     const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
     bf16* out, int conv_head, const int* conv_head_dev,
     int q_heads, int v_heads, float eps, float scale,
-    bool sigmoid_gate, bool commit_history = true);
+    bool sigmoid_gate, bool commit_history = true,
+    const float* state_in = nullptr);
+
+// Fused 2-step sequential GDN decode (for MTP rows=2 verify windows):
+// reads S from VRAM once, runs step 0 and step 1 via 2-pass WY update in L2, writes S back once, and commits 2 conv rows.
+std::string append_gdn_decode_2step_esimd_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale,
+    bool sigmoid_gate, bool commit_history = true,
+    const float* state_in = nullptr);
 
 std::string append_moe_front_fused_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,

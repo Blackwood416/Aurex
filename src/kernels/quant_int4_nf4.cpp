@@ -1699,6 +1699,24 @@ void dispatch_esimd_gemv_eager_rows(sycl::queue& q, const uint8_t* wp, const voi
                 launch_esimd_gemv_eager<64, 1, 128, 1, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
             }
         }
+    } else if constexpr (StaticRows == 2) {
+        if ((K & 511) == 0) {
+            const int total_blks = K >> 9;
+            if (N <= 4096 && K >= 4096 && total_blks >= 2) {
+                launch_esimd_gemv_eager<16, 2, 256, 2, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
+            } else if (K >= 4096 && total_blks >= 2) {
+                launch_esimd_gemv_eager<32, 2, 256, 2, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
+            } else {
+                launch_esimd_gemv_eager<64, 1, 256, 2, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
+            }
+        } else {
+            const int total_blks = K >> 8;
+            if (K >= 4096 && total_blks >= 2) {
+                launch_esimd_gemv_eager<32, 2, 128, 2, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
+            } else {
+                launch_esimd_gemv_eager<64, 1, 128, 2, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
+            }
+        }
     } else {
         const int total_blks = K >> 8;
         if (K >= 4096 && total_blks >= 2) {
@@ -1713,6 +1731,18 @@ template <int StaticRows, bool ScaleBf16>
 void dispatch_esimd_gate_up_eager_rows(sycl::queue& q, const uint8_t* wp, const void* sp,
                                        const float* qp, const bf16* xp, bf16* yp, int ff_dim, int K) {
     const int total_blks = K >> 8;
+    if (ff_dim <= 1024 && total_blks >= 4) {
+        const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32));
+        if (qp == nullptr) {
+            q.parallel_for(ndr, EsimdNf4GateUpSwigluStdKernel<8, 4, StaticRows, ScaleBf16>{
+                wp, sp, xp, yp, ff_dim, K});
+        } else {
+            q.parallel_for(ndr, EsimdNf4GateUpSwigluCustomMapKernel<8, 4, StaticRows, ScaleBf16>{
+                wp, sp, qp, xp, yp, ff_dim, K});
+        }
+        return;
+    }
     const bool use_k2 = (qp != nullptr) && (StaticRows == 1) && (K >= 4096) && (total_blks >= 2);
     if (use_k2) {
         const size_t wgs = static_cast<size_t>((ff_dim + 31) / 32);
@@ -1800,6 +1830,22 @@ std::string dispatch_esimd_gemv_l0_rows(Context& ctx, ze_command_list_handle_t c
             return launch_esimd_gemv_l0<32, 2, 128, 1, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
         }
         return launch_esimd_gemv_l0<64, 1, 128, 1, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
+    } else if constexpr (StaticRows == 2) {
+        if ((K & 511) == 0) {
+            const int total_blks = K >> 9;
+            if (N <= 4096 && K >= 4096 && total_blks >= 2) {
+                return launch_esimd_gemv_l0<16, 2, 256, 2, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
+            }
+            if (K >= 4096 && total_blks >= 2) {
+                return launch_esimd_gemv_l0<32, 2, 256, 2, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
+            }
+            return launch_esimd_gemv_l0<64, 1, 256, 2, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
+        }
+        const int total_blks = K >> 8;
+        if (K >= 4096 && total_blks >= 2) {
+            return launch_esimd_gemv_l0<32, 2, 128, 2, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
+        }
+        return launch_esimd_gemv_l0<64, 1, 128, 2, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
     } else {
         const int total_blks = K >> 8;
         if (K >= 4096 && total_blks >= 2) {
@@ -1814,6 +1860,16 @@ std::string dispatch_esimd_gate_up_l0_rows(Context& ctx, ze_command_list_handle_
                                            const uint8_t* wp, const void* sp, const float* qp,
                                            const bf16* xp, bf16* yp, int ff_dim, int K) {
     const std::string r_suf = "_r" + std::to_string(StaticRows) + (ScaleBf16 ? "_bf16" : "_f32");
+    if (ff_dim <= 1024 && (K >> 8) >= 4) {
+        if (qp == nullptr) {
+            return append_esimd_nf4_kernel_l0<
+                EsimdNf4GateUpSwigluStdKernel<8, 4, StaticRows, ScaleBf16>, 8, 4>(
+                ctx, cmd_list, "esimd_nf4_gu_ovl_8k4" + r_suf, false, wp, sp, nullptr, xp, yp, ff_dim, K);
+        }
+        return append_esimd_nf4_kernel_l0<
+            EsimdNf4GateUpSwigluCustomMapKernel<8, 4, StaticRows, ScaleBf16>, 8, 4>(
+            ctx, cmd_list, "esimd_nf4_gu_cm_8k4" + r_suf, true, wp, sp, qp, xp, yp, ff_dim, K);
+    }
     const bool use_k2 = (qp != nullptr) && (StaticRows == 1) && (K >= 4096) && ((K >> 8) >= 2);
     if (use_k2) {
         return append_esimd_nf4_kernel_l0<
