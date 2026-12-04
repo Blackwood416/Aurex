@@ -2172,6 +2172,107 @@ void test_phase2_llm_ext_ops(Context& ctx) {
         }
         std::printf("  [PASS] quantize_q8_64_bf16 & fused_gate_up_swiglu_f32_to_16 (BF16 + F16)\n");
     }
+    // 35B-A3B geometry coverage: HC (D=2048, L=256, G=4) + Router Softmax Top-K (256 experts, top_k=8) Eager + L0
+    {
+        constexpr int D = 2048, G = 4, K = G * D, L = 256, E = 256, TopK = 8;
+        constexpr float eps = 1e-6f;
+        std::vector<bf16> hH0(K), hY(D), hWd(static_cast<size_t>(L) * K), hWi(static_cast<size_t>(G) * K),
+                          hWu(static_cast<size_t>(K) * L), hRs(2 * E);
+        std::vector<float> hNw(K), hIj(G);
+        fill_bf16(hH0, 9101, -1.0f, 1.0f);
+        fill_bf16(hY,  9102, -1.0f, 1.0f);
+        fill_bf16(hWd, 9103, -0.08f, 0.08f);
+        fill_bf16(hWi, 9104, -0.08f, 0.08f);
+        fill_bf16(hWu, 9105, -0.08f, 0.08f);
+        fill_bf16(hRs, 9106, -3.0f, 3.0f);
+        fill_f32(hNw,  9107, -0.2f, 0.2f);
+        fill_f32(hIj,  9108, 0.1f, 1.9f);
+        hRs[17] = hRs[123] = bf16(4.5f); // tie-break test: 17 must beat 123
+
+        auto* dHe = static_cast<bf16*>(arena.allocate(K * 2));
+        auto* dHl = static_cast<bf16*>(arena.allocate(K * 2));
+        auto* dY  = static_cast<bf16*>(arena.allocate(D * 2));
+        auto* dIj = static_cast<float*>(arena.allocate(G * 4));
+        auto* dNw = static_cast<float*>(arena.allocate(K * 4));
+        auto* dWd = static_cast<bf16*>(arena.allocate(hWd.size() * 2));
+        auto* dWi = static_cast<bf16*>(arena.allocate(hWi.size() * 2));
+        auto* dWu = static_cast<bf16*>(arena.allocate(hWu.size() * 2));
+        auto* dNe = static_cast<bf16*>(arena.allocate(K * 2));
+        auto* dNl = static_cast<bf16*>(arena.allocate(K * 2));
+        auto* dAe = static_cast<bf16*>(arena.allocate(L * 2));
+        auto* dAl = static_cast<bf16*>(arena.allocate(L * 2));
+        auto* dIe = static_cast<float*>(arena.allocate(G * 4));
+        auto* dIl = static_cast<float*>(arena.allocate(G * 4));
+        auto* dXe = static_cast<bf16*>(arena.allocate(D * 2));
+        auto* dXl = static_cast<bf16*>(arena.allocate(D * 2));
+        auto* dRs = static_cast<bf16*>(arena.allocate(hRs.size() * 2));
+        auto* dIdE = static_cast<int*>(arena.allocate(2 * TopK * 4));
+        auto* dIdL = static_cast<int*>(arena.allocate(2 * TopK * 4));
+        auto* dWtE = static_cast<float*>(arena.allocate(2 * TopK * 4));
+        auto* dWtL = static_cast<float*>(arena.allocate(2 * TopK * 4));
+
+        ctx.copy_sync(dHe, hH0.data(), K * 2);
+        ctx.copy_sync(dHl, hH0.data(), K * 2);
+        ctx.copy_sync(dY,  hY.data(),  D * 2);
+        ctx.copy_sync(dIj, hIj.data(), G * 4);
+        ctx.copy_sync(dNw, hNw.data(), K * 4);
+        ctx.copy_sync(dWd, hWd.data(), hWd.size() * 2);
+        ctx.copy_sync(dWi, hWi.data(), hWi.size() * 2);
+        ctx.copy_sync(dWu, hWu.data(), hWu.size() * 2);
+        ctx.copy_sync(dRs, hRs.data(), hRs.size() * 2);
+
+        hc_inject_add_grouped_rms_norm_bf16(ctx, dHe, dY, dIj, dNw, dNe, eps, 1, G, D, true);
+        hc_decode_down_inject_bf16(ctx, dNe, dWd, dWi, dAe, dIe, L, D, G, 1);
+        hc_decode_up_mix_bf16(ctx, dAe, dWu, dNe, dXe, L, D, G, 1);
+        router_softmax_topk256_bf16(ctx, dRs, dIdE, dWtE, 2, TopK, true);
+        ctx.sync_compute();
+
+        run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+            detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(ctx, cl, dHl, dY, dIj, dNw, dNl, eps, 1, G, D, true);
+            ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc35 b1");
+            detail::append_hc_decode_down_inject_bf16_l0(ctx, cl, dNl, dWd, dWi, dAl, dIl, L, D, G, 1);
+            ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc35 b2");
+            detail::append_hc_decode_up_mix_bf16_l0(ctx, cl, dAl, dWu, dNl, dXl, L, D, G, 1);
+            ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc35 b3");
+            return detail::append_router_softmax_topk256_bf16_l0(ctx, cl, dRs, dIdL, dWtL, 2, TopK, true);
+        });
+
+        std::vector<bf16> gXe(D), gXl(D);
+        std::vector<int> gIdE(2 * TopK), gIdL(2 * TopK);
+        std::vector<float> gWtE(2 * TopK), gWtL(2 * TopK);
+        ctx.copy_sync(gXe.data(), dXe, D * 2);
+        ctx.copy_sync(gXl.data(), dXl, D * 2);
+        ctx.copy_sync(gIdE.data(), dIdE, 2 * TopK * 4);
+        ctx.copy_sync(gIdL.data(), dIdL, 2 * TopK * 4);
+        ctx.copy_sync(gWtE.data(), dWtE, 2 * TopK * 4);
+        ctx.copy_sync(gWtL.data(), dWtL, 2 * TopK * 4);
+        check_true(std::memcmp(gXe.data(), gXl.data(), D * 2) == 0, "HC 2048/256 Eager==L0");
+        check_true(std::memcmp(gIdE.data(), gIdL.data(), 2 * TopK * 4) == 0, "TopK256 ids Eager==L0");
+        check_true(std::memcmp(gWtE.data(), gWtL.data(), 2 * TopK * 4) == 0, "TopK256 weights Eager==L0");
+        // Verify CPU reference for token 0 & token 1 of TopK256
+        for (int t = 0; t < 2; ++t) {
+            float mx = -1e30f;
+            for (int e = 0; e < E; ++e) mx = std::max(mx, static_cast<float>(hRs[t * E + e]));
+            std::vector<std::pair<float, int>> sc(E);
+            double sum = 0.0;
+            for (int e = 0; e < E; ++e) {
+                float p = std::exp(static_cast<float>(hRs[t * E + e]) - mx);
+                sc[e] = {p, e};
+                sum += p;
+            }
+            for (auto& kv : sc) kv.first /= static_cast<float>(sum);
+            std::stable_sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) {
+                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+            });
+            float ts = 0.0f;
+            for (int k = 0; k < TopK; ++k) ts += sc[k].first;
+            for (int k = 0; k < TopK; ++k) {
+                check_true(gIdE[t * TopK + k] == sc[k].second, "TopK256 id matches CPU ref");
+                check_true(std::fabs(gWtE[t * TopK + k] - sc[k].first / ts) <= 1e-4f, "TopK256 weight matches CPU ref");
+            }
+        }
+        std::printf("  [PASS] 35B-A3B HC (D=2048, L=256) & Router TopK256 (Eager + L0, 0 errors)\n");
+    }
 }
 
 int main(int argc, char** argv) {

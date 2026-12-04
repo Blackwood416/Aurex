@@ -128,6 +128,51 @@ struct EsimdHcInjectGroupedRmsNormKernel {
             norm_and_store(tid + 64, r4);
             return;
         }
+        if (group_dim == 2048) {
+            // 2048 / (16 * 32) = 4 static chunks -> keep in explicit GRF registers (0 B private memory).
+            esimd_simd<bf16, 32> r0, r1, r2, r3;
+            auto load_and_acc = [&](int c, esimd_simd<bf16, 32>& reg) SYCL_ESIMD_FUNCTION {
+                const int d = c << 5;
+                esimd_simd<bf16, 32> vh = esimd::block_load<bf16, 32>(H + stream_base + d);
+                if (do_inject) {
+                    esimd_simd<bf16, 32> vy = esimd::block_load<bf16, 32>(y + y_base + d);
+                    esimd_simd<float, 32> fh = esimd::convert<float>(vh) + inj_val * esimd::convert<float>(vy);
+                    vh = esimd::convert<bf16>(fh);
+                    esimd::block_store<bf16, 32>(H + stream_base + d, vh);
+                }
+                reg = vh;
+                esimd_simd<float, 32> fv = esimd::convert<float>(vh);
+                sq_acc += fv * fv;
+            };
+            load_and_acc(tid +  0, r0);
+            load_and_acc(tid + 16, r1);
+            load_and_acc(tid + 32, r2);
+            load_and_acc(tid + 48, r3);
+
+            const float local_sq = reduce_simd32(sq_acc);
+            esimd::slm_scalar_store<float>(static_cast<uint32_t>(tid * 4), local_sq);
+            esimd::barrier();
+
+            esimd_simd<float, 16> all_sq = esimd::slm_block_load<float, 16>(0u);
+            const float total_sq = reduce_simd16(all_sq);
+            const float inv_rms = 1.0f / esimd::sqrt(total_sq / 2048.0f + eps);
+
+            auto norm_and_store = [&](int c, esimd_simd<bf16, 32>& reg) SYCL_ESIMD_FUNCTION {
+                const int d = c << 5;
+                esimd_simd<float, 32> scale(inv_rms);
+                if (norm_w != nullptr) {
+                    esimd_simd<float, 32> vw = esimd::block_load<float, 32>(norm_w + w_base + d);
+                    scale *= (plus_one ? (vw + 1.0f) : vw);
+                }
+                esimd::block_store<bf16, 32>(out_N + stream_base + d,
+                                             esimd::convert<bf16>(esimd::convert<float>(reg) * scale));
+            };
+            norm_and_store(tid +  0, r0);
+            norm_and_store(tid + 16, r1);
+            norm_and_store(tid + 32, r2);
+            norm_and_store(tid + 48, r3);
+            return;
+        }
 
         const bool aligned4 =
             ((reinterpret_cast<uintptr_t>(H + stream_base) & 3u) == 0) &&
@@ -294,12 +339,13 @@ struct EsimdHcDecodeDownInjectKernel {
     }
 };
 
-// Fused HC Up + Sigmoid + Stream Mix Reduction for lowrank == 320, groups == 4.
-// 1 thread per output dim d (zero SLM, zero barriers). Keeps act[r, 0..319] in GRF (5 x 64 bf16 = 10 GRFs/row).
-template <int StaticRows>
-struct EsimdHcDecodeUpMixK320Kernel {
+// Fused HC Up + Sigmoid + Stream Mix Reduction for Lowrank in {256, 320}, groups == 4.
+// 1 thread per output dim d (zero SLM, zero barriers). Keeps act[r, 0..Lowrank-1] in GRF (kChunks x 64 bf16).
+template <int StaticRows, int Lowrank>
+struct EsimdHcDecodeUpMixKernel {
     static constexpr int kWg = 16;
-    static constexpr int kLowrank = 320;
+    static constexpr int kLowrank = Lowrank;
+    static constexpr int kChunks = Lowrank / 64;
     static constexpr int kGroups = 4;
 
     const bf16* act;
@@ -321,13 +367,13 @@ struct EsimdHcDecodeUpMixK320Kernel {
             esimd::cache_hint_L1<esimd::cache_hint::cached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
-        // Load act[r, 0..319] once into registers (5 x 64 bf16 per row).
-        esimd_simd<bf16, 64> a_chunks[StaticRows][5];
+        // Load act[r, 0..kLowrank-1] once into registers (kChunks x 64 bf16 per row).
+        esimd_simd<bf16, 64> a_chunks[StaticRows][kChunks];
 #pragma unroll
         for (int r = 0; r < StaticRows; ++r) {
             const bf16* a_row = act + static_cast<size_t>(r) * kLowrank;
 #pragma unroll
-            for (int c = 0; c < 5; ++c) {
+            for (int c = 0; c < kChunks; ++c) {
                 a_chunks[r][c] = esimd::block_load<bf16, 64>(a_row + c * 64, props_a16);
             }
         }
@@ -347,9 +393,9 @@ struct EsimdHcDecodeUpMixK320Kernel {
 
             esimd_simd<bf16, 64> w_cur = esimd::block_load<bf16, 64>(w_row, props_w64);
 #pragma unroll
-            for (int c = 0; c < 5; ++c) {
+            for (int c = 0; c < kChunks; ++c) {
                 esimd_simd<bf16, 64> w_nxt;
-                if (c < 4) {
+                if (c < kChunks - 1) {
                     w_nxt = esimd::block_load<bf16, 64>(w_row + (c + 1) * 64, props_w64);
                 }
                 const esimd_simd<float, 32> w_lo = esimd::convert<float>(w_cur.template select<32, 1>(0).read());
@@ -359,7 +405,7 @@ struct EsimdHcDecodeUpMixK320Kernel {
                     acc[r] += w_lo * esimd::convert<float>(a_chunks[r][c].template select<32, 1>(0).read());
                     acc[r] += w_hi * esimd::convert<float>(a_chunks[r][c].template select<32, 1>(32).read());
                 }
-                if (c < 4) w_cur = w_nxt;
+                if (c < kChunks - 1) w_cur = w_nxt;
             }
 
 #pragma unroll
@@ -1423,10 +1469,13 @@ struct EsimdMoeFrontFusedKernel {
     }
 };
 
-// ESIMD 512-expert Softmax + Top-K (1 WG = 16 threads, each thread owns 32 experts in GRF).
-// Zero SLM expert-array scans: local 32-way argmax in registers + 16-way reduction in 128B SLM.
-struct EsimdRouterSoftmaxTopK512Kernel {
+// ESIMD 256/512-expert Softmax + Top-K (1 WG = 16 threads, each thread owns NumExperts/16 experts in GRF).
+// Zero SLM expert-array scans: local argmax in registers + 16-way reduction in 128B SLM.
+template <int NumExperts>
+struct EsimdRouterSoftmaxTopKKernel {
+    static_assert(NumExperts == 256 || NumExperts == 512, "NumExperts must be 256 or 512");
     static constexpr int kWg = 16;
+    static constexpr int kPerThread = NumExperts / kWg; // 16 or 32
     static constexpr int kValOff = 0;    // 16 * 4 = 64 B
     static constexpr int kIdxOff = 64;   // 16 * 4 = 64 B
     static constexpr int kWinOff = 128;  // 4 B broadcast winner idx
@@ -1444,31 +1493,39 @@ struct EsimdRouterSoftmaxTopK512Kernel {
         esimd::slm_init<kSlmBytes>();
         const int token = static_cast<int>(it.get_group(0));
         const int tid = static_cast<int>(it.get_local_linear_id());
-        const int base = tid * 32;
+        const int base = tid * kPerThread;
 
-        esimd_simd<float, 32> s = esimd::convert<float>(
-            esimd::block_load<bf16, 32>(router_scores + static_cast<size_t>(token) * 512 + base));
+        esimd_simd<float, kPerThread> s = esimd::convert<float>(
+            esimd::block_load<bf16, kPerThread>(router_scores + static_cast<size_t>(token) * NumExperts + base));
 
         // 1. Softmax max
-        auto reduce_max32 = [](esimd_simd<float, 32> v) SYCL_ESIMD_FUNCTION -> float {
-            esimd_simd<float, 16> m16 = esimd::max<float>(v.template select<16, 1>(0).read(), v.template select<16, 1>(16).read());
-            esimd_simd<float, 8>  m8  = esimd::max<float>(m16.template select<8, 1>(0).read(), m16.template select<8, 1>(8).read());
-            esimd_simd<float, 4>  m4  = esimd::max<float>(m8.template select<4, 1>(0).read(), m8.template select<4, 1>(4).read());
-            esimd_simd<float, 2>  m2  = esimd::max<float>(m4.template select<2, 1>(0).read(), m4.template select<2, 1>(2).read());
+        auto reduce_max16 = [](esimd_simd<float, 16> m16) SYCL_ESIMD_FUNCTION -> float {
+            esimd_simd<float, 8> m8 = esimd::max<float>(m16.template select<8, 1>(0).read(), m16.template select<8, 1>(8).read());
+            esimd_simd<float, 4> m4 = esimd::max<float>(m8.template select<4, 1>(0).read(), m8.template select<4, 1>(4).read());
+            esimd_simd<float, 2> m2 = esimd::max<float>(m4.template select<2, 1>(0).read(), m4.template select<2, 1>(2).read());
             return (float(m2[0]) >= float(m2[1])) ? float(m2[0]) : float(m2[1]);
         };
-        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff + tid * 4), reduce_max32(s));
+        float local_max = 0.0f;
+        if constexpr (kPerThread == 32) {
+            esimd_simd<float, 16> m16 = esimd::max<float>(s.template select<16, 1>(0).read(), s.template select<16, 1>(16).read());
+            local_max = reduce_max16(m16);
+        } else {
+            local_max = reduce_max16(s);
+        }
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff + tid * 4), local_max);
         esimd::barrier();
-        esimd_simd<float, 16> all_max = esimd::slm_block_load<float, 16>(kValOff);
-        esimd_simd<float, 8> am8 = esimd::max<float>(all_max.template select<8, 1>(0).read(), all_max.template select<8, 1>(8).read());
-        esimd_simd<float, 4> am4 = esimd::max<float>(am8.template select<4, 1>(0).read(), am8.template select<4, 1>(4).read());
-        esimd_simd<float, 2> am2 = esimd::max<float>(am4.template select<2, 1>(0).read(), am4.template select<2, 1>(2).read());
-        const float max_val = (float(am2[0]) >= float(am2[1])) ? float(am2[0]) : float(am2[1]);
+        const float max_val = reduce_max16(esimd::slm_block_load<float, 16>(kValOff));
 
         // 2. Exp + sum -> probs in GRF
-        esimd_simd<float, 32> p = esimd::exp(s - max_val);
+        esimd_simd<float, kPerThread> p = esimd::exp(s - max_val);
         esimd::barrier();
-        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff + tid * 4), reduce_simd32(p));
+        float local_sum = 0.0f;
+        if constexpr (kPerThread == 32) {
+            local_sum = reduce_simd32(p);
+        } else {
+            local_sum = reduce_simd16(p);
+        }
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff + tid * 4), local_sum);
         esimd::barrier();
         const float sum_exp = reduce_simd16(esimd::slm_block_load<float, 16>(kValOff));
         const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
@@ -1507,19 +1564,23 @@ struct EsimdRouterSoftmaxTopK512Kernel {
             else { out_v = av; out_i = ai; }
         };
 
-        esimd_simd<int32_t, 32> idxs(base, 1);
+        esimd_simd<int32_t, kPerThread> idxs(base, 1);
         float top_sum = 0.0f;
         for (int k = 0; k < top_k; ++k) {
-            auto vlo = p.template select<16, 1>(0);
-            auto vhi = p.template select<16, 1>(16);
-            auto ilo = idxs.template select<16, 1>(0);
-            auto ihi = idxs.template select<16, 1>(16);
-            auto m16 = (vhi > vlo) | ((vhi == vlo) & (ihi < ilo));
-            esimd_simd<float, 16>   v16 = esimd::merge(vhi, vlo, m16);
-            esimd_simd<int32_t, 16> i16 = esimd::merge(ihi, ilo, m16);
             float lv = -1.0e38f;
             int32_t li = 999999;
-            argmax_pair(v16, i16, lv, li);
+            if constexpr (kPerThread == 32) {
+                auto vlo = p.template select<16, 1>(0);
+                auto vhi = p.template select<16, 1>(16);
+                auto ilo = idxs.template select<16, 1>(0);
+                auto ihi = idxs.template select<16, 1>(16);
+                auto m16 = (vhi > vlo) | ((vhi == vlo) & (ihi < ilo));
+                esimd_simd<float, 16>   v16 = esimd::merge(vhi, vlo, m16);
+                esimd_simd<int32_t, 16> i16 = esimd::merge(ihi, ilo, m16);
+                argmax_pair(v16, i16, lv, li);
+            } else {
+                argmax_pair(p, idxs, lv, li);
+            }
             esimd::barrier();
             esimd::slm_scalar_store<float>(static_cast<uint32_t>(kValOff + tid * 4), lv);
             esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kIdxOff + tid * 4), li);
@@ -1552,6 +1613,9 @@ struct EsimdRouterSoftmaxTopK512Kernel {
         }
     }
 };
+
+using EsimdRouterSoftmaxTopK512Kernel = EsimdRouterSoftmaxTopKKernel<512>;
+using EsimdRouterSoftmaxTopK256Kernel = EsimdRouterSoftmaxTopKKernel<256>;
 
 // ESIMD Ordered Accumulate across top_k ranks (GPU down_acc + optional CPU pinned rows + fused shared expert).
 // 16 threads/WG, each thread handles 16 contiguous hidden elements (64B coalesced load/store).
@@ -1833,17 +1897,17 @@ std::string append_hc_down_impl(
     return key;
 }
 
-template <int StaticRows>
-std::string append_hc_up_k320_impl(
+template <int StaticRows, int Lowrank>
+std::string append_hc_up_impl(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* act, const bf16* w_up, const bf16* N, bf16* x, int group_dim) {
-    using K = EsimdHcDecodeUpMixK320Kernel<StaticRows>;
+    using K = EsimdHcDecodeUpMixKernel<StaticRows, Lowrank>;
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
             K{nullptr, nullptr, nullptr, nullptr, 0});
     }
-    const std::string key = "esimd_hc_up_mix_k320_r" + std::to_string(StaticRows);
+    const std::string key = "esimd_hc_up_mix_k" + std::to_string(Lowrank) + "_r" + std::to_string(StaticRows);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 5).ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(act), &act), "hc_up arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w_up), &w_up), "hc_up arg1");
@@ -2057,10 +2121,10 @@ sycl::event hc_decode_up_mix_bf16(
         group_dim <= 0 || rows < 1 || rows > 4) {
         throw AurexException("hc_decode_up_mix_bf16: invalid args");
     }
-    const bool fast_k320 = (lowrank == 320) && (groups == 4) &&
+    const bool fast_aligned = (groups == 4) &&
         ((reinterpret_cast<uintptr_t>(act) & 15u) == 0) &&
         ((reinterpret_cast<uintptr_t>(w_up) & 63u) == 0);
-    if (!fast_k320) {
+    if (!fast_aligned || (lowrank != 320 && lowrank != 256)) {
         return ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(group_dim)), sycl::range<1>(1)),
             EsimdHcDecodeUpMixGenericKernel{act, w_up, N, x, lowrank, group_dim, groups, rows});
@@ -2068,19 +2132,19 @@ sycl::event hc_decode_up_mix_bf16(
     constexpr int kWg = 16;
     const size_t wgs = static_cast<size_t>((group_dim + kWg - 1) / kWg);
     auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg));
+    if (lowrank == 256) {
+        switch (rows) {
+            case 1: return ctx.sycl_queue().parallel_for(ndr, EsimdHcDecodeUpMixKernel<1, 256>{act, w_up, N, x, group_dim});
+            case 2: return ctx.sycl_queue().parallel_for(ndr, EsimdHcDecodeUpMixKernel<2, 256>{act, w_up, N, x, group_dim});
+            case 3: return ctx.sycl_queue().parallel_for(ndr, EsimdHcDecodeUpMixKernel<3, 256>{act, w_up, N, x, group_dim});
+            default: return ctx.sycl_queue().parallel_for(ndr, EsimdHcDecodeUpMixKernel<4, 256>{act, w_up, N, x, group_dim});
+        }
+    }
     switch (rows) {
-        case 1:
-            return ctx.sycl_queue().parallel_for(
-                ndr, EsimdHcDecodeUpMixK320Kernel<1>{act, w_up, N, x, group_dim});
-        case 2:
-            return ctx.sycl_queue().parallel_for(
-                ndr, EsimdHcDecodeUpMixK320Kernel<2>{act, w_up, N, x, group_dim});
-        case 3:
-            return ctx.sycl_queue().parallel_for(
-                ndr, EsimdHcDecodeUpMixK320Kernel<3>{act, w_up, N, x, group_dim});
-        default:
-            return ctx.sycl_queue().parallel_for(
-                ndr, EsimdHcDecodeUpMixK320Kernel<4>{act, w_up, N, x, group_dim});
+        case 1: return ctx.sycl_queue().parallel_for(ndr, EsimdHcDecodeUpMixKernel<1, 320>{act, w_up, N, x, group_dim});
+        case 2: return ctx.sycl_queue().parallel_for(ndr, EsimdHcDecodeUpMixKernel<2, 320>{act, w_up, N, x, group_dim});
+        case 3: return ctx.sycl_queue().parallel_for(ndr, EsimdHcDecodeUpMixKernel<3, 320>{act, w_up, N, x, group_dim});
+        default: return ctx.sycl_queue().parallel_for(ndr, EsimdHcDecodeUpMixKernel<4, 320>{act, w_up, N, x, group_dim});
     }
 }
 
@@ -2285,6 +2349,18 @@ sycl::event router_softmax_topk512_bf16(
         EsimdRouterSoftmaxTopK512Kernel{router_scores, expert_ids, expert_weights, top_k, norm_topk_prob ? 1 : 0});
 }
 
+sycl::event router_softmax_topk256_bf16(
+    Context& ctx, const bf16* router_scores, int* expert_ids, float* expert_weights,
+    int tokens, int top_k, bool norm_topk_prob) {
+    if (!router_scores || !expert_ids || !expert_weights || tokens <= 0 || top_k < 1 || top_k > 16) {
+        throw AurexException("router_softmax_topk256_bf16: invalid args");
+    }
+    constexpr int kWg = EsimdRouterSoftmaxTopK256Kernel::kWg;
+    return ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(tokens) * kWg), sycl::range<1>(kWg)),
+        EsimdRouterSoftmaxTopK256Kernel{router_scores, expert_ids, expert_weights, top_k, norm_topk_prob ? 1 : 0});
+}
+
 sycl::event moe_ordered_accumulate_bf16(
     Context& ctx, const float* down_acc, const float* cpu_values, const int* rank_to_row,
     const float* weights, const bf16* shared_out, const bf16* shared_gate,
@@ -2428,14 +2504,23 @@ std::string append_hc_decode_up_mix_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* act, const bf16* w_up, const bf16* N,
     bf16* x, int lowrank, int group_dim, int groups, int rows) {
-    if (lowrank != 320 || groups != 4) {
-        throw AurexException("append_hc_decode_up_mix_bf16_l0: requires lowrank==320, groups==4");
+    if ((lowrank != 320 && lowrank != 256) || groups != 4) {
+        throw AurexException("append_hc_decode_up_mix_bf16_l0: requires lowrank in {256, 320}, groups==4");
+    }
+    if (lowrank == 256) {
+        switch (rows) {
+            case 1: return append_hc_up_impl<1, 256>(ctx, cmd_list, act, w_up, N, x, group_dim);
+            case 2: return append_hc_up_impl<2, 256>(ctx, cmd_list, act, w_up, N, x, group_dim);
+            case 3: return append_hc_up_impl<3, 256>(ctx, cmd_list, act, w_up, N, x, group_dim);
+            case 4: return append_hc_up_impl<4, 256>(ctx, cmd_list, act, w_up, N, x, group_dim);
+            default: throw AurexException("append_hc_decode_up_mix_bf16_l0: rows must be 1..4");
+        }
     }
     switch (rows) {
-        case 1: return append_hc_up_k320_impl<1>(ctx, cmd_list, act, w_up, N, x, group_dim);
-        case 2: return append_hc_up_k320_impl<2>(ctx, cmd_list, act, w_up, N, x, group_dim);
-        case 3: return append_hc_up_k320_impl<3>(ctx, cmd_list, act, w_up, N, x, group_dim);
-        case 4: return append_hc_up_k320_impl<4>(ctx, cmd_list, act, w_up, N, x, group_dim);
+        case 1: return append_hc_up_impl<1, 320>(ctx, cmd_list, act, w_up, N, x, group_dim);
+        case 2: return append_hc_up_impl<2, 320>(ctx, cmd_list, act, w_up, N, x, group_dim);
+        case 3: return append_hc_up_impl<3, 320>(ctx, cmd_list, act, w_up, N, x, group_dim);
+        case 4: return append_hc_up_impl<4, 320>(ctx, cmd_list, act, w_up, N, x, group_dim);
         default: throw AurexException("append_hc_decode_up_mix_bf16_l0: rows must be 1..4");
     }
 }
@@ -2538,6 +2623,30 @@ std::string append_router_softmax_topk512_bf16_l0(
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(topk)");
     ze_group_count_t d{static_cast<uint32_t>(tokens), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(topk)");
+    return key;
+}
+
+std::string append_router_softmax_topk256_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* router_scores, int* expert_ids, float* expert_weights,
+    int tokens, int top_k, bool norm_topk_prob) {
+    using K = EsimdRouterSoftmaxTopK256Kernel;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
+            K{nullptr, nullptr, nullptr, 0, 0});
+    }
+    const std::string key = "esimd_router_softmax_topk256";
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 5).ze_kernel;
+    const int norm_i = norm_topk_prob ? 1 : 0;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(router_scores), &router_scores), "topk256 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(expert_ids), &expert_ids), "topk256 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(expert_weights), &expert_weights), "topk256 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(top_k), &top_k), "topk256 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(norm_i), &norm_i), "topk256 arg4");
+    ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(topk256)");
+    ze_group_count_t d{static_cast<uint32_t>(tokens), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(topk256)");
     return key;
 }
 

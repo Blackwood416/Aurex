@@ -228,6 +228,16 @@ sycl::event router_softmax_topk512_bf16(
     int top_k,
     bool norm_topk_prob = true);
 
+// ESIMD 256-expert softmax + Top-K (top_k in 1..16). Writes expert_ids[tokens, top_k] & expert_weights[tokens, top_k].
+sycl::event router_softmax_topk256_bf16(
+    Context& ctx,
+    const bf16* router_scores,
+    int* expert_ids,
+    float* expert_weights,
+    int tokens,
+    int top_k,
+    bool norm_topk_prob = true);
+
 // ESIMD ordered accumulation across top_k ranks from GPU down_acc[top_k, hidden] and optional CPU pinned
 // cpu_values[cpu_rows, hidden] (selected per rank by rank_to_row[k] >= 0), plus optional fused shared expert:
 //   y[d] = bf16(float(bf16(sum_k weights[k] * src[k, d])) + sigmoid(shared_gate[0]) * shared_out[d])
@@ -335,6 +345,11 @@ std::string append_moe_front_fused_bf16_l0(
     int hidden, int experts, int rows = 1);
 
 std::string append_router_softmax_topk512_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* router_scores, int* expert_ids, float* expert_weights,
+    int tokens, int top_k, bool norm_topk_prob = true);
+
+std::string append_router_softmax_topk256_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* router_scores, int* expert_ids, float* expert_weights,
     int tokens, int top_k, bool norm_topk_prob = true);
