@@ -1,4 +1,5 @@
 #include "aurex/ops_hc_moe.hpp"
+#include "aurex/graph.hpp"
 #include "internal/kernel_registry.hpp"
 
 #include <sycl/sycl.hpp>
@@ -2677,6 +2678,56 @@ std::string append_moe_ordered_accumulate_bf16_l0(
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_acc)");
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(moe_acc)");
+    return key;
+}
+
+struct EsimdCopyRowByCtrlBf16Kernel {
+    static constexpr int kWg = 4;
+
+    const bf16* src;
+    bf16* dst_base;
+    const GraphControl* ctrl;
+    int row_elems;
+    int step_offset;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int row = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int step = ctrl->step + step_offset + row;
+        const int chunks = row_elems >> 5;
+        const bf16* s_row = src + static_cast<size_t>(row) * row_elems;
+        bf16* d_row = dst_base + static_cast<size_t>(step) * row_elems;
+        for (int c = tid; c < chunks; c += kWg) {
+            const int off = c << 5;
+            esimd_simd<bf16, 32> v = esimd::block_load<bf16, 32>(s_row + off);
+            esimd::block_store<bf16, 32>(d_row + off, v);
+        }
+    }
+};
+
+std::string append_copy_row_by_ctrl_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* src, bf16* dst_base, const GraphControl* d_ctrl,
+    int row_elems, int rows, int step_offset) {
+    if (!src || !dst_base || !d_ctrl || row_elems <= 0 || (row_elems % 32) != 0 || rows <= 0) {
+        throw AurexException("append_copy_row_by_ctrl_bf16_l0: invalid args");
+    }
+    using K = EsimdCopyRowByCtrlBf16Kernel;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
+            K{nullptr, nullptr, nullptr, 0, 0});
+    }
+    const std::string key = "esimd_copy_row_by_ctrl_bf16";
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 5).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(src), &src), "copy_ctrl arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(dst_base), &dst_base), "copy_ctrl arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(d_ctrl), &d_ctrl), "copy_ctrl arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(row_elems), &row_elems), "copy_ctrl arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(step_offset), &step_offset), "copy_ctrl arg4");
+    ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(copy_ctrl)");
+    ze_group_count_t d{static_cast<uint32_t>(rows), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(copy_ctrl)");
     return key;
 }
 

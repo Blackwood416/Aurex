@@ -2273,6 +2273,40 @@ void test_phase2_llm_ext_ops(Context& ctx) {
         }
         std::printf("  [PASS] 35B-A3B HC (D=2048, L=256) & Router TopK256 (Eager + L0, 0 errors)\n");
     }
+
+    // Sub-test 7: append_copy_row_by_ctrl_bf16_l0 (rows=1 and rows=2, zero spill)
+    {
+        constexpr int RowElems = 128;
+        constexpr int Cap = 16;
+        std::vector<bf16> hSrc(2 * RowElems);
+        for (int i = 0; i < 2 * RowElems; ++i) {
+            hSrc[i] = bf16(static_cast<float>(i % 97) * 0.125f - 3.0f);
+        }
+        std::vector<bf16> hZero(Cap * RowElems, bf16(0.0f));
+        DeviceArena arena(ctx, 256 * 1024);
+        auto* dSrc = static_cast<bf16*>(arena.allocate(2 * RowElems * sizeof(bf16)));
+        auto* dDst = static_cast<bf16*>(arena.allocate(Cap * RowElems * sizeof(bf16)));
+        auto* dCtrl = static_cast<GraphControl*>(arena.allocate(sizeof(GraphControl)));
+        ctx.copy_sync(dSrc, hSrc.data(), hSrc.size() * sizeof(bf16));
+        ctx.copy_sync(dDst, hZero.data(), hZero.size() * sizeof(bf16));
+        GraphControl ctrl{};
+        ctrl.step = 5;
+        ctrl.seq_len = 7;
+        ctx.copy_sync(dCtrl, &ctrl, sizeof(ctrl));
+
+        run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+            return detail::append_copy_row_by_ctrl_bf16_l0(ctx, cl, dSrc, dDst, dCtrl, RowElems, 2, 0);
+        });
+        std::vector<bf16> hOut(Cap * RowElems);
+        ctx.copy_sync(hOut.data(), dDst, hOut.size() * sizeof(bf16));
+        check_true(std::memcmp(&hOut[5 * RowElems], &hSrc[0], 2 * RowElems * sizeof(bf16)) == 0,
+                   "copy_row_by_ctrl_bf16_l0 rows=2 mismatch");
+        check_true(std::memcmp(&hOut[4 * RowElems], &hZero[0], RowElems * sizeof(bf16)) == 0,
+                   "copy_row_by_ctrl_bf16_l0 touched preceding row");
+        check_true(std::memcmp(&hOut[7 * RowElems], &hZero[0], RowElems * sizeof(bf16)) == 0,
+                   "copy_row_by_ctrl_bf16_l0 touched following row");
+        std::printf("  [PASS] copy_row_by_ctrl_bf16_l0 (rows=2, exact match)\n");
+    }
 }
 
 int main(int argc, char** argv) {

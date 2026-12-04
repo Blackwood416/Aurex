@@ -396,5 +396,12 @@ std::string append_sigmoid_mul_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& x, const TensorView& gate, const TensorView& out);
 
+// Copies `rows` contiguous BF16 rows of `row_elems` (multiple of 32) from `src`
+// to `dst_base + (d_ctrl->step + step_offset + r) * row_elems` for r in [0, rows).
+std::string append_copy_row_by_ctrl_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* src, bf16* dst_base, const GraphControl* d_ctrl,
+    int row_elems, int rows = 1, int step_offset = 0);
+
 } // namespace detail
 } // namespace aurex
