@@ -151,6 +151,59 @@ sycl::event moe_nf4_nested256_down_to_rank_f32(
     int hidden,
     const sycl::event* dep_event = nullptr);
 
+// Device-routed Nested256 NF4 MoE decode (reads router_ids[num_tokens*top_k] & layer_slot_map[num_experts],
+// skipping non-resident cold experts with zero host round-trip).
+sycl::event moe_nf4_nested256_gate_up_swiglu_routed_bf16(
+    Context& ctx,
+    const MoeNf4NestedSlotDesc* resident_slots,
+    const int* layer_slot_map,
+    const int* router_ids,
+    const float* nested_qmap,
+    const bf16* x,
+    bf16* h,
+    int num_tokens,
+    int top_k,
+    int hidden,
+    int intermediate);
+
+sycl::event moe_nf4_nested256_down_to_rank_routed_f32(
+    Context& ctx,
+    const MoeNf4NestedSlotDesc* resident_slots,
+    const int* layer_slot_map,
+    const int* router_ids,
+    const float* nested_qmap,
+    const bf16* h,
+    float* down_acc,
+    int num_tokens,
+    int top_k,
+    int intermediate,
+    int hidden);
+
+// Zero-spill ESIMD GQA-fused HeadDim=256 decode attention supporting BF16 & INT8 KV,
+// dense / block-native sparse QSA / explicit token indices, multi-row (1..4), and optional fused Sigmoid gate.
+void sdpa_decode_qsa_d256_bf16(
+    Context& ctx,
+    const bf16* Q,
+    const void* K,
+    const void* V,
+    DType kv_dtype,
+    const float* k_scale,
+    const float* v_scale,
+    const bf16* gate_z,
+    bf16* O,
+    float* partials,
+    int rows,
+    int num_heads,
+    int num_kv_heads,
+    int kv_stride,
+    int effective_len,
+    int num_active_blocks,
+    const int* active_blocks,
+    int active_blocks_stride,
+    const int* active_indices,
+    int row_start_pos,
+    float scale);
+
 // --- 3. ESIMD Single-Pass GRF-Resident Gated DeltaNet Decode ---
 
 // Single-token GDN decode (head_dim=128, kernel=4, conv_rows=3, v_heads % q_heads == 0).
@@ -353,6 +406,30 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
     const bf16* h, float* down_acc, int num_experts, int top_k,
     int intermediate, int hidden);
 
+std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const float* nested_qmap,
+    const bf16* x, bf16* h, int num_tokens, int top_k,
+    int hidden, int intermediate);
+
+std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const float* nested_qmap,
+    const bf16* h, float* down_acc, int num_tokens, int top_k,
+    int intermediate, int hidden);
+
+std::string append_sdpa_decode_qsa_d256_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* Q, const void* K, const void* V, DType kv_dtype,
+    const float* k_scale, const float* v_scale,
+    const bf16* gate_z, bf16* O, float* partials,
+    const GraphControl* d_ctrl,
+    int rows, int num_heads, int num_kv_heads, int kv_stride, int split,
+    int block_topk, const int* active_blocks, int active_blocks_stride,
+    float scale);
+
 std::string append_gdn_decode_esimd_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* linear_all, const bf16* conv_w, const float* norm_w,
@@ -437,6 +514,81 @@ std::string append_copy_row_by_ctrl_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* src, bf16* dst_base, const GraphControl* d_ctrl,
     int row_elems, int rows = 1, int step_offset = 0);
+
+// --- 5. Long-Context 262K QSA Indexer, INT8 KV & Streamed KV L0 Emitters ---
+
+struct KvStreamWriteDesc {
+    void* host_k[16] = {};
+    void* host_v[16] = {};
+    float* host_k_scale[16] = {};
+    float* host_v_scale[16] = {};
+    const int32_t* page_table = nullptr;
+    int host_capacity = 0;
+    int segment_tokens = 0;
+    int last_segment_tokens = 0;
+    int num_segments = 0;
+};
+
+struct QsaKvStreamMapDesc {
+    int32_t* page_table = nullptr;
+    int32_t* slot_block = nullptr;
+    int32_t* slot_stamp = nullptr;
+    int32_t* slot_ref = nullptr;
+    int32_t* miss_block = nullptr;
+    int32_t* miss_slot = nullptr;
+    int32_t* ctl = nullptr;
+    int n_blocks = 0;
+    int n_slots = 0;
+};
+
+// Multi-row (1..4) Q/K RMSNorm + partial RoPE + gate split + BF16/INT8 KV write
+// (supports both direct device KV cache and dual-write streamed host+device KV).
+std::string append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* full_qkv, const bf16* q_norm, const bf16* k_norm,
+    bf16* q_out, bf16* gate_out,
+    void* k_cache, void* v_cache, DType kv_dtype,
+    float* k_scale, float* v_scale,
+    const KvStreamWriteDesc* stream_desc,
+    const GraphControl* d_ctrl,
+    int rows, int num_heads_q, int num_heads_kv, int head_dim,
+    int rotary_dim, int max_seq_len, float theta, float eps);
+
+// QSA Indexer Q prepare (RMSNorm + partial RoPE) + raw K write + automatic 4-token block compression
+// (+ tail_only ring compaction when crossing a 4-token boundary).
+// If q_out == nullptr, expects indexer_qk_or_k to hold K-only [rows, 128] BF16 (dense fast path);
+// otherwise expects [rows, 640] BF16 (4 Q heads + 1 K head).
+std::string append_qsa_prepare_q_compress_k_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* indexer_qk_or_k,
+    const bf16* q_norm_w, const bf16* k_norm_w,
+    bf16* indexer_k, bf16* compressed_k, bf16* q_out,
+    const GraphControl* d_ctrl,
+    int rows, float theta, bool tail_only);
+
+// QSA Indexer compressed-K scoring + exact zero-atomic radix Top-K block selection (rows=1..4).
+// Writes ascending active block IDs + trailing token IDs to active_blocks_out[rows, block_topk + 4].
+// Automatically takes the dense fast path when (d_ctrl[r].seq_len / 4) <= block_topk.
+std::string append_qsa_score_and_select_blocks_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* indexer_q, const bf16* compressed_k,
+    float* scores_buf, int32_t* active_blocks_out,
+    const GraphControl* d_ctrl,
+    int rows, int score_stride, int block_topk);
+
+// QSA Streamed KV CLOCK page-table lookup/eviction + vectorized host->device miss copy (rows=1..4).
+// logical_blocks may be nullptr in dense phase (uses blocks 0..n_act-1).
+// Writes physical slot block IDs + physical tail token indices to resolved_blocks_out[rows, block_topk + 4].
+std::string append_qsa_kv_stream_resolve_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const QsaKvStreamMapDesc* map_desc,
+    const KvStreamWriteDesc* stream_desc,
+    void* slots_k, void* slots_v, DType kv_dtype,
+    float* slots_k_scale, float* slots_v_scale,
+    const int32_t* logical_blocks,
+    int32_t* resolved_blocks_out,
+    const GraphControl* d_ctrl,
+    int rows, int kv_heads, int slot_tokens, int head_dim, int block_topk);
 
 } // namespace detail
 } // namespace aurex

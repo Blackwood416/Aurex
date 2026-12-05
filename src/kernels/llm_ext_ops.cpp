@@ -923,6 +923,634 @@ struct EsimdFusedGateUpSwigluF32To16Kernel {
     }
 };
 
+// =========================================================================
+// 10. 2-Pass Zero-Atomic GRF-Resident 4-bit Radix Top-K / Top-P Sampling
+// =========================================================================
+constexpr int kSampleTopKGroups = 128;
+constexpr int kSampleTopKMaxK = 64;
+constexpr size_t kSampleWgCntOff   = 0;                       // 128 * 4 = 512 B
+constexpr size_t kSampleWgIdsOff   = 512;                     // 128 * 64 * 4 = 32768 B
+constexpr size_t kSampleWgKeysOff  = 33280;                   // 128 * 64 * 4 = 32768 B
+constexpr size_t kSampleRowScratch = 66048;                   // 256B-aligned per row
+
+SYCL_ESIMD_FUNCTION inline uint16_t bf16_raw_to_ord16_scalar(uint16_t raw, bool& valid) {
+    valid = ((raw & 0x7FFFu) <= 0x7F80u) && (raw != 0xFF80u);
+    uint16_t bits = (raw == 0x8000u) ? 0x0000u : raw;
+    return (bits & 0x8000u) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits ^ 0x8000u);
+}
+
+SYCL_ESIMD_FUNCTION inline void bf16_raw_to_ord16_v32(
+    esimd_simd<uint16_t, 32> raw,
+    esimd_simd<uint16_t, 32>& ord_out,
+    esimd::simd_mask<32>& valid_out) {
+    valid_out = ((raw & uint16_t(0x7FFFu)) <= uint16_t(0x7F80u)) & (raw != uint16_t(0xFF80u));
+    raw.merge(uint16_t(0u), raw == uint16_t(0x8000u));
+    ord_out = esimd::merge(
+        esimd_simd<uint16_t, 32>(~raw),
+        esimd_simd<uint16_t, 32>(raw ^ uint16_t(0x8000u)),
+        (raw & uint16_t(0x8000u)) != uint16_t(0u));
+}
+
+// Pass 1: 128 WGs x 32 threads = 4096 threads/row.
+// For vocab_size <= 262144 (covers Qwen/Llama/Gemma), each thread loads its <=64 BF16
+// logits ONCE into 2 GRFs and runs 4-round 4-bit zero-atomic cbit(pack_mask) radix selection.
+struct EsimdSampleTopKLocalKernel {
+    static constexpr int kWg = 32;
+    static constexpr int kBinSlmOff = 0;     // 32 * 16 * 4 = 2048 B
+    static constexpr int kMetaOff   = 2048;  // 16 * 4      = 64 B
+    static constexpr int kCntGtOff  = 2112;  // 32 * 4      = 128 B
+    static constexpr int kOffGtOff  = 2240;  // 32 * 4      = 128 B
+    static constexpr int kCntEqOff  = 2368;  // 32 * 4      = 128 B
+    static constexpr int kOffEqOff  = 2496;  // 32 * 4      = 128 B
+    static constexpr int kSlmBytes  = 2624;
+
+    const uint16_t* logits_u16;
+    uint8_t* scratch;
+    int vocab_size;
+    int top_k;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int g = static_cast<int>(it.get_group(0));
+        const int row = g / kSampleTopKGroups;
+        const int wg = g % kSampleTopKGroups;
+        const int tid = static_cast<int>(it.get_local_linear_id());
+
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kSampleRowScratch;
+        uint32_t* g_wg_cnt = reinterpret_cast<uint32_t*>(rbuf + kSampleWgCntOff);
+        int32_t* g_wg_ids = reinterpret_cast<int32_t*>(rbuf + kSampleWgIdsOff) + wg * kSampleTopKMaxK;
+        uint32_t* g_wg_keys = reinterpret_cast<uint32_t*>(rbuf + kSampleWgKeysOff) + wg * kSampleTopKMaxK;
+
+        // 64B-aligned chunking: every thread starts on a 32-element (64B) boundary.
+        const int wg_chunk = (((vocab_size + kSampleTopKGroups - 1) / kSampleTopKGroups) + 31) & ~31;
+        const int g_start = wg * wg_chunk;
+        const int g_end = std::min(vocab_size, g_start + wg_chunk);
+        if (g_start >= g_end) {
+            if (tid == 0) g_wg_cnt[wg] = 0u;
+            return;
+        }
+
+        const int wg_len = g_end - g_start;
+        const int t_chunk = (((wg_len + kWg - 1) / kWg) + 31) & ~31;
+        const int t_start = g_start + tid * t_chunk;
+        const int t_end = std::min(g_end, t_start + t_chunk);
+        const uint16_t* row_u16 = logits_u16 + static_cast<size_t>(row) * vocab_size;
+
+        const bool grf_fast = (t_chunk <= 64);
+
+        // Fast GRF-resident path (vocab_size <= 262144): single global read per element.
+        esimd_simd<uint16_t, 32> ord0(0u), ord1(0u);
+        uint32_t val_m0 = 0u, val_m1 = 0u;
+        if (grf_fast) {
+            auto load_half = [&](int base, esimd_simd<uint16_t, 32>& ord_o, uint32_t& vm_o) SYCL_ESIMD_FUNCTION {
+                if (base >= t_end) {
+                    vm_o = 0u;
+                    return;
+                }
+                esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u)); // NaN padding
+                if (base + 32 <= t_end) {
+                    raw = esimd::block_load<uint16_t, 32>(row_u16 + base);
+                } else {
+                    const int rem = t_end - base;
+                    for (int i = 0; i < rem; ++i) raw[i] = row_u16[base + i];
+                }
+                esimd::simd_mask<32> vm;
+                bf16_raw_to_ord16_v32(raw, ord_o, vm);
+                vm_o = esimd::pack_mask(vm);
+            };
+            load_half(t_start, ord0, val_m0);
+            load_half(t_start + 32, ord1, val_m1);
+        }
+
+        uint32_t prefix = 0u;
+        uint32_t pmask = 0u;
+        uint32_t rem_k = static_cast<uint32_t>(top_k);
+        bool all_valid_mode = false;
+
+        uint32_t act_m0 = val_m0;
+        uint32_t act_m1 = val_m1;
+
+        for (int round = 0; round < 4; ++round) {
+            const uint16_t shift = static_cast<uint16_t>(12 - round * 4);
+            esimd_simd<uint32_t, 16> my_bins(0u);
+
+            if (grf_fast) {
+                if (act_m0 != 0u) {
+                    esimd_simd<uint16_t, 32> nib0 = (ord0 >> shift) & uint16_t(0xFu);
+                    esimd_simd<uint32_t, 16> bmasks0;
+#pragma unroll
+                    for (int b = 0; b < 16; ++b) {
+                        bmasks0[b] = esimd::pack_mask(nib0 == uint16_t(b)) & act_m0;
+                    }
+                    my_bins += esimd::cbit(bmasks0);
+                }
+                if (act_m1 != 0u) {
+                    esimd_simd<uint16_t, 32> nib1 = (ord1 >> shift) & uint16_t(0xFu);
+                    esimd_simd<uint32_t, 16> bmasks1;
+#pragma unroll
+                    for (int b = 0; b < 16; ++b) {
+                        bmasks1[b] = esimd::pack_mask(nib1 == uint16_t(b)) & act_m1;
+                    }
+                    my_bins += esimd::cbit(bmasks1);
+                }
+            } else {
+                const uint16_t p16 = static_cast<uint16_t>(prefix);
+                const uint16_t m16 = static_cast<uint16_t>(pmask);
+                for (int idx = t_start; idx < t_end; idx += 32) {
+                    esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u));
+                    if (idx + 32 <= t_end) {
+                        raw = esimd::block_load<uint16_t, 32>(row_u16 + idx);
+                    } else {
+                        const int rem = t_end - idx;
+                        for (int i = 0; i < rem; ++i) raw[i] = row_u16[idx + i];
+                    }
+                    esimd_simd<uint16_t, 32> o32;
+                    esimd::simd_mask<32> vm;
+                    bf16_raw_to_ord16_v32(raw, o32, vm);
+                    uint32_t am = esimd::pack_mask(vm & ((o32 & m16) == p16));
+                    if (am != 0u) {
+                        esimd_simd<uint16_t, 32> nib = (o32 >> shift) & uint16_t(0xFu);
+                        esimd_simd<uint32_t, 16> bmasks;
+#pragma unroll
+                        for (int b = 0; b < 16; ++b) {
+                            bmasks[b] = esimd::pack_mask(nib == uint16_t(b)) & am;
+                        }
+                        my_bins += esimd::cbit(bmasks);
+                    }
+                }
+            }
+
+            esimd::slm_block_store<uint32_t, 16>(static_cast<uint32_t>(kBinSlmOff + tid * 64), my_bins);
+            esimd::barrier();
+
+            // Threads 0..15 each reduce 1 of the 16 bins across all 32 threads (zero atomics).
+            if (tid < 16) {
+                uint32_t sum = 0u;
+                for (int t = 0; t < kWg; ++t) {
+                    sum += esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kBinSlmOff + (t * 16 + tid) * 4));
+                }
+                esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kMetaOff + tid * 4), sum);
+            }
+            esimd::barrier();
+
+            esimd_simd<uint32_t, 16> wg_bins = esimd::slm_block_load<uint32_t, 16>(kMetaOff);
+            uint32_t acc = 0u;
+            uint32_t chosen = 0u;
+            bool found = false;
+            for (int b = 15; b >= 0; --b) {
+                const uint32_t c = wg_bins[b];
+                if (!found && acc + c >= rem_k) {
+                    chosen = static_cast<uint32_t>(b);
+                    rem_k -= acc;
+                    found = true;
+                }
+                acc += c;
+            }
+            if (round == 0) {
+                if (acc == 0u) {
+                    if (tid == 0) g_wg_cnt[wg] = 0u;
+                    return;
+                }
+                if (!found) {
+                    all_valid_mode = true;
+                    break;
+                }
+            }
+            prefix |= (chosen << shift);
+            pmask |= (0xFu << shift);
+            if (grf_fast) {
+                if (act_m0 != 0u) {
+                    act_m0 &= esimd::pack_mask(((ord0 >> shift) & uint16_t(0xFu)) == static_cast<uint16_t>(chosen));
+                }
+                if (act_m1 != 0u) {
+                    act_m1 &= esimd::pack_mask(((ord1 >> shift) & uint16_t(0xFu)) == static_cast<uint16_t>(chosen));
+                }
+            }
+            esimd::barrier();
+        }
+
+        const uint16_t th16 = static_cast<uint16_t>(prefix);
+        uint32_t my_gt = 0u, my_eq = 0u;
+        uint32_t gt_m0 = 0u, gt_m1 = 0u, eq_m0 = 0u, eq_m1 = 0u;
+
+        if (grf_fast) {
+            if (all_valid_mode) {
+                gt_m0 = val_m0;
+                gt_m1 = val_m1;
+                eq_m0 = 0u;
+                eq_m1 = 0u;
+            } else {
+                gt_m0 = val_m0 & esimd::pack_mask(ord0 > th16);
+                gt_m1 = val_m1 & esimd::pack_mask(ord1 > th16);
+                eq_m0 = act_m0;
+                eq_m1 = act_m1;
+            }
+            my_gt = esimd::cbit(gt_m0) + esimd::cbit(gt_m1);
+            my_eq = esimd::cbit(eq_m0) + esimd::cbit(eq_m1);
+        } else {
+            for (int idx = t_start; idx < t_end; ++idx) {
+                bool ok = false;
+                const uint16_t o = bf16_raw_to_ord16_scalar(row_u16[idx], ok);
+                if (!ok) continue;
+                if (all_valid_mode || o > th16) ++my_gt;
+                else if (o == th16) ++my_eq;
+            }
+        }
+
+        esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kCntGtOff + tid * 4), my_gt);
+        esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kCntEqOff + tid * 4), my_eq);
+        esimd::barrier();
+
+        if (tid == 0) {
+            uint32_t p_gt = 0u, p_eq = 0u;
+            for (int t = 0; t < kWg; ++t) {
+                const uint32_t cg = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kCntGtOff + t * 4));
+                const uint32_t ce = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kCntEqOff + t * 4));
+                esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kOffGtOff + t * 4), p_gt);
+                esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kOffEqOff + t * 4), p_eq);
+                p_gt += cg;
+                p_eq += ce;
+            }
+            const uint32_t tot_gt = std::min(p_gt, static_cast<uint32_t>(top_k));
+            const uint32_t take_eq = all_valid_mode ? 0u : std::min(p_eq, rem_k);
+            esimd::slm_scalar_store<uint32_t>(kMetaOff + 0u, tot_gt);
+            g_wg_cnt[wg] = std::min(tot_gt + take_eq, static_cast<uint32_t>(top_k));
+        }
+        esimd::barrier();
+
+        const uint32_t tot_gt = esimd::slm_scalar_load<uint32_t>(kMetaOff + 0u);
+        const uint32_t my_gt_off = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kOffGtOff + tid * 4));
+        const uint32_t my_eq_off = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kOffEqOff + tid * 4));
+
+        if (grf_fast) {
+            uint32_t w_gt = my_gt_off;
+            if (gt_m0 != 0u) {
+                for (int l = 0; l < 32; ++l) {
+                    if ((gt_m0 & (1u << l)) != 0u && w_gt < static_cast<uint32_t>(top_k)) {
+                        g_wg_ids[w_gt] = t_start + l;
+                        g_wg_keys[w_gt] = static_cast<uint32_t>(ord0[l]);
+                        ++w_gt;
+                    }
+                }
+            }
+            if (gt_m1 != 0u) {
+                for (int l = 0; l < 32; ++l) {
+                    if ((gt_m1 & (1u << l)) != 0u && w_gt < static_cast<uint32_t>(top_k)) {
+                        g_wg_ids[w_gt] = t_start + 32 + l;
+                        g_wg_keys[w_gt] = static_cast<uint32_t>(ord1[l]);
+                        ++w_gt;
+                    }
+                }
+            }
+            if (!all_valid_mode && my_eq > 0u && my_eq_off < rem_k) {
+                uint32_t w_eq = my_eq_off;
+                if (eq_m0 != 0u) {
+                    for (int l = 0; l < 32 && w_eq < rem_k; ++l) {
+                        if ((eq_m0 & (1u << l)) != 0u) {
+                            const uint32_t dst_i = tot_gt + w_eq;
+                            if (dst_i < static_cast<uint32_t>(top_k)) {
+                                g_wg_ids[dst_i] = t_start + l;
+                                g_wg_keys[dst_i] = static_cast<uint32_t>(th16);
+                            }
+                            ++w_eq;
+                        }
+                    }
+                }
+                if (eq_m1 != 0u) {
+                    for (int l = 0; l < 32 && w_eq < rem_k; ++l) {
+                        if ((eq_m1 & (1u << l)) != 0u) {
+                            const uint32_t dst_i = tot_gt + w_eq;
+                            if (dst_i < static_cast<uint32_t>(top_k)) {
+                                g_wg_ids[dst_i] = t_start + 32 + l;
+                                g_wg_keys[dst_i] = static_cast<uint32_t>(th16);
+                            }
+                            ++w_eq;
+                        }
+                    }
+                }
+            }
+        } else {
+            uint32_t w_gt = my_gt_off;
+            uint32_t w_eq = my_eq_off;
+            for (int idx = t_start; idx < t_end; ++idx) {
+                bool ok = false;
+                const uint16_t o = bf16_raw_to_ord16_scalar(row_u16[idx], ok);
+                if (!ok) continue;
+                if (all_valid_mode || o > th16) {
+                    if (w_gt < static_cast<uint32_t>(top_k)) {
+                        g_wg_ids[w_gt] = idx;
+                        g_wg_keys[w_gt] = static_cast<uint32_t>(o);
+                        ++w_gt;
+                    }
+                } else if (o == th16 && w_eq < rem_k) {
+                    const uint32_t dst_i = tot_gt + w_eq;
+                    if (dst_i < static_cast<uint32_t>(top_k)) {
+                        g_wg_ids[dst_i] = idx;
+                        g_wg_keys[dst_i] = static_cast<uint32_t>(th16);
+                    }
+                    ++w_eq;
+                }
+            }
+        }
+    }
+};
+
+struct SampleRandomU4 {
+    float u[4];
+};
+
+// Pass 2: 1 WG (64 threads) per row merges candidates from 128 WGs via zero-atomic 4-bit SLM radix,
+// sorts exact top_k, runs Softmax + Top-P + sampling and writes optional top-k probabilities.
+struct EsimdSampleTopKMergeKernel {
+    static constexpr int kWg = 64;
+    static constexpr int kBinSlmOff = 0;     // 64 * 16 * 4 = 4096 B
+    static constexpr int kMetaOff   = 4096;  // 16 * 4      = 64 B
+    static constexpr int kCntGtOff  = 4160;  // 64 * 4      = 256 B
+    static constexpr int kOffGtOff  = 4416;  // 64 * 4      = 256 B
+    static constexpr int kCntEqOff  = 4672;  // 64 * 4      = 256 B
+    static constexpr int kOffEqOff  = 4928;  // 64 * 4      = 256 B
+    static constexpr int kCandIdsOff = 5184; // 64 * 4      = 256 B
+    static constexpr int kLogitsOff = 5440;  // 64 * 4      = 256 B
+    static constexpr int kIdsOff    = 5696;  // 64 * 4      = 256 B
+    static constexpr int kProbsOff  = 5952;  // 64 * 4      = 256 B
+    static constexpr int kSlmBytes  = 6208;
+
+    const bf16* logits;
+    uint8_t* scratch;
+    int32_t* d_result;
+    int32_t* out_topk_ids;
+    float* out_topk_probs;
+    int vocab_size;
+    float inv_temperature;
+    int top_k;
+    float top_p;
+    SampleRandomU4 rand_u;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int row = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+
+        const bf16* row_logits = logits + static_cast<size_t>(row) * vocab_size;
+        const uint8_t* rbuf = scratch + static_cast<size_t>(row) * kSampleRowScratch;
+        const uint32_t* g_wg_cnt = reinterpret_cast<const uint32_t*>(rbuf + kSampleWgCntOff);
+        const int32_t* g_wg_ids = reinterpret_cast<const int32_t*>(rbuf + kSampleWgIdsOff);
+        const uint32_t* g_wg_keys = reinterpret_cast<const uint32_t*>(rbuf + kSampleWgKeysOff);
+
+        // Each thread owns 2 contiguous source WGs (strictly ascending token IDs across tid and within each WG's gt/eq).
+        const int wg0 = tid * 2;
+        const int wg1 = wg0 + 1;
+        const uint32_t cnt0 = std::min(g_wg_cnt[wg0], static_cast<uint32_t>(kSampleTopKMaxK));
+        const uint32_t cnt1 = std::min(g_wg_cnt[wg1], static_cast<uint32_t>(kSampleTopKMaxK));
+        const int32_t* ids0 = g_wg_ids + wg0 * kSampleTopKMaxK;
+        const uint32_t* keys0 = g_wg_keys + wg0 * kSampleTopKMaxK;
+        const int32_t* ids1 = g_wg_ids + wg1 * kSampleTopKMaxK;
+        const uint32_t* keys1 = g_wg_keys + wg1 * kSampleTopKMaxK;
+
+        uint32_t prefix = 0u;
+        uint32_t pmask = 0u;
+        uint32_t rem_k = static_cast<uint32_t>(top_k);
+        bool all_valid_mode = false;
+
+        for (int round = 0; round < 4; ++round) {
+            const uint32_t shift = static_cast<uint32_t>(12 - round * 4);
+            esimd_simd<uint32_t, 16> my_bins(0u);
+            for (uint32_t i = 0u; i < cnt0; ++i) {
+                const uint32_t k = keys0[i];
+                if ((k & pmask) == prefix) {
+                    const uint32_t b = (k >> shift) & 0xFu;
+                    my_bins[b] = my_bins[b] + 1u;
+                }
+            }
+            for (uint32_t i = 0u; i < cnt1; ++i) {
+                const uint32_t k = keys1[i];
+                if ((k & pmask) == prefix) {
+                    const uint32_t b = (k >> shift) & 0xFu;
+                    my_bins[b] = my_bins[b] + 1u;
+                }
+            }
+            esimd::slm_block_store<uint32_t, 16>(static_cast<uint32_t>(kBinSlmOff + tid * 64), my_bins);
+            esimd::barrier();
+
+            if (tid < 16) {
+                uint32_t sum = 0u;
+                for (int t = 0; t < kWg; ++t) {
+                    sum += esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kBinSlmOff + (t * 16 + tid) * 4));
+                }
+                esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kMetaOff + tid * 4), sum);
+            }
+            esimd::barrier();
+
+            esimd_simd<uint32_t, 16> wg_bins = esimd::slm_block_load<uint32_t, 16>(kMetaOff);
+            uint32_t acc = 0u;
+            uint32_t chosen = 0u;
+            bool found = false;
+            for (int b = 15; b >= 0; --b) {
+                const uint32_t c = wg_bins[b];
+                if (!found && acc + c >= rem_k) {
+                    chosen = static_cast<uint32_t>(b);
+                    rem_k -= acc;
+                    found = true;
+                }
+                acc += c;
+            }
+            if (round == 0) {
+                if (acc == 0u) {
+                    if (tid == 0) {
+                        if (d_result) d_result[row] = 0;
+                        if (out_topk_ids && out_topk_probs) {
+                            int32_t* o_ids = out_topk_ids + static_cast<size_t>(row) * top_k;
+                            float* o_probs = out_topk_probs + static_cast<size_t>(row) * top_k;
+                            for (int i = 0; i < top_k; ++i) {
+                                o_ids[i] = (i == 0) ? 0 : -1;
+                                o_probs[i] = (i == 0) ? 1.0f : 0.0f;
+                            }
+                        }
+                    }
+                    return;
+                }
+                if (!found) {
+                    all_valid_mode = true;
+                    break;
+                }
+            }
+            prefix |= (chosen << shift);
+            pmask |= (0xFu << shift);
+            esimd::barrier();
+        }
+
+        const uint32_t th16 = prefix;
+        uint32_t my_gt = 0u, my_eq = 0u;
+        for (uint32_t i = 0u; i < cnt0; ++i) {
+            const uint32_t k = keys0[i];
+            if (all_valid_mode || k > th16) ++my_gt;
+            else if (k == th16) ++my_eq;
+        }
+        for (uint32_t i = 0u; i < cnt1; ++i) {
+            const uint32_t k = keys1[i];
+            if (all_valid_mode || k > th16) ++my_gt;
+            else if (k == th16) ++my_eq;
+        }
+
+        esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kCntGtOff + tid * 4), my_gt);
+        esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kCntEqOff + tid * 4), my_eq);
+        esimd::barrier();
+
+        if (tid == 0) {
+            uint32_t p_gt = 0u, p_eq = 0u;
+            for (int t = 0; t < kWg; ++t) {
+                const uint32_t cg = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kCntGtOff + t * 4));
+                const uint32_t ce = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kCntEqOff + t * 4));
+                esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kOffGtOff + t * 4), p_gt);
+                esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kOffEqOff + t * 4), p_eq);
+                p_gt += cg;
+                p_eq += ce;
+            }
+            const uint32_t tot_gt = std::min(p_gt, static_cast<uint32_t>(top_k));
+            const uint32_t take_eq = all_valid_mode ? 0u : std::min(p_eq, rem_k);
+            esimd::slm_scalar_store<uint32_t>(kMetaOff + 0u, tot_gt);
+            esimd::slm_scalar_store<uint32_t>(kMetaOff + 4u, std::min(tot_gt + take_eq, static_cast<uint32_t>(top_k)));
+        }
+        esimd::barrier();
+
+        const uint32_t tot_gt = esimd::slm_scalar_load<uint32_t>(kMetaOff + 0u);
+        uint32_t w_gt = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kOffGtOff + tid * 4));
+        uint32_t w_eq = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kOffEqOff + tid * 4));
+
+        auto emit_src = [&](uint32_t cnt, const int32_t* ids, const uint32_t* keys) SYCL_ESIMD_FUNCTION {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const uint32_t k = keys[i];
+                if (all_valid_mode || k > th16) {
+                    if (w_gt < static_cast<uint32_t>(top_k)) {
+                        esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kCandIdsOff + w_gt * 4), ids[i]);
+                        ++w_gt;
+                    }
+                } else if (k == th16 && w_eq < rem_k) {
+                    const uint32_t dst_i = tot_gt + w_eq;
+                    if (dst_i < static_cast<uint32_t>(top_k)) {
+                        esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kCandIdsOff + dst_i * 4), ids[i]);
+                    }
+                    ++w_eq;
+                }
+            }
+        };
+        emit_src(cnt0, ids0, keys0);
+        emit_src(cnt1, ids1, keys1);
+        esimd::barrier();
+
+        if (tid != 0) return;
+
+        const uint32_t total_cands = esimd::slm_scalar_load<uint32_t>(kMetaOff + 4u);
+        int count = 0;
+        auto insert_sorted = [&](float val, int32_t id) SYCL_ESIMD_FUNCTION {
+            int pos = count;
+            if (pos < top_k) ++count;
+            else --pos;
+            while (pos > 0) {
+                const float pv = esimd::slm_scalar_load<float>(static_cast<uint32_t>(kLogitsOff + (pos - 1) * 4));
+                const int32_t pi = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kIdsOff + (pos - 1) * 4));
+                if (val > pv || (val == pv && id < pi)) {
+                    esimd::slm_scalar_store<float>(static_cast<uint32_t>(kLogitsOff + pos * 4), pv);
+                    esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kIdsOff + pos * 4), pi);
+                    --pos;
+                } else {
+                    break;
+                }
+            }
+            esimd::slm_scalar_store<float>(static_cast<uint32_t>(kLogitsOff + pos * 4), val);
+            esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kIdsOff + pos * 4), id);
+        };
+
+        for (uint32_t i = 0u; i < total_cands; ++i) {
+            const int32_t id = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kCandIdsOff + i * 4));
+            const float v = static_cast<float>(row_logits[id]) * inv_temperature;
+            insert_sorted(v, id);
+        }
+
+        int32_t result = (count > 0) ? esimd::slm_scalar_load<int32_t>(kIdsOff) : 0;
+        if (count > 0) {
+            const float max_val = esimd::slm_scalar_load<float>(kLogitsOff);
+            float sum = 0.0f;
+            for (int i = 0; i < count; ++i) {
+                const float v = esimd::slm_scalar_load<float>(static_cast<uint32_t>(kLogitsOff + i * 4));
+                const float p = esimd::exp(v - max_val);
+                esimd::slm_scalar_store<float>(static_cast<uint32_t>(kProbsOff + i * 4), p);
+                sum += p;
+            }
+            int keep = count;
+            if (sum > 0.0f && (sum == sum) && sum < 3.4e38f) {
+                const float inv_sum = 1.0f / sum;
+                for (int i = 0; i < keep; ++i) {
+                    const float p = esimd::slm_scalar_load<float>(static_cast<uint32_t>(kProbsOff + i * 4)) * inv_sum;
+                    esimd::slm_scalar_store<float>(static_cast<uint32_t>(kProbsOff + i * 4), p);
+                }
+                if (top_p < 0.999999f) {
+                    float cdf = 0.0f;
+                    int clipped = 0;
+                    for (int i = 0; i < keep; ++i) {
+                        cdf += esimd::slm_scalar_load<float>(static_cast<uint32_t>(kProbsOff + i * 4));
+                        clipped = i + 1;
+                        if (cdf >= top_p) break;
+                    }
+                    keep = (clipped > 1) ? clipped : 1;
+                    float kept_sum = 0.0f;
+                    for (int i = 0; i < keep; ++i) {
+                        kept_sum += esimd::slm_scalar_load<float>(static_cast<uint32_t>(kProbsOff + i * 4));
+                    }
+                    if (kept_sum > 0.0f) {
+                        const float inv_ks = 1.0f / kept_sum;
+                        for (int i = 0; i < keep; ++i) {
+                            const float p = esimd::slm_scalar_load<float>(static_cast<uint32_t>(kProbsOff + i * 4)) * inv_ks;
+                            esimd::slm_scalar_store<float>(static_cast<uint32_t>(kProbsOff + i * 4), p);
+                        }
+                    }
+                }
+                const float ru = rand_u.u[row];
+                float cumsum = 0.0f;
+                result = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kIdsOff + (keep - 1) * 4));
+                for (int i = 0; i < keep; ++i) {
+                    cumsum += esimd::slm_scalar_load<float>(static_cast<uint32_t>(kProbsOff + i * 4));
+                    if (ru <= cumsum) {
+                        result = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kIdsOff + i * 4));
+                        break;
+                    }
+                }
+                if (out_topk_ids && out_topk_probs) {
+                    int32_t* o_ids = out_topk_ids + static_cast<size_t>(row) * top_k;
+                    float* o_probs = out_topk_probs + static_cast<size_t>(row) * top_k;
+                    for (int i = 0; i < top_k; ++i) {
+                        if (i < keep) {
+                            o_ids[i] = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kIdsOff + i * 4));
+                            o_probs[i] = esimd::slm_scalar_load<float>(static_cast<uint32_t>(kProbsOff + i * 4));
+                        } else {
+                            o_ids[i] = -1;
+                            o_probs[i] = 0.0f;
+                        }
+                    }
+                }
+            } else if (out_topk_ids && out_topk_probs) {
+                int32_t* o_ids = out_topk_ids + static_cast<size_t>(row) * top_k;
+                float* o_probs = out_topk_probs + static_cast<size_t>(row) * top_k;
+                for (int i = 0; i < top_k; ++i) {
+                    o_ids[i] = (i == 0) ? result : -1;
+                    o_probs[i] = (i == 0) ? 1.0f : 0.0f;
+                }
+            }
+        } else if (out_topk_ids && out_topk_probs) {
+            int32_t* o_ids = out_topk_ids + static_cast<size_t>(row) * top_k;
+            float* o_probs = out_topk_probs + static_cast<size_t>(row) * top_k;
+            for (int i = 0; i < top_k; ++i) {
+                o_ids[i] = (i == 0) ? 0 : -1;
+                o_probs[i] = (i == 0) ? 1.0f : 0.0f;
+            }
+        }
+
+        if (d_result) {
+            d_result[row] = result;
+        }
+    }
+};
+
 } // namespace
 
 // =========================================================================
@@ -1297,6 +1925,61 @@ sycl::event fused_gate_up_swiglu_f32_to_16(Context& ctx, const float* gate_up_f3
     return ctx.sycl_queue().parallel_for(
         ndr, EsimdFusedGateUpSwigluF32To16Kernel<bf16>{
                  gate_up_f32, static_cast<bf16*>(out), rows, intermediate});
+}
+
+sycl::event sample_topk_topp_rows_bf16(Context& ctx,
+                                       const bf16* logits,
+                                       int rows,
+                                       int vocab_size,
+                                       float inv_temperature,
+                                       int top_k,
+                                       float top_p,
+                                       const float* random_u_host,
+                                       int32_t* d_result,
+                                       int32_t* out_topk_ids,
+                                       float* out_topk_probs) {
+    if (!logits || rows < 1 || rows > 4 || vocab_size <= 0 ||
+        top_k < 1 || top_k > kSampleTopKMaxK) {
+        throw AurexException("sample_topk_topp_rows_bf16: invalid args");
+    }
+    const int eff_k = std::min(top_k, vocab_size);
+    const float eff_top_p = std::clamp(top_p, 1e-6f, 1.0f);
+    SampleRandomU4 ru{};
+    for (int r = 0; r < rows; ++r) {
+        ru.u[r] = random_u_host ? random_u_host[r] : 0.5f;
+    }
+
+    const size_t scratch_bytes = static_cast<size_t>(rows) * kSampleRowScratch;
+    uint8_t* scratch = static_cast<uint8_t*>(ctx.scratch_buffer(scratch_bytes));
+    auto& q = ctx.sycl_queue();
+
+    const uint16_t* logits_u16 = reinterpret_cast<const uint16_t*>(logits);
+    const size_t total_wgs = static_cast<size_t>(rows) * kSampleTopKGroups;
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(total_wgs * EsimdSampleTopKLocalKernel::kWg),
+                          sycl::range<1>(EsimdSampleTopKLocalKernel::kWg)),
+        EsimdSampleTopKLocalKernel{logits_u16, scratch, vocab_size, eff_k});
+    return q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * EsimdSampleTopKMergeKernel::kWg),
+                          sycl::range<1>(EsimdSampleTopKMergeKernel::kWg)),
+        EsimdSampleTopKMergeKernel{
+            logits, scratch, d_result, out_topk_ids, out_topk_probs,
+            vocab_size, inv_temperature, eff_k, eff_top_p, ru});
+}
+
+sycl::event sample_topk_topp_bf16(Context& ctx,
+                                  const bf16* logits,
+                                  int vocab_size,
+                                  float inv_temperature,
+                                  int top_k,
+                                  float top_p,
+                                  float random_u,
+                                  int32_t* d_result,
+                                  int32_t* out_topk_ids,
+                                  float* out_topk_probs) {
+    return sample_topk_topp_rows_bf16(
+        ctx, logits, 1, vocab_size, inv_temperature, top_k, top_p,
+        &random_u, d_result, out_topk_ids, out_topk_probs);
 }
 
 } // namespace aurex

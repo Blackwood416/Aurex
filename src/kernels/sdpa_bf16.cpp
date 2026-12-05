@@ -22,7 +22,7 @@ template <int HeadDim, int Split, bool AlignedSeq>
 struct SdpaDecodeOrder1Kernel {
     static constexpr int kLanes = 32;
     static constexpr int kPerLane = HeadDim / kLanes;
-    static constexpr int kUnroll = 8;
+    static constexpr int kUnroll = (HeadDim == 256) ? 4 : 8;
     static constexpr int kWG = kLanes * Split;
     static constexpr int kShareFloats = 2 * kUnroll * kLanes * Split;
     static constexpr int kPartStride = 2 + kPerLane;
@@ -77,52 +77,57 @@ struct SdpaDecodeOrder1Kernel {
                              ? (seq_len / (Split * kUnroll))
                              : ((seq_len + Split * kUnroll - 1) / (Split * kUnroll));
 
-        acc_vec kA[kUnroll];
-        acc_vec vA[kUnroll];
-
         for (int blk = 0; blk < nblk; ++blk) {
             const size_t base_key = static_cast<size_t>(slice + blk * Split) * kUnroll;
+            float dots[kUnroll];
+            kv_vec vA[kUnroll];
+
+            // Compute Q*K dots on-the-fly without caching full FP32 kA[kUnroll] in GRFs,
+            // and hold V as compact BF16 kv_vec[kUnroll] (zero register spill on HeadDim=256!).
             if constexpr (AlignedSeq) {
 #pragma unroll
                 for (int u = 0; u < kUnroll; ++u) {
                     const size_t key = base_key + u;
-                    kA[u] = (*reinterpret_cast<const kv_vec*>(kp + key * HeadDim + d0))
-                                .template convert<float>();
+                    const acc_vec kv =
+                        (*reinterpret_cast<const kv_vec*>(kp + key * HeadDim + d0)).template convert<float>();
+                    if constexpr (kPerLane == 2) {
+                        dots[u] = kv[0] * qv[0] + kv[1] * qv[1];
+                    } else if constexpr (kPerLane == 4) {
+                        dots[u] = sycl::dot(kv, qv);
+                    } else {
+                        float s = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < kPerLane; ++j) s += kv[j] * qv[j];
+                        dots[u] = s;
+                    }
                 }
 #pragma unroll
                 for (int u = 0; u < kUnroll; ++u) {
                     const size_t key = base_key + u;
-                    vA[u] = (*reinterpret_cast<const kv_vec*>(vp + key * HeadDim + d0))
-                                .template convert<float>();
+                    vA[u] = *reinterpret_cast<const kv_vec*>(vp + key * HeadDim + d0);
                 }
             } else {
 #pragma unroll
                 for (int u = 0; u < kUnroll; ++u) {
                     const size_t key = base_key + u;
                     if (key < static_cast<size_t>(seq_len)) {
-                        kA[u] = (*reinterpret_cast<const kv_vec*>(kp + key * HeadDim + d0))
-                                    .template convert<float>();
-                        vA[u] = (*reinterpret_cast<const kv_vec*>(vp + key * HeadDim + d0))
-                                    .template convert<float>();
+                        const acc_vec kv =
+                            (*reinterpret_cast<const kv_vec*>(kp + key * HeadDim + d0)).template convert<float>();
+                        if constexpr (kPerLane == 2) {
+                            dots[u] = kv[0] * qv[0] + kv[1] * qv[1];
+                        } else if constexpr (kPerLane == 4) {
+                            dots[u] = sycl::dot(kv, qv);
+                        } else {
+                            float s = 0.0f;
+#pragma unroll
+                            for (int j = 0; j < kPerLane; ++j) s += kv[j] * qv[j];
+                            dots[u] = s;
+                        }
+                        vA[u] = *reinterpret_cast<const kv_vec*>(vp + key * HeadDim + d0);
                     } else {
-                        kA[u] = acc_vec(0.0f);
-                        vA[u] = acc_vec(0.0f);
+                        dots[u] = 0.0f;
+                        vA[u] = kv_vec(bf16(0.0f));
                     }
-                }
-            }
-
-            float dots[kUnroll];
-#pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
-                if constexpr (kPerLane == 2) {
-                    dots[u] = kA[u][0] * qv[0] + kA[u][1] * qv[1];
-                } else if constexpr (kPerLane == 4) {
-                    dots[u] = sycl::dot(kA[u], qv);
-                } else {
-                    float s = 0.0f;
-#pragma unroll
-                    for (int j = 0; j < kPerLane; ++j) s += kA[u][j] * qv[j];
-                    dots[u] = s;
                 }
             }
 
@@ -164,7 +169,7 @@ struct SdpaDecodeOrder1Kernel {
                 for (int u = 0; u < kUnroll; ++u) {
                     const float p = sycl::exp(dots[u] - m_new);
                     l += p;
-                    acc += vA[u] * p;
+                    acc += vA[u].template convert<float>() * p;
                 }
                 m = m_new;
             } else {
@@ -178,7 +183,7 @@ struct SdpaDecodeOrder1Kernel {
                         const float p =
                             (dots[u] > -INFINITY) ? sycl::exp(dots[u] - m_new) : 0.0f;
                         l += p;
-                        acc += vA[u] * p;
+                        acc += vA[u].template convert<float>() * p;
                     }
                     m = m_new;
                 }
@@ -868,7 +873,7 @@ void sdpa_decode_bf16(Context& ctx, const TensorView& Q,
         return;
     }
     if (meta.head_dim == 256) {
-        if ((seq_len % 64) == 0) {
+        if ((seq_len % 32) == 0) {
             launch_decode_order1_eager<256, 8, true>(
                 ctx, Q, K_cache, V_cache, Out, bh_total, num_heads, num_kv_heads,
                 seq_len, meta.kv_stride, meta.scale);
@@ -1028,7 +1033,7 @@ std::string append_sdpa_decode_bf16_l0(Context& ctx, ze_command_list_handle_t cm
             num_kv_heads, seq_len, meta.kv_stride, meta.scale);
     }
     if (meta.head_dim == 256) {
-        if ((seq_len % 64) == 0) {
+        if ((seq_len % 32) == 0) {
             return append_decode_order1_l0<256, 8, true>(
                 ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
                 num_kv_heads, seq_len, meta.kv_stride, meta.scale);

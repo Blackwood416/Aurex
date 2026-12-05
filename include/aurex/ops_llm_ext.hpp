@@ -123,4 +123,32 @@ sycl::event fused_gate_up_swiglu_f32_to_16(Context& ctx, const float* gate_up_f3
                                           void* out, DType out_dtype,
                                           int rows, int intermediate);
 
+// 10. Fast Bit-Exact ESIMD Top-K / Top-P Sampling over BF16 Logits (top_k in 1..64, rows in 1..4):
+//     Uses 10-bit + 6-bit bit-exact BF16 radix histogram selection (0 B spill, 0 B private memory).
+//     Matches descending-logit / lowest-id tie-break, temperature scaling, softmax + top-p truncation,
+//     and inverse-CDF draw. Optional out_topk_ids[rows * top_k] & out_topk_probs[rows * top_k]
+//     return the final normalized top-k/top-p probabilities (0.0 for truncated slots; id=-1 if invalid).
+sycl::event sample_topk_topp_bf16(Context& ctx,
+                                  const bf16* logits,
+                                  int vocab_size,
+                                  float inv_temperature,
+                                  int top_k,
+                                  float top_p,
+                                  float random_u,
+                                  int32_t* d_result,
+                                  int32_t* out_topk_ids = nullptr,
+                                  float* out_topk_probs = nullptr);
+
+sycl::event sample_topk_topp_rows_bf16(Context& ctx,
+                                       const bf16* logits,
+                                       int rows,
+                                       int vocab_size,
+                                       float inv_temperature,
+                                       int top_k,
+                                       float top_p,
+                                       const float* random_u_host,
+                                       int32_t* d_result,
+                                       int32_t* out_topk_ids = nullptr,
+                                       float* out_topk_probs = nullptr);
+
 } // namespace aurex

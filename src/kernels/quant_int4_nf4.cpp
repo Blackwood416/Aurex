@@ -1066,14 +1066,14 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_std_ovl_body(
     constexpr esimd::properties props_w64{
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
     constexpr esimd::properties props_x64{
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
     constexpr esimd::properties props_s{
         esimd::alignment<8>,
-        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
     auto load_w = [&](int k) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, BlockBytes> {
@@ -1262,14 +1262,14 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_custom_body(
     constexpr esimd::properties props_w64{
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
     constexpr esimd::properties props_x64{
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
     constexpr esimd::properties props_s{
         esimd::alignment<8>,
-        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
     auto load_w = [&](int k) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, BlockBytes> {
@@ -1445,14 +1445,14 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gate_up_swiglu_body(
     constexpr esimd::properties props_w64{
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
     constexpr esimd::properties props_x64{
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
     constexpr esimd::properties props_s{
         esimd::alignment<8>,
-        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
     auto load_w128 = [&](const uint8_t* base, int k) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, 128> {
@@ -1688,6 +1688,8 @@ void dispatch_esimd_gemv_eager_rows(sycl::queue& q, const uint8_t* wp, const voi
                 launch_esimd_gemv_eager<16, 2, 256, 1, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
             } else if (K >= 4096 && total_blks >= 2) {
                 launch_esimd_gemv_eager<32, 2, 256, 1, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
+            } else if (N <= 4096 && K == 512) {
+                launch_esimd_gemv_eager<32, 2, 128, 1, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
             } else {
                 launch_esimd_gemv_eager<64, 1, 256, 1, ScaleBf16>(q, wp, sp, qp, xp, yp, N, K);
             }
@@ -1822,6 +1824,9 @@ std::string dispatch_esimd_gemv_l0_rows(Context& ctx, ze_command_list_handle_t c
             }
             if (K >= 4096 && total_blks >= 2) {
                 return launch_esimd_gemv_l0<32, 2, 256, 1, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
+            }
+            if (N <= 4096 && K == 512) {
+                return launch_esimd_gemv_l0<32, 2, 128, 1, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
             }
             return launch_esimd_gemv_l0<64, 1, 256, 1, ScaleBf16>(ctx, cmd_list, wp, sp, qp, xp, yp, N, K);
         }

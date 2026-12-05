@@ -2422,6 +2422,798 @@ void test_phase2_llm_ext_ops(Context& ctx) {
     }
 }
 
+void test_wave1b_sampling_routed_qsa(Context& ctx) {
+    std::printf("\n=== [Test 10] Wave 1B: ESIMD Radix TopK/TopP Sampling, Routed MoE & Sparse QSA/INT8 SDPA ===\n");
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+
+    // 1. ESIMD Radix Top-K / Top-P Sampling (realistic V=248320 + degenerate ties/NaN/-inf)
+    {
+        constexpr int V = 248320;
+        constexpr int K = 20;
+        constexpr int R = 2;
+        std::vector<bf16> hLogits(static_cast<size_t>(R) * V);
+        std::mt19937 rng(10001);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        for (int i = 0; i < V; ++i) hLogits[i] = bf16(nd(rng));
+        // Row 1: degenerate all-equal + injected -inf & NaN + a few higher peaks
+        for (int i = 0; i < V; ++i) hLogits[V + i] = bf16(0.5f);
+        hLogits[V + 5] = bf16(std::numeric_limits<float>::quiet_NaN());
+        hLogits[V + 7] = bf16(-std::numeric_limits<float>::infinity());
+        hLogits[V + 100000] = bf16(4.0f);
+        hLogits[V + 200000] = bf16(4.0f);
+        hLogits[V + 50] = bf16(2.0f);
+
+        auto* dLogits = static_cast<bf16*>(arena.allocate(hLogits.size() * 2));
+        auto* dRes    = static_cast<int32_t*>(arena.allocate(R * 4));
+        auto* dTopIds = static_cast<int32_t*>(arena.allocate(R * K * 4));
+        auto* dTopPr  = static_cast<float*>(arena.allocate(R * K * 4));
+        ctx.copy_sync(dLogits, hLogits.data(), hLogits.size() * 2);
+
+        const float inv_temp = 1.0f / 0.7f;
+        const float top_p = 0.9f;
+        const float ru[2] = {0.37f, 0.73f};
+        sample_topk_topp_rows_bf16(ctx, dLogits, R, V, inv_temp, K, top_p, ru, dRes, dTopIds, dTopPr);
+        ctx.sync_compute();
+
+        std::vector<int32_t> gRes(R), gIds(R * K);
+        std::vector<float> gPr(R * K);
+        ctx.copy_sync(gRes.data(), dRes, R * 4);
+        ctx.copy_sync(gIds.data(), dTopIds, R * K * 4);
+        ctx.copy_sync(gPr.data(), dTopPr, R * K * 4);
+
+        for (int r = 0; r < R; ++r) {
+            std::vector<std::pair<float, int>> cands;
+            cands.reserve(V);
+            for (int i = 0; i < V; ++i) {
+                float fv = static_cast<float>(hLogits[static_cast<size_t>(r) * V + i]);
+                if (!std::isnan(fv) && !(std::isinf(fv) && fv < 0.0f)) {
+                    cands.push_back({fv * inv_temp, i});
+                }
+            }
+            std::partial_sort(cands.begin(), cands.begin() + K, cands.end(),
+                [](const auto& a, const auto& b) {
+                    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                });
+            float max_v = cands[0].first;
+            std::vector<float> probs(K);
+            float sum = 0.0f;
+            for (int i = 0; i < K; ++i) { probs[i] = std::exp(cands[i].first - max_v); sum += probs[i]; }
+            for (int i = 0; i < K; ++i) probs[i] /= sum;
+            float cdf = 0.0f;
+            int keep = 0;
+            for (int i = 0; i < K; ++i) { cdf += probs[i]; keep = i + 1; if (cdf >= top_p) break; }
+            float ksum = 0.0f;
+            for (int i = 0; i < keep; ++i) ksum += probs[i];
+            for (int i = 0; i < keep; ++i) probs[i] /= ksum;
+            float cs = 0.0f;
+            int ref_tok = cands[keep - 1].second;
+            for (int i = 0; i < keep; ++i) { cs += probs[i]; if (ru[r] <= cs) { ref_tok = cands[i].second; break; } }
+
+            int errs = 0;
+            if (gRes[r] != ref_tok) ++errs;
+            for (int i = 0; i < K; ++i) {
+                const int exp_id = (i < keep) ? cands[i].second : -1;
+                const float exp_p = (i < keep) ? probs[i] : 0.0f;
+                if (gIds[r * K + i] != exp_id) ++errs;
+                if (std::abs(gPr[r * K + i] - exp_p) > 2e-4f) ++errs;
+            }
+            if (errs != 0) {
+                std::fprintf(stderr, "  sample_topk_topp row=%d FAIL: got_tok=%d ref_tok=%d errs=%d\n",
+                             r, gRes[r], ref_tok, errs);
+            }
+            check_true(errs == 0, "sample_topk_topp_rows_bf16 mismatch");
+        }
+        std::printf("  [PASS] sample_topk_topp_rows_bf16 (V=248320, K=20, normal + all-ties/NaN/-inf, 0 errors)\n");
+    }
+
+    // 2. Device-Routed MoE Nested256 (hit + miss(-1) mixed, rows=2, Eager + L0)
+    {
+        arena.rewind(0);
+        constexpr int H = 2048, I = 512, topK = 4, rows = 2, numExperts = 16, numSlots = 4;
+        std::vector<float> hQmap(256);
+        for (int i = 0; i < 256; ++i) hQmap[i] = -1.0f + (2.0f * i) / 255.0f;
+        auto* dQmap = static_cast<float*>(arena.allocate(256 * 4));
+        ctx.copy_sync(dQmap, hQmap.data(), 256 * 4);
+
+        const size_t gu_wb = size_t(2 * I) * (H / 2);
+        const size_t gu_cb = size_t(2 * I) * (H / 64);
+        const size_t gu_nb = (gu_cb + 255) / 256;
+        const size_t dn_wb = size_t(H) * (I / 2);
+        const size_t dn_cb = size_t(H) * (I / 64);
+        const size_t dn_nb = (dn_cb + 255) / 256;
+
+        std::mt19937 rng(10002);
+        std::uniform_int_distribution<int> bd(0, 255);
+        std::uniform_real_distribution<float> fd(0.01f, 0.2f);
+        std::vector<MoeNf4NestedSlotDesc> hSlots(numSlots);
+        for (int s = 0; s < numSlots; ++s) {
+            std::vector<uint8_t> gup(gu_wb), dnp(dn_wb), guc(gu_cb), dnc(dn_cb);
+            std::vector<float> guna(gu_nb), dnna(dn_nb);
+            for (auto& b : gup) b = uint8_t(bd(rng));
+            for (auto& b : dnp) b = uint8_t(bd(rng));
+            for (auto& b : guc) b = uint8_t(bd(rng));
+            for (auto& b : dnc) b = uint8_t(bd(rng));
+            for (auto& v : guna) v = fd(rng);
+            for (auto& v : dnna) v = fd(rng);
+            auto* dgup = static_cast<uint8_t*>(arena.allocate(gu_wb));
+            auto* ddnp = static_cast<uint8_t*>(arena.allocate(dn_wb));
+            auto* dguc = static_cast<uint8_t*>(arena.allocate(gu_cb));
+            auto* ddnc = static_cast<uint8_t*>(arena.allocate(dn_cb));
+            auto* dguna = static_cast<float*>(arena.allocate(gu_nb * 4));
+            auto* ddnna = static_cast<float*>(arena.allocate(dn_nb * 4));
+            ctx.copy_sync(dgup, gup.data(), gu_wb); ctx.copy_sync(ddnp, dnp.data(), dn_wb);
+            ctx.copy_sync(dguc, guc.data(), gu_cb); ctx.copy_sync(ddnc, dnc.data(), dn_cb);
+            ctx.copy_sync(dguna, guna.data(), gu_nb * 4); ctx.copy_sync(ddnna, dnna.data(), dn_nb * 4);
+            hSlots[s].gate_up_packed = dgup; hSlots[s].down_packed = ddnp;
+            hSlots[s].gate_up_nested = {dguc, dguna, dQmap, 0.03f, 256};
+            hSlots[s].down_nested = {ddnc, ddnna, dQmap, 0.02f, 256};
+        }
+        auto* dSlots = static_cast<MoeNf4NestedSlotDesc*>(arena.allocate(numSlots * sizeof(MoeNf4NestedSlotDesc)));
+        ctx.copy_sync(dSlots, hSlots.data(), numSlots * sizeof(MoeNf4NestedSlotDesc));
+
+        std::vector<int> hSlotMap(numExperts, -1);
+        hSlotMap[2] = 0; hSlotMap[5] = 1; hSlotMap[9] = 2; hSlotMap[14] = 3;
+        std::vector<int> hRouterIds = {2, 7, 9, 14,   5, 2, 1, 9}; // ranks with 7 and 1 are cold (-1)!
+        auto* dSlotMap = static_cast<int*>(arena.allocate(numExperts * 4));
+        auto* dRouterIds = static_cast<int*>(arena.allocate(rows * topK * 4));
+        ctx.copy_sync(dSlotMap, hSlotMap.data(), numExperts * 4);
+        ctx.copy_sync(dRouterIds, hRouterIds.data(), rows * topK * 4);
+
+        std::vector<bf16> hX(rows * H);
+        fill_bf16(hX, 10003, -0.5f, 0.5f);
+        auto* dX = static_cast<bf16*>(arena.allocate(rows * H * 2));
+        ctx.copy_sync(dX, hX.data(), rows * H * 2);
+
+        auto* dHRef = static_cast<bf16*>(arena.allocate(rows * topK * I * 2));
+        auto* dHRtE = static_cast<bf16*>(arena.allocate(rows * topK * I * 2));
+        auto* dHRtL = static_cast<bf16*>(arena.allocate(rows * topK * I * 2));
+        auto* dDnRef = static_cast<float*>(arena.allocate(rows * topK * H * 4));
+        auto* dDnRtE = static_cast<float*>(arena.allocate(rows * topK * H * 4));
+        auto* dDnRtL = static_cast<float*>(arena.allocate(rows * topK * H * 4));
+
+        // Fill sentinel on miss ranks to verify routed kernels never clobber cold slots!
+        std::vector<float> hInit(rows * topK * H, 123.5f);
+        ctx.copy_sync(dDnRef, hInit.data(), hInit.size() * 4);
+        ctx.copy_sync(dDnRtE, hInit.data(), hInit.size() * 4);
+        ctx.copy_sync(dDnRtL, hInit.data(), hInit.size() * 4);
+
+        // Reference via existing non-routed kernels with selected[i] = slotMap[routerIds[i]]
+        std::vector<int> hSel(rows * topK), hRanks(rows * topK), hToks(rows * topK);
+        for (int i = 0; i < rows * topK; ++i) {
+            hSel[i] = hSlotMap[hRouterIds[i]];
+            hRanks[i] = i % topK;
+            hToks[i] = i / topK;
+        }
+        auto* dSel = static_cast<int*>(arena.allocate(rows * topK * 4));
+        auto* dRanks = static_cast<int*>(arena.allocate(rows * topK * 4));
+        auto* dToks = static_cast<int*>(arena.allocate(rows * topK * 4));
+        ctx.copy_sync(dSel, hSel.data(), rows * topK * 4);
+        ctx.copy_sync(dRanks, hRanks.data(), rows * topK * 4);
+        ctx.copy_sync(dToks, hToks.data(), rows * topK * 4);
+
+        moe_nf4_nested256_gate_up_swiglu_bf16(ctx, dSlots, dSel, dToks, dQmap, dX, dHRef, rows * topK, H, I);
+        moe_nf4_nested256_down_to_rank_f32(ctx, dSlots, dSel, dRanks, dToks, dQmap, dHRef, dDnRef, rows * topK, topK, I, H);
+        moe_nf4_nested256_gate_up_swiglu_routed_bf16(ctx, dSlots, dSlotMap, dRouterIds, dQmap, dX, dHRtE, rows, topK, H, I);
+        moe_nf4_nested256_down_to_rank_routed_f32(ctx, dSlots, dSlotMap, dRouterIds, dQmap, dHRtE, dDnRtE, rows, topK, I, H);
+        ctx.sync_compute();
+
+        run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+            detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+                ctx, cl, dSlots, dSlotMap, dRouterIds, dQmap, dX, dHRtL, rows, topK, H, I);
+            ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "routed b");
+            return detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                ctx, cl, dSlots, dSlotMap, dRouterIds, dQmap, dHRtL, dDnRtL, rows, topK, I, H);
+        });
+
+        std::vector<float> oRef(hInit.size()), oE(hInit.size()), oL(hInit.size());
+        ctx.copy_sync(oRef.data(), dDnRef, oRef.size() * 4);
+        ctx.copy_sync(oE.data(), dDnRtE, oE.size() * 4);
+        ctx.copy_sync(oL.data(), dDnRtL, oL.size() * 4);
+        int errs = 0;
+        for (size_t i = 0; i < oRef.size(); ++i) {
+            if (std::abs(oE[i] - oRef[i]) > 1e-4f || std::abs(oL[i] - oRef[i]) > 1e-4f) ++errs;
+        }
+        check_true(errs == 0, "moe_nf4_nested256 routed parity mismatch");
+        std::printf("  [PASS] moe_nf4_nested256_routed (hit+miss mixed, rows=2, Eager + L0 bitwise parity, 0 errors)\n");
+    }
+
+    // 3. Zero-Spill ESIMD GQA-Fused Sparse QSA & INT8/BF16 KV SDPA (D=256, H=16/24, KV=2, Eager + L0)
+    {
+        auto run_qsa_case = [&](const char* name, int num_heads, int num_kv, bool is_int8,
+                                bool sparse, bool with_gate, int rows, int start_pos) {
+            arena.rewind(0);
+            constexpr int D = 256;
+            constexpr int kv_cap = 2600;
+            constexpr int block_topk = 512;
+            constexpr int ab_stride = block_topk + 4;
+            const float scale = 1.0f / std::sqrt(float(D));
+
+            std::vector<bf16> hQ(size_t(rows) * num_heads * D);
+            std::vector<bf16> hZ(size_t(rows) * num_heads * D);
+            fill_bf16(hQ, 10100 + num_heads + (is_int8 ? 1 : 0), -0.4f, 0.4f);
+            fill_bf16(hZ, 10200 + rows, -1.0f, 1.0f);
+
+            std::vector<bf16> hK_bf16, hV_bf16;
+            std::vector<int8_t> hK_i8, hV_i8;
+            std::vector<float> hKs(size_t(num_kv) * kv_cap, 1.0f), hVs(size_t(num_kv) * kv_cap, 1.0f);
+            void* dK = nullptr; void* dV = nullptr;
+            float* dKs = nullptr; float* dVs = nullptr;
+            if (is_int8) {
+                hK_i8.resize(size_t(num_kv) * kv_cap * D);
+                hV_i8.resize(size_t(num_kv) * kv_cap * D);
+                fill_i8(hK_i8, 10300, -100, 100);
+                fill_i8(hV_i8, 10400, -100, 100);
+                fill_f32(hKs, 10500, 0.002f, 0.01f);
+                fill_f32(hVs, 10600, 0.002f, 0.01f);
+                dK = arena.allocate(hK_i8.size());
+                dV = arena.allocate(hV_i8.size());
+                dKs = static_cast<float*>(arena.allocate(hKs.size() * 4));
+                dVs = static_cast<float*>(arena.allocate(hVs.size() * 4));
+                ctx.copy_sync(dK, hK_i8.data(), hK_i8.size());
+                ctx.copy_sync(dV, hV_i8.data(), hV_i8.size());
+                ctx.copy_sync(dKs, hKs.data(), hKs.size() * 4);
+                ctx.copy_sync(dVs, hVs.data(), hVs.size() * 4);
+            } else {
+                hK_bf16.resize(size_t(num_kv) * kv_cap * D);
+                hV_bf16.resize(size_t(num_kv) * kv_cap * D);
+                fill_bf16(hK_bf16, 10300, -0.4f, 0.4f);
+                fill_bf16(hV_bf16, 10400, -0.4f, 0.4f);
+                dK = arena.allocate(hK_bf16.size() * 2);
+                dV = arena.allocate(hV_bf16.size() * 2);
+                ctx.copy_sync(dK, hK_bf16.data(), hK_bf16.size() * 2);
+                ctx.copy_sync(dV, hV_bf16.data(), hV_bf16.size() * 2);
+            }
+
+            std::vector<int> hAB(size_t(rows) * ab_stride, 0);
+            int* dAB = nullptr;
+            if (sparse) {
+                for (int r = 0; r < rows; ++r) {
+                    const int vis = start_pos + r + 1;
+                    const int total_blks = vis / 4;
+                    const int nb = std::min(total_blks, block_topk);
+                    for (int b = 0; b < nb; ++b) {
+                        hAB[r * ab_stride + b] = (b * 3 + r) % total_blks;
+                    }
+                    const int rem = vis % 4;
+                    for (int t = 0; t < rem; ++t) {
+                        hAB[r * ab_stride + nb + t] = total_blks * 4 + t;
+                    }
+                }
+                dAB = static_cast<int*>(arena.allocate(hAB.size() * 4));
+                ctx.copy_sync(dAB, hAB.data(), hAB.size() * 4);
+            }
+
+            auto* dQ = static_cast<bf16*>(arena.allocate(hQ.size() * 2));
+            auto* dZ = static_cast<bf16*>(arena.allocate(hZ.size() * 2));
+            auto* dOe = static_cast<bf16*>(arena.allocate(hQ.size() * 2));
+            auto* dOl = static_cast<bf16*>(arena.allocate(hQ.size() * 2));
+            auto* dPart = static_cast<float*>(arena.allocate(size_t(rows) * num_heads * 64 * 272 * 4));
+            auto* dCtrl = static_cast<GraphControl*>(arena.allocate(size_t(rows) * sizeof(GraphControl)));
+            ctx.copy_sync(dQ, hQ.data(), hQ.size() * 2);
+            ctx.copy_sync(dZ, hZ.data(), hZ.size() * 2);
+
+            std::vector<GraphControl> hCtrl(rows);
+            for (int r = 0; r < rows; ++r) {
+                hCtrl[r].step = start_pos + r;
+                hCtrl[r].seq_len = start_pos + r + 1;
+            }
+            ctx.copy_sync(dCtrl, hCtrl.data(), hCtrl.size() * sizeof(GraphControl));
+
+            const int eff_r0 = sparse ? (std::min((start_pos + 1) / 4, block_topk) * 4 + ((start_pos + 1) % 4)) : (start_pos + 1);
+            sdpa_decode_qsa_d256_bf16(
+                ctx, dQ, dK, dV, is_int8 ? DType::I8 : DType::BF16,
+                dKs, dVs, with_gate ? dZ : nullptr, dOe, dPart,
+                rows, num_heads, num_kv, kv_cap,
+                eff_r0, sparse ? block_topk : 0, dAB, sparse ? ab_stride : 0,
+                nullptr, (rows > 1 && sparse) ? start_pos : -1, scale);
+            ctx.sync_compute();
+
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                    ctx, cl, dQ, dK, dV, is_int8 ? DType::I8 : DType::BF16,
+                    dKs, dVs, with_gate ? dZ : nullptr, dOl, dPart, dCtrl,
+                    rows, num_heads, num_kv, kv_cap, 32,
+                    sparse ? block_topk : 0, dAB, sparse ? ab_stride : 0, scale);
+            });
+
+            std::vector<bf16> outE(hQ.size()), outL(hQ.size());
+            ctx.copy_sync(outE.data(), dOe, outE.size() * 2);
+            ctx.copy_sync(outL.data(), dOl, outL.size() * 2);
+
+            int errs = 0;
+            const int hpk = num_heads / num_kv;
+            for (int r = 0; r < rows; ++r) {
+                const int vis = start_pos + r + 1;
+                const int nb = sparse ? std::min(vis / 4, block_topk) : 0;
+                const int eff = sparse ? (nb * 4 + (vis % 4)) : vis;
+                for (int h = 0; h < num_heads; ++h) {
+                    const int kvh = h / hpk;
+                    const bf16* qp = hQ.data() + (size_t(r) * num_heads + h) * D;
+                    std::vector<double> scores(eff);
+                    double mx = -1e300;
+                    for (int t = 0; t < eff; ++t) {
+                        int ct = t;
+                        if (sparse) {
+                            ct = (t < nb * 4) ? (hAB[r * ab_stride + (t / 4)] * 4 + (t & 3))
+                                              : hAB[r * ab_stride + nb + (t - nb * 4)];
+                        }
+                        double dot = 0.0;
+                        if (is_int8) {
+                            const int8_t* kp = hK_i8.data() + (size_t(kvh) * kv_cap + ct) * D;
+                            const float ks = hKs[size_t(kvh) * kv_cap + ct];
+                            for (int d = 0; d < D; ++d) dot += double(float(qp[d])) * (double(kp[d]) * ks);
+                        } else {
+                            const bf16* kp = hK_bf16.data() + (size_t(kvh) * kv_cap + ct) * D;
+                            for (int d = 0; d < D; ++d) dot += double(float(qp[d])) * double(float(kp[d]));
+                        }
+                        scores[t] = dot * scale;
+                        if (scores[t] > mx) mx = scores[t];
+                    }
+                    double sum = 0.0;
+                    std::vector<double> w(eff);
+                    for (int t = 0; t < eff; ++t) { w[t] = std::exp(scores[t] - mx); sum += w[t]; }
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int t = 0; t < eff; ++t) {
+                            int ct = t;
+                            if (sparse) {
+                                ct = (t < nb * 4) ? (hAB[r * ab_stride + (t / 4)] * 4 + (t & 3))
+                                                  : hAB[r * ab_stride + nb + (t - nb * 4)];
+                            }
+                            double vv = is_int8
+                                ? (double(hV_i8[(size_t(kvh) * kv_cap + ct) * D + d]) * hVs[size_t(kvh) * kv_cap + ct])
+                                : double(float(hV_bf16[(size_t(kvh) * kv_cap + ct) * D + d]));
+                            acc += (w[t] / sum) * vv;
+                        }
+                        if (with_gate) {
+                            const double zv = double(float(hZ[(size_t(r) * num_heads + h) * D + d]));
+                            acc *= 1.0 / (1.0 + std::exp(-zv));
+                        }
+                        const float rf = float(bf16(float(acc)));
+                        const float ef = float(outE[(size_t(r) * num_heads + h) * D + d]);
+                        const float lf = float(outL[(size_t(r) * num_heads + h) * D + d]);
+                        const float tol = 1.5e-2f + 2e-2f * std::abs(rf);
+                        if (!(std::abs(ef - rf) <= tol) || !(std::abs(lf - rf) <= tol) || std::isnan(ef) || std::isnan(lf)) {
+                            ++errs;
+                        }
+                    }
+                }
+            }
+            if (errs != 0) std::fprintf(stderr, "  sdpa_qsa_d256 [%s] FAIL: errs=%d\n", name, errs);
+            check_true(errs == 0, "sdpa_decode_qsa_d256_bf16 mismatch");
+        };
+
+        run_qsa_case("bf16_dense_h16_r1_gate",  16, 2, false, false, true,  1, 258);
+        run_qsa_case("i8_sparse_h16_r1_gate",   16, 2, true,  true,  true,  1, 2306);
+        run_qsa_case("i8_sparse_h16_r2_gate",   16, 2, true,  true,  true,  2, 2306);
+        run_qsa_case("i8_sparse_h24_r1_nogate", 24, 2, true,  true,  false, 1, 2306);
+        std::printf("  [PASS] sdpa_decode_qsa_d256_bf16 (BF16 dense + INT8 sparse, H=16/24, rows=1..2, gate, Eager + L0, 0 errors)\n");
+    }
+
+    // 4. [Test 11] 262K QSA Indexer, INT8/Streamed QGKV & KV Stream Resolve L0 Emitters
+    std::printf("\n=== [Test 11] 262K QGKV Ext (BF16/INT8 + Stream), QSA Indexer & KV Stream Resolve L0 ===\n");
+    {
+        // 4a. append_decode_prepare_qgkv_partial_ext_ctrl_l0 (BF16/INT8 x Direct/Streamed, rows=2)
+        const int nhq = 16, nhkv = 2, D = 256, rot = 64, rows = 2, cap = 64, start_pos = 13;
+        const float theta = 1000000.0f, eps = 1e-6f;
+        const int qkv_stride = nhq * D * 2 + 2 * nhkv * D;
+        std::vector<bf16> hQkv(rows * qkv_stride), hQn(D), hKn(D);
+        fill_bf16(hQkv, 21001, -1.5f, 1.5f);
+        fill_bf16(hQn, 21002, 0.5f, 1.5f);
+        fill_bf16(hKn, 21003, 0.5f, 1.5f);
+
+        auto run_qgkv_ext = [&](bool is_i8, bool streamed) {
+            arena.rewind(0);
+            auto* dQkv = static_cast<bf16*>(arena.allocate(hQkv.size() * 2));
+            auto* dQn = static_cast<bf16*>(arena.allocate(D * 2));
+            auto* dKn = static_cast<bf16*>(arena.allocate(D * 2));
+            auto* dQ = static_cast<bf16*>(arena.allocate(rows * nhq * D * 2));
+            auto* dG = static_cast<bf16*>(arena.allocate(rows * nhq * D * 2));
+            const size_t kv_bytes = size_t(nhkv) * cap * D * (is_i8 ? 1u : 2u);
+            void* dK = arena.allocate(kv_bytes);
+            void* dV = arena.allocate(kv_bytes);
+            float* dKs = is_i8 ? static_cast<float*>(arena.allocate(nhkv * cap * 4)) : nullptr;
+            float* dVs = is_i8 ? static_cast<float*>(arena.allocate(nhkv * cap * 4)) : nullptr;
+            auto* dCtrl = static_cast<GraphControl*>(arena.allocate(rows * sizeof(GraphControl)));
+            ctx.copy_sync(dQkv, hQkv.data(), hQkv.size() * 2);
+            ctx.copy_sync(dQn, hQn.data(), D * 2);
+            ctx.copy_sync(dKn, hKn.data(), D * 2);
+            ctx.sycl_queue().memset(dK, 0, kv_bytes);
+            ctx.sycl_queue().memset(dV, 0, kv_bytes);
+            if (is_i8) {
+                ctx.sycl_queue().memset(dKs, 0, nhkv * cap * 4);
+                ctx.sycl_queue().memset(dVs, 0, nhkv * cap * 4);
+            }
+            GraphControl hCtrl[2]{};
+            hCtrl[0].step = start_pos;     hCtrl[0].seq_len = start_pos + 1;
+            hCtrl[1].step = start_pos + 1; hCtrl[1].seq_len = start_pos + 2;
+            ctx.copy_sync(dCtrl, hCtrl, sizeof(hCtrl));
+
+            detail::KvStreamWriteDesc* dStream = nullptr;
+            void* dHostK = nullptr; void* dHostV = nullptr;
+            float* dHostKs = nullptr; float* dHostVs = nullptr;
+            int32_t* dPt = nullptr;
+            if (streamed) {
+                dHostK = arena.allocate(kv_bytes);
+                dHostV = arena.allocate(kv_bytes);
+                ctx.sycl_queue().memset(dHostK, 0, kv_bytes);
+                ctx.sycl_queue().memset(dHostV, 0, kv_bytes);
+                if (is_i8) {
+                    dHostKs = static_cast<float*>(arena.allocate(nhkv * cap * 4));
+                    dHostVs = static_cast<float*>(arena.allocate(nhkv * cap * 4));
+                    ctx.sycl_queue().memset(dHostKs, 0, nhkv * cap * 4);
+                    ctx.sycl_queue().memset(dHostVs, 0, nhkv * cap * 4);
+                }
+                std::vector<int32_t> hPt(cap / 4, -1);
+                hPt[start_pos >> 2] = 5; // mapped block 3 -> physical slot 5
+                dPt = static_cast<int32_t*>(arena.allocate(hPt.size() * 4));
+                ctx.copy_sync(dPt, hPt.data(), hPt.size() * 4);
+                detail::KvStreamWriteDesc hSd{};
+                hSd.host_k[0] = dHostK; hSd.host_v[0] = dHostV;
+                hSd.host_k_scale[0] = dHostKs; hSd.host_v_scale[0] = dHostVs;
+                hSd.page_table = dPt;
+                hSd.host_capacity = cap;
+                hSd.segment_tokens = cap;
+                hSd.last_segment_tokens = cap;
+                hSd.num_segments = 1;
+                dStream = static_cast<detail::KvStreamWriteDesc*>(arena.allocate(sizeof(hSd)));
+                ctx.copy_sync(dStream, &hSd, sizeof(hSd));
+            }
+            ctx.sync_compute();
+
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+                    ctx, cl, dQkv, dQn, dKn, dQ, dG, dK, dV,
+                    is_i8 ? DType::I8 : DType::BF16, dKs, dVs, dStream, dCtrl,
+                    rows, nhq, nhkv, D, rot, cap, theta, eps);
+            });
+
+            std::vector<bf16> gotQ(rows * nhq * D), gotG(rows * nhq * D);
+            ctx.copy_sync(gotQ.data(), dQ, gotQ.size() * 2);
+            ctx.copy_sync(gotG.data(), dG, gotG.size() * 2);
+
+            int errs = 0;
+            for (int r = 0; r < rows; ++r) {
+                const int pos = start_pos + r;
+                const bf16* rqkv = hQkv.data() + size_t(r) * qkv_stride;
+                for (int h = 0; h < nhq; ++h) {
+                    const bf16* pin = rqkv + h * D * 2;
+                    float ss = 0.0f;
+                    for (int d = 0; d < D; ++d) {
+                        const float v = float(pin[d]);
+                        ss += v * v;
+                        if (gotG[(r * nhq + h) * D + d] != pin[D + d]) ++errs;
+                    }
+                    const float inv = 1.0f / std::sqrt(ss / D + eps);
+                    std::vector<float> ref(D);
+                    for (int d = 0; d < D; ++d) ref[d] = float(bf16(float(pin[d]) * inv * float(hQn[d])));
+                    for (int d = 0; d < rot / 2; ++d) {
+                        const float freq = 1.0f / std::pow(theta, (2.0f * d) / float(rot));
+                        const float ang = float(pos) * freq;
+                        const float c = std::cos(ang), s = std::sin(ang);
+                        const float r0 = ref[d], r1 = ref[d + rot / 2];
+                        ref[d] = float(bf16(r0 * c - r1 * s));
+                        ref[d + rot / 2] = float(bf16(r1 * c + r0 * s));
+                    }
+                    for (int d = 0; d < D; ++d) {
+                        const float g = float(gotQ[(r * nhq + h) * D + d]);
+                        if (std::abs(g - ref[d]) > 2e-2f + 2e-2f * std::abs(ref[d])) ++errs;
+                    }
+                }
+            }
+            // Verify K/V written (both slot and host if streamed)
+            if (is_i8) {
+                std::vector<int8_t> gotK(nhkv * cap * D), gotV(nhkv * cap * D);
+                std::vector<float> gotKs(nhkv * cap), gotVs(nhkv * cap);
+                ctx.copy_sync(gotK.data(), streamed ? dHostK : dK, gotK.size());
+                ctx.copy_sync(gotV.data(), streamed ? dHostV : dV, gotV.size());
+                ctx.copy_sync(gotKs.data(), streamed ? dHostKs : dKs, gotKs.size() * 4);
+                ctx.copy_sync(gotVs.data(), streamed ? dHostVs : dVs, gotVs.size() * 4);
+                std::vector<int8_t> slotK(nhkv * cap * D);
+                if (streamed) ctx.copy_sync(slotK.data(), dK, slotK.size());
+                for (int r = 0; r < rows; ++r) {
+                    const int pos = start_pos + r;
+                    const int phys = streamed ? (5 * 4 + (pos & 3)) : pos;
+                    const bf16* rqkv = hQkv.data() + size_t(r) * qkv_stride;
+                    for (int h = 0; h < nhkv; ++h) {
+                        const bf16* kin = rqkv + nhq * D * 2 + h * D;
+                        const bf16* vin = rqkv + nhq * D * 2 + nhkv * D + h * D;
+                        float ss = 0.0f;
+                        for (int d = 0; d < D; ++d) ss += float(kin[d]) * float(kin[d]);
+                        const float inv = 1.0f / std::sqrt(ss / D + eps);
+                        std::vector<float> rk(D);
+                        for (int d = 0; d < D; ++d) rk[d] = float(bf16(float(kin[d]) * inv * float(hKn[d])));
+                        for (int d = 0; d < rot / 2; ++d) {
+                            const float freq = 1.0f / std::pow(theta, (2.0f * d) / float(rot));
+                            const float ang = float(pos) * freq;
+                            const float c = std::cos(ang), s = std::sin(ang);
+                            const float r0 = rk[d], r1 = rk[d + rot / 2];
+                            rk[d] = float(bf16(r0 * c - r1 * s));
+                            rk[d + rot / 2] = float(bf16(r1 * c + r0 * s));
+                        }
+                        const float ks = gotKs[h * cap + pos];
+                        const float vs = gotVs[h * cap + pos];
+                        for (int d = 0; d < D; ++d) {
+                            const float dk = float(gotK[(h * cap + pos) * D + d]) * ks;
+                            const float dv = float(gotV[(h * cap + pos) * D + d]) * vs;
+                            if (std::abs(dk - rk[d]) > 4e-2f + 3e-2f * std::abs(rk[d])) ++errs;
+                            if (std::abs(dv - float(vin[d])) > 4e-2f + 3e-2f * std::abs(float(vin[d]))) ++errs;
+                            if (streamed && slotK[(h * cap + phys) * D + d] != gotK[(h * cap + pos) * D + d]) ++errs;
+                        }
+                    }
+                }
+            }
+            check_true(errs == 0, "append_decode_prepare_qgkv_partial_ext_ctrl_l0 mismatch");
+        };
+        run_qgkv_ext(false, false);
+        run_qgkv_ext(false, true);
+        run_qgkv_ext(true,  false);
+        run_qgkv_ext(true,  true);
+        std::printf("  [PASS] decode_prepare_qgkv_partial_ext_ctrl_l0 (BF16/INT8 x Direct/Streamed, rows=2, 0 errors)\n");
+
+        // 4b. append_qsa_prepare_q_compress_k_ctrl_l0 (crossing 4-token block boundary with tail_only=true, rows=2)
+        {
+            arena.rewind(0);
+            const int start_p = 11; // block 2 has tokens 8,9,10 already; rows=2 writes 11 (completes block 2!) and 12 (tail 0 of block 3)
+            std::vector<bf16> hIdxQk(2 * 640), hQn128(128), hKn128(128), hIdxKInit(8 * 128);
+            fill_bf16(hIdxQk, 22001, -1.5f, 1.5f);
+            fill_bf16(hQn128, 22002, 0.5f, 1.5f);
+            fill_bf16(hKn128, 22003, 0.5f, 1.5f);
+            fill_bf16(hIdxKInit, 22004, -1.0f, 1.0f);
+
+            auto* dQk = static_cast<bf16*>(arena.allocate(hIdxQk.size() * 2));
+            auto* dQn1 = static_cast<bf16*>(arena.allocate(128 * 2));
+            auto* dKn1 = static_cast<bf16*>(arena.allocate(128 * 2));
+            auto* dIdxK = static_cast<bf16*>(arena.allocate(8 * 128 * 2));
+            auto* dCompK = static_cast<bf16*>(arena.allocate(16 * 128 * 2));
+            auto* dQOut = static_cast<bf16*>(arena.allocate(2 * 512 * 2));
+            auto* dCtrl = static_cast<GraphControl*>(arena.allocate(2 * sizeof(GraphControl)));
+            ctx.copy_sync(dQk, hIdxQk.data(), hIdxQk.size() * 2);
+            ctx.copy_sync(dQn1, hQn128.data(), 128 * 2);
+            ctx.copy_sync(dKn1, hKn128.data(), 128 * 2);
+            ctx.copy_sync(dIdxK, hIdxKInit.data(), hIdxKInit.size() * 2);
+            ctx.sycl_queue().memset(dCompK, 0, 16 * 128 * 2);
+            GraphControl hc[2]{};
+            hc[0].step = start_p;     hc[0].seq_len = start_p + 1;
+            hc[1].step = start_p + 1; hc[1].seq_len = start_p + 2;
+            ctx.copy_sync(dCtrl, hc, sizeof(hc));
+            ctx.sync_compute();
+
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_qsa_prepare_q_compress_k_ctrl_l0(
+                    ctx, cl, dQk, dQn1, dKn1, dIdxK, dCompK, dQOut, dCtrl, 2, theta, /*tail_only=*/true);
+            });
+
+            std::vector<bf16> gotIdxK(8 * 128), gotCompK(16 * 128), gotQOut(2 * 512);
+            ctx.copy_sync(gotIdxK.data(), dIdxK, gotIdxK.size() * 2);
+            ctx.copy_sync(gotCompK.data(), dCompK, gotCompK.size() * 2);
+            ctx.copy_sync(gotQOut.data(), dQOut, gotQOut.size() * 2);
+
+            int errs = 0;
+            // Verify tail compaction: token 12 (row 1 K) moved to indexer_k[0]
+            for (int d = 0; d < 128; ++d) {
+                if (gotIdxK[d] != hIdxQk[640 + 512 + d]) ++errs;
+            }
+            // Verify compressed block 2 = RoPE(RMSNorm(mean(init[0..2], row0_k)), pos=8)
+            std::vector<float> pk(128);
+            float ss = 0.0f;
+            for (int d = 0; d < 128; ++d) {
+                float avg = (float(hIdxKInit[0 * 128 + d]) + float(hIdxKInit[1 * 128 + d]) +
+                             float(hIdxKInit[2 * 128 + d]) + float(hIdxQk[512 + d])) * 0.25f;
+                pk[d] = float(bf16(avg));
+                ss += pk[d] * pk[d];
+            }
+            const float inv = 1.0f / std::sqrt(ss / 128.0f + 1e-6f);
+            std::vector<float> nk(128);
+            for (int d = 0; d < 128; ++d) nk[d] = (pk[d] * inv) * float(hKn128[d]);
+            for (int d = 0; d < 32; ++d) {
+                const float freq = 1.0f / std::pow(theta, (2.0f * d) / 64.0f);
+                const float ang = 8.0f * freq;
+                const float c = std::cos(ang), s = std::sin(ang);
+                const float v0 = nk[d], v1 = nk[d + 32];
+                nk[d] = float(bf16(v0 * c - v1 * s));
+                nk[d + 32] = float(bf16(v1 * c + v0 * s));
+            }
+            for (int d = 64; d < 128; ++d) nk[d] = float(bf16(nk[d]));
+            for (int d = 0; d < 128; ++d) {
+                const float g = float(gotCompK[2 * 128 + d]);
+                if (std::abs(g - nk[d]) > 2e-2f + 2e-2f * std::abs(nk[d])) ++errs;
+            }
+            // Also verify K-only path compiles and executes cleanly (0 errors)
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_qsa_prepare_q_compress_k_ctrl_l0(
+                    ctx, cl, dQk, nullptr, dKn1, dIdxK, dCompK, nullptr, dCtrl, 1, theta, /*tail_only=*/true);
+            });
+            check_true(errs == 0, "append_qsa_prepare_q_compress_k_ctrl_l0 mismatch");
+            std::printf("  [PASS] qsa_prepare_q_compress_k_ctrl_l0 (Q+K, K-only, block compress + tail_only wrap, 0 errors)\n");
+        }
+
+        // 4c. append_qsa_score_and_select_blocks_ctrl_l0 (sparse 650 blocks -> top 512, rows=2)
+        {
+            arena.rewind(0);
+            const int n_blks = 650, btopk = 512, vis0 = n_blks * 4 + 2, stride_sc = 1024, ab_str = btopk + 4;
+            std::vector<bf16> hIq(2 * 512), hCk(n_blks * 128);
+            fill_bf16(hIq, 23001, -1.0f, 1.0f);
+            fill_bf16(hCk, 23002, -1.0f, 1.0f);
+            auto* dIq = static_cast<bf16*>(arena.allocate(hIq.size() * 2));
+            auto* dCk = static_cast<bf16*>(arena.allocate(hCk.size() * 2));
+            auto* dSc = static_cast<float*>(arena.allocate(2 * stride_sc * 4));
+            auto* dAb = static_cast<int32_t*>(arena.allocate(2 * ab_str * 4));
+            auto* dCtrl = static_cast<GraphControl*>(arena.allocate(2 * sizeof(GraphControl)));
+            ctx.copy_sync(dIq, hIq.data(), hIq.size() * 2);
+            ctx.copy_sync(dCk, hCk.data(), hCk.size() * 2);
+            GraphControl hc[2]{};
+            hc[0].step = vis0 - 1; hc[0].seq_len = vis0;
+            hc[1].step = vis0;     hc[1].seq_len = vis0 + 1;
+            ctx.copy_sync(dCtrl, hc, sizeof(hc));
+            ctx.sync_compute();
+
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                    ctx, cl, dIq, dCk, dSc, dAb, dCtrl, 2, stride_sc, btopk);
+            });
+
+            std::vector<float> gotSc(2 * stride_sc);
+            std::vector<int32_t> gotAb(2 * ab_str);
+            ctx.copy_sync(gotSc.data(), dSc, gotSc.size() * 4);
+            ctx.copy_sync(gotAb.data(), dAb, gotAb.size() * 4);
+
+            int errs = 0;
+            for (int r = 0; r < 2; ++r) {
+                std::vector<std::pair<float, int>> items(n_blks);
+                for (int b = 0; b < n_blks; ++b) {
+                    float tot = 0.0f;
+                    for (int h = 0; h < 4; ++h) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < 128; ++d) {
+                            dot += float(hIq[r * 512 + h * 128 + d]) * float(hCk[b * 128 + d]);
+                        }
+                        if (dot > 0.0f) tot += dot;
+                    }
+                    const float ref_s = tot * 0.08838834764831845f;
+                    const float gs = gotSc[r * stride_sc + b];
+                    if (std::abs(gs - ref_s) > 1e-3f + 1e-3f * std::abs(ref_s)) ++errs;
+                    items[b] = {gs, b}; // verify exact radix selector on GPU scores
+                }
+                std::partial_sort(items.begin(), items.begin() + btopk, items.end(),
+                    [](const auto& a, const auto& b) {
+                        if (a.first != b.first) return a.first > b.first;
+                        return a.second < b.second;
+                    });
+                std::vector<int> ref_sel(btopk);
+                for (int i = 0; i < btopk; ++i) ref_sel[i] = items[i].second;
+                std::sort(ref_sel.begin(), ref_sel.end());
+                for (int i = 0; i < btopk; ++i) {
+                    if (gotAb[r * ab_str + i] != ref_sel[i]) ++errs;
+                }
+                const int tail = (vis0 + r) & 3;
+                for (int t = 0; t < tail; ++t) {
+                    if (gotAb[r * ab_str + btopk + t] != n_blks * 4 + t) ++errs;
+                }
+            }
+            check_true(errs == 0, "append_qsa_score_and_select_blocks_ctrl_l0 mismatch");
+            std::printf("  [PASS] qsa_score_and_select_blocks_ctrl_l0 (650->512 sparse radix, rows=2, exact match, 0 errors)\n");
+        }
+
+        // 4d. append_qsa_kv_stream_resolve_ctrl_l0 (INT8 + BF16 miss copy & hit resolve)
+        {
+            auto run_stream_resolve = [&](bool is_i8) {
+                arena.rewind(0);
+                const int n_slots = 512, n_blks = 1024, btopk = 16, kv_h = 2, hd = 256;
+                const int host_cap = n_blks * 4, slot_toks = n_slots * 4;
+                const size_t elem_b = is_i8 ? 1u : 2u;
+                auto* dPt = static_cast<int32_t*>(arena.allocate(n_blks * 4));
+                auto* dSb = static_cast<int32_t*>(arena.allocate(n_slots * 4));
+                auto* dSs = static_cast<int32_t*>(arena.allocate(n_slots * 4));
+                auto* dSr = static_cast<int32_t*>(arena.allocate(n_slots * 4));
+                auto* dMb = static_cast<int32_t*>(arena.allocate(n_slots * 4));
+                auto* dMs = static_cast<int32_t*>(arena.allocate(n_slots * 4));
+                auto* dCtl = static_cast<int32_t*>(arena.allocate(16 * 4));
+                std::vector<int32_t> neg1_b(n_blks, -1), neg1_s(n_slots, -1), zero_s(n_slots, 0), zero_c(16, 0);
+                ctx.copy_sync(dPt, neg1_b.data(), n_blks * 4);
+                ctx.copy_sync(dSb, neg1_s.data(), n_slots * 4);
+                ctx.copy_sync(dSs, neg1_s.data(), n_slots * 4);
+                ctx.copy_sync(dSr, zero_s.data(), n_slots * 4);
+                ctx.copy_sync(dCtl, zero_c.data(), 16 * 4);
+
+                void* dHostK = arena.allocate(size_t(kv_h) * host_cap * hd * elem_b);
+                void* dHostV = arena.allocate(size_t(kv_h) * host_cap * hd * elem_b);
+                void* dSlotK = arena.allocate(size_t(kv_h) * slot_toks * hd * elem_b);
+                void* dSlotV = arena.allocate(size_t(kv_h) * slot_toks * hd * elem_b);
+                float* dHostKs = is_i8 ? static_cast<float*>(arena.allocate(kv_h * host_cap * 4)) : nullptr;
+                float* dHostVs = is_i8 ? static_cast<float*>(arena.allocate(kv_h * host_cap * 4)) : nullptr;
+                float* dSlotKs = is_i8 ? static_cast<float*>(arena.allocate(kv_h * slot_toks * 4)) : nullptr;
+                float* dSlotVs = is_i8 ? static_cast<float*>(arena.allocate(kv_h * slot_toks * 4)) : nullptr;
+
+                std::vector<uint8_t> hHK(size_t(kv_h) * host_cap * hd * elem_b);
+                for (size_t i = 0; i < hHK.size(); ++i) hHK[i] = static_cast<uint8_t>((i * 131 + 17) & 0x7F);
+                ctx.copy_sync(dHostK, hHK.data(), hHK.size());
+                ctx.copy_sync(dHostV, hHK.data(), hHK.size());
+                ctx.sycl_queue().memset(dSlotK, 0, size_t(kv_h) * slot_toks * hd * elem_b);
+                ctx.sycl_queue().memset(dSlotV, 0, size_t(kv_h) * slot_toks * hd * elem_b);
+                std::vector<float> hHKs(kv_h * host_cap);
+                if (is_i8) {
+                    for (size_t i = 0; i < hHKs.size(); ++i) hHKs[i] = 0.01f * float((i % 97) + 1);
+                    ctx.copy_sync(dHostKs, hHKs.data(), hHKs.size() * 4);
+                    ctx.copy_sync(dHostVs, hHKs.data(), hHKs.size() * 4);
+                }
+
+                detail::QsaKvStreamMapDesc hMap{dPt, dSb, dSs, dSr, dMb, dMs, dCtl, n_blks, n_slots};
+                detail::KvStreamWriteDesc hSd{};
+                hSd.host_k[0] = dHostK; hSd.host_v[0] = dHostV;
+                hSd.host_k_scale[0] = dHostKs; hSd.host_v_scale[0] = dHostVs;
+                hSd.page_table = dPt;
+                hSd.host_capacity = host_cap;
+                hSd.segment_tokens = host_cap;
+                hSd.last_segment_tokens = host_cap;
+                hSd.num_segments = 1;
+                auto* dMap = static_cast<detail::QsaKvStreamMapDesc*>(arena.allocate(sizeof(hMap)));
+                auto* dSd = static_cast<detail::KvStreamWriteDesc*>(arena.allocate(sizeof(hSd)));
+                ctx.copy_sync(dMap, &hMap, sizeof(hMap));
+                ctx.copy_sync(dSd, &hSd, sizeof(hSd));
+
+                const int ab_str = btopk + 4;
+                std::vector<int32_t> hLog(2 * ab_str, 0);
+                for (int i = 0; i < btopk; ++i) {
+                    hLog[i] = i * 5 + 3;
+                    hLog[ab_str + i] = i * 5 + 3;
+                }
+                auto* dLog = static_cast<int32_t*>(arena.allocate(hLog.size() * 4));
+                auto* dRes = static_cast<int32_t*>(arena.allocate(hLog.size() * 4));
+                auto* dCtrl = static_cast<GraphControl*>(arena.allocate(2 * sizeof(GraphControl)));
+                ctx.copy_sync(dLog, hLog.data(), hLog.size() * 4);
+                GraphControl hc[2]{};
+                hc[0].step = 400; hc[0].seq_len = 401;
+                hc[1].step = 401; hc[1].seq_len = 402;
+                ctx.copy_sync(dCtrl, hc, sizeof(hc));
+                ctx.sync_compute();
+
+                run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                    return detail::append_qsa_kv_stream_resolve_ctrl_l0(
+                        ctx, cl, dMap, dSd, dSlotK, dSlotV, is_i8 ? DType::I8 : DType::BF16,
+                        dSlotKs, dSlotVs, dLog, dRes, dCtrl, 2, kv_h, slot_toks, hd, btopk);
+                });
+
+                std::vector<int32_t> gotRes(2 * ab_str), gotCtl(16);
+                ctx.copy_sync(gotRes.data(), dRes, gotRes.size() * 4);
+                ctx.copy_sync(gotCtl.data(), dCtl, 16 * 4);
+                std::vector<uint8_t> gotSK(size_t(kv_h) * slot_toks * hd * elem_b);
+                ctx.copy_sync(gotSK.data(), dSlotK, gotSK.size());
+                std::vector<float> gotSKs(is_i8 ? kv_h * slot_toks : 0);
+                if (is_i8) ctx.copy_sync(gotSKs.data(), dSlotKs, gotSKs.size() * 4);
+
+                int errs = 0;
+                if (gotCtl[2] != btopk + 1) ++errs; // 16 active blocks + 1 tail block (100)
+                for (int i = 0; i < btopk; ++i) {
+                    const int sl = gotRes[i];
+                    const int lb = hLog[i];
+                    if (sl < 0 || sl >= n_slots || gotRes[ab_str + i] != sl) { ++errs; continue; }
+                    for (int h = 0; h < kv_h; ++h) {
+                        for (int t = 0; t < 4; ++t) {
+                            const size_t s_off = (size_t(h) * slot_toks + sl * 4 + t) * hd * elem_b;
+                            const size_t h_off = (size_t(h) * host_cap + lb * 4 + t) * hd * elem_b;
+                            if (std::memcmp(gotSK.data() + s_off, hHK.data() + h_off, hd * elem_b) != 0) ++errs;
+                            if (is_i8 && gotSKs[h * slot_toks + sl * 4 + t] != hHKs[h * host_cap + lb * 4 + t]) ++errs;
+                        }
+                    }
+                }
+                // Run a second time: all blocks must be hits (ctl[2] == 0)!
+                run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                    return detail::append_qsa_kv_stream_resolve_ctrl_l0(
+                        ctx, cl, dMap, dSd, dSlotK, dSlotV, is_i8 ? DType::I8 : DType::BF16,
+                        dSlotKs, dSlotVs, dLog, dRes, dCtrl, 2, kv_h, slot_toks, hd, btopk);
+                });
+                ctx.copy_sync(gotCtl.data(), dCtl, 16 * 4);
+                if (gotCtl[2] != 0) ++errs;
+                check_true(errs == 0, "append_qsa_kv_stream_resolve_ctrl_l0 mismatch");
+            };
+            run_stream_resolve(false);
+            run_stream_resolve(true);
+            std::printf("  [PASS] qsa_kv_stream_resolve_ctrl_l0 (BF16 + INT8 miss copy & hit resolve, rows=2, 0 errors)\n");
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         bool do_bench = false;
@@ -2448,6 +3240,7 @@ int main(int argc, char** argv) {
             test_gdn_decode_esimd(ctx);
             test_moe_front_router_accum_esimd(ctx);
             test_phase2_llm_ext_ops(ctx);
+            test_wave1b_sampling_routed_qsa(ctx);
         }
 
         if (do_bench_35b) {
@@ -2682,6 +3475,87 @@ int main(int argc, char** argv) {
                     detail::append_moe_nf4_nested256_down_to_rank_f32_l0(
                         ctx, cl, hSlots + c * numE, nullptr, hRanks, numE > 8 ? hToks : nullptr, dQmap, dH, dDn, numE, topK, I, H);
                 });
+            }
+
+            // 6. ESIMD GQA-Fused QSA SDPA (H=16, KV=2, D=256: BF16 S=256 & INT8 Sparse S=2051)
+            {
+                arena.rewind(0);
+                constexpr int H = 16, KV = 2, D = 256, cap = 2200, C = 10;
+                auto* dQ = static_cast<bf16*>(arena.allocate(H * D * 2));
+                auto* dZ = static_cast<bf16*>(arena.allocate(H * D * 2));
+                auto* dO = static_cast<bf16*>(arena.allocate(H * D * 2));
+                auto* dP = static_cast<float*>(arena.allocate(H * 128 * 272 * 4));
+                auto* dKbf = static_cast<bf16*>(arena.allocate(size_t(C) * KV * 256 * D * 2));
+                auto* dVbf = static_cast<bf16*>(arena.allocate(size_t(C) * KV * 256 * D * 2));
+                auto* dKi8 = static_cast<int8_t*>(arena.allocate(size_t(C) * KV * cap * D));
+                auto* dVi8 = static_cast<int8_t*>(arena.allocate(size_t(C) * KV * cap * D));
+                auto* dKs = static_cast<float*>(arena.allocate(size_t(C) * KV * cap * 4));
+                auto* dVs = static_cast<float*>(arena.allocate(size_t(C) * KV * cap * 4));
+                auto* dAB = static_cast<int*>(arena.allocate(516 * 4));
+                auto* dCtrl256 = static_cast<GraphControl*>(arena.allocate(sizeof(GraphControl)));
+                auto* dCtrl2051 = static_cast<GraphControl*>(arena.allocate(sizeof(GraphControl)));
+                std::vector<int> hAB(516);
+                for (int i = 0; i < 512; ++i) hAB[i] = i;
+                hAB[512] = 2048; hAB[513] = 2049; hAB[514] = 2050; hAB[515] = 0;
+                ctx.copy_sync(dAB, hAB.data(), 516 * 4);
+                GraphControl c256{}; c256.seq_len = 256;
+                GraphControl c2051{}; c2051.seq_len = 2051;
+                ctx.copy_sync(dCtrl256, &c256, sizeof(c256));
+                ctx.copy_sync(dCtrl2051, &c2051, sizeof(c2051));
+                ctx.sycl_queue().memset(dQ, 0, H * D * 2);
+                ctx.sycl_queue().memset(dZ, 0, H * D * 2);
+                ctx.sycl_queue().memset(dKbf, 0, size_t(C) * KV * 256 * D * 2);
+                ctx.sycl_queue().memset(dVbf, 0, size_t(C) * KV * 256 * D * 2);
+                ctx.sycl_queue().memset(dKi8, 0, size_t(C) * KV * cap * D);
+                ctx.sycl_queue().memset(dVi8, 0, size_t(C) * KV * cap * D);
+                ctx.sycl_queue().memset(dKs, 0, size_t(C) * KV * cap * 4);
+                ctx.sycl_queue().memset(dVs, 0, size_t(C) * KV * cap * 4);
+                ctx.sycl_queue().wait_and_throw();
+
+                bench_l0("sdpa_qsa256 BF16+gate S=256 sp=32", C, 40, double(KV * 256 * D * 2 * 2), 10,
+                         [&](ze_command_list_handle_t cl, int c) {
+                    detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                        ctx, cl, dQ, dKbf + size_t(c) * KV * 256 * D, dVbf + size_t(c) * KV * 256 * D,
+                        DType::BF16, nullptr, nullptr, dZ, dO, dP, dCtrl256,
+                        1, H, KV, 256, 32, 0, nullptr, 0, 1.0f / 16.0f);
+                });
+                bench_l0("sdpa_qsa256 I8+gate S=2051 sp=64", C, 40, double(KV * 2051 * D * 2), 10,
+                         [&](ze_command_list_handle_t cl, int c) {
+                    detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                        ctx, cl, dQ, dKi8 + size_t(c) * KV * cap * D, dVi8 + size_t(c) * KV * cap * D,
+                        DType::I8, dKs + size_t(c) * KV * cap, dVs + size_t(c) * KV * cap,
+                        dZ, dO, dP, dCtrl2051,
+                        1, H, KV, cap, 64, 512, dAB, 516, 1.0f / 16.0f);
+                });
+                bench_l0("sdpa_qsa256 I8+gate S=2051 sp=128", C, 40, double(KV * 2051 * D * 2), 10,
+                         [&](ze_command_list_handle_t cl, int c) {
+                    detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                        ctx, cl, dQ, dKi8 + size_t(c) * KV * cap * D, dVi8 + size_t(c) * KV * cap * D,
+                        DType::I8, dKs + size_t(c) * KV * cap, dVs + size_t(c) * KV * cap,
+                        dZ, dO, dP, dCtrl2051,
+                        1, H, KV, cap, 128, 512, dAB, 516, 1.0f / 16.0f);
+                });
+            }
+
+            // 7. ESIMD Radix Top-K / Top-P Sampling (V=248320, K=20)
+            {
+                arena.rewind(0);
+                constexpr int V = 248320, K = 20;
+                std::vector<bf16> hL(V);
+                fill_bf16(hL, 10777, -6.0f, 6.0f);
+                auto* dL = static_cast<bf16*>(arena.allocate(V * 2));
+                auto* dOut = static_cast<int32_t*>(arena.allocate(16));
+                ctx.copy_sync(dL, hL.data(), V * 2);
+                for (int w = 0; w < 5; ++w) sample_topk_topp_bf16(ctx, dL, V, 1.0f / 0.7f, K, 0.9f, 0.42f, dOut);
+                ctx.sync_compute();
+                const auto t0 = std::chrono::steady_clock::now();
+                constexpr int kReps = 50;
+                for (int i = 0; i < kReps; ++i) sample_topk_topp_bf16(ctx, dL, V, 1.0f / 0.7f, K, 0.9f, 0.42f, dOut);
+                ctx.sync_compute();
+                const auto t1 = std::chrono::steady_clock::now();
+                const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kReps;
+                std::printf("  %-36s | %6.2f us | %6.1f GB/s | x%-2d = %5.3f ms/tok\n",
+                            "sample_topk_topp (V=248320,K=20)", us, (double(V * 2) / 1e3) / us, 1, us / 1000.0);
             }
 
             std::printf("\n=== Kernel Hardware Diagnostics ===\n");

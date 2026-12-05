@@ -1,4 +1,5 @@
 #include "aurex/ops.hpp"
+#include "aurex/ops_hc_moe.hpp"
 #include "internal/kernel_registry.hpp"
 
 #include <sycl/sycl.hpp>
@@ -162,49 +163,54 @@ struct DecodePrepareQgkvPartialBf16Kernel {
         const int lid = static_cast<int>(it.get_local_id(0));
         const int half_rot = rotary_dim >> 1;
         const float pos_f = static_cast<float>(start_pos);
+        const float neg_log2_theta_inv_rot = -sycl::native::log2(theta) / static_cast<float>(rotary_dim);
         auto sg = it.get_sub_group();
 
-        const bf16* packed_in = full_qkv + static_cast<size_t>(head) * static_cast<size_t>(head_dim * 2);
-        bf16* q_dst = q_out + static_cast<size_t>(head) * static_cast<size_t>(head_dim);
-        bf16* gate_dst = gate_out + static_cast<size_t>(head) * static_cast<size_t>(head_dim);
+        if (head < num_heads_q) {
+            const bf16* packed_in = full_qkv + static_cast<size_t>(head) * static_cast<size_t>(head_dim * 2);
+            bf16* q_dst = q_out + static_cast<size_t>(head) * static_cast<size_t>(head_dim);
+            bf16* gate_dst = gate_out + static_cast<size_t>(head) * static_cast<size_t>(head_dim);
 
-        float sum_sq = 0.0f;
-        for (int d = lid; d < head_dim; d += 16) {
-            const float qv = static_cast<float>(packed_in[d]);
-            gate_dst[d] = packed_in[head_dim + d];
-            sum_sq += qv * qv;
-        }
-        const float q_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
-        const float q_inv_rms = sycl::rsqrt(q_sum / static_cast<float>(head_dim) + eps);
+            float sum_sq = 0.0f;
+            for (int d = lid; d < head_dim; d += 16) {
+                const float qv = static_cast<float>(packed_in[d]);
+                gate_dst[d] = packed_in[head_dim + d];
+                sum_sq += qv * qv;
+            }
+            const float q_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            const float q_inv_rms = sycl::rsqrt(q_sum / static_cast<float>(head_dim) + eps);
 
-        for (int d = lid; d < half_rot; d += 16) {
-            const float v0 = static_cast<float>(bf16(
-                static_cast<float>(packed_in[d]) * q_inv_rms * static_cast<float>(q_norm[d])));
-            const float v1 = static_cast<float>(bf16(
-                static_cast<float>(packed_in[d + half_rot]) * q_inv_rms * static_cast<float>(q_norm[d + half_rot])));
-            const float freq = 1.0f / sycl::pow(theta, (2.0f * static_cast<float>(d)) / static_cast<float>(rotary_dim));
-            const float angle = pos_f * freq;
-            const float c = sycl::native::cos(angle);
-            const float s = sycl::native::sin(angle);
-            q_dst[d] = bf16(v0 * c - v1 * s);
-            q_dst[d + half_rot] = bf16(v1 * c + v0 * s);
-        }
-        for (int d = rotary_dim + lid; d < head_dim; d += 16) {
-            q_dst[d] = bf16(static_cast<float>(packed_in[d]) * q_inv_rms * static_cast<float>(q_norm[d]));
+            for (int d = lid; d < half_rot; d += 16) {
+                const float v0 = static_cast<float>(bf16(
+                    static_cast<float>(packed_in[d]) * q_inv_rms * static_cast<float>(q_norm[d])));
+                const float v1 = static_cast<float>(bf16(
+                    static_cast<float>(packed_in[d + half_rot]) * q_inv_rms * static_cast<float>(q_norm[d + half_rot])));
+                const float freq = sycl::native::exp2(static_cast<float>(2 * d) * neg_log2_theta_inv_rot);
+                const float angle = pos_f * freq;
+                const float c = sycl::native::cos(angle);
+                const float s = sycl::native::sin(angle);
+                q_dst[d] = bf16(v0 * c - v1 * s);
+                q_dst[d + half_rot] = bf16(v1 * c + v0 * s);
+            }
+            for (int d = rotary_dim + lid; d < head_dim; d += 16) {
+                q_dst[d] = bf16(static_cast<float>(packed_in[d]) * q_inv_rms * static_cast<float>(q_norm[d]));
+            }
+            return;
         }
 
-        if (head >= num_heads_kv) return;
+        const int kv_h = head - num_heads_q;
+        if (kv_h >= num_heads_kv) return;
 
         const size_t q_packed_dim = static_cast<size_t>(num_heads_q) * static_cast<size_t>(head_dim) * 2u;
         const size_t kv_dim = static_cast<size_t>(num_heads_kv) * static_cast<size_t>(head_dim);
-        const bf16* k_in = full_qkv + q_packed_dim + static_cast<size_t>(head) * static_cast<size_t>(head_dim);
-        const bf16* v_in = full_qkv + q_packed_dim + kv_dim + static_cast<size_t>(head) * static_cast<size_t>(head_dim);
-        const size_t cache_base = (static_cast<size_t>(head) * static_cast<size_t>(max_seq_len) +
+        const bf16* k_in = full_qkv + q_packed_dim + static_cast<size_t>(kv_h) * static_cast<size_t>(head_dim);
+        const bf16* v_in = full_qkv + q_packed_dim + kv_dim + static_cast<size_t>(kv_h) * static_cast<size_t>(head_dim);
+        const size_t cache_base = (static_cast<size_t>(kv_h) * static_cast<size_t>(max_seq_len) +
                                    static_cast<size_t>(start_pos)) * static_cast<size_t>(head_dim);
         bf16* k_dst = k_cache + cache_base;
         bf16* v_dst = v_cache + cache_base;
 
-        sum_sq = 0.0f;
+        float sum_sq = 0.0f;
         for (int d = lid; d < head_dim; d += 16) {
             const float kv = static_cast<float>(k_in[d]);
             v_dst[d] = v_in[d];
@@ -218,7 +224,7 @@ struct DecodePrepareQgkvPartialBf16Kernel {
                 static_cast<float>(k_in[d]) * k_inv_rms * static_cast<float>(k_norm[d])));
             const float v1 = static_cast<float>(bf16(
                 static_cast<float>(k_in[d + half_rot]) * k_inv_rms * static_cast<float>(k_norm[d + half_rot])));
-            const float freq = 1.0f / sycl::pow(theta, (2.0f * static_cast<float>(d)) / static_cast<float>(rotary_dim));
+            const float freq = sycl::native::exp2(static_cast<float>(2 * d) * neg_log2_theta_inv_rot);
             const float angle = pos_f * freq;
             const float c = sycl::native::cos(angle);
             const float s = sycl::native::sin(angle);
@@ -978,7 +984,7 @@ void decode_prepare_qgkv_partial_bf16(Context& ctx, const TensorView& full_qkv,
         throw AurexException("decode_prepare_qgkv_partial_bf16 start_pos out of range");
     }
     ctx.sycl_queue().parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_heads_q) * 16), sycl::range<1>(16)),
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(num_heads_q + num_heads_kv) * 16), sycl::range<1>(16)),
         DecodePrepareQgkvPartialBf16Kernel{
             full_qkv.ptr<bf16>(), q_norm.ptr<bf16>(), k_norm.ptr<bf16>(),
             q_out.ptr<bf16>(), gate_out.ptr<bf16>(),
@@ -1141,7 +1147,7 @@ std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
     ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(theta), &theta), "prep_qgkv arg13");
     ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(eps), &eps), "prep_qgkv arg14");
     ze_check(zeKernelSetGroupSize(zk, 16, 1, 1), "setGroupSize(prep_qgkv)");
-    ze_group_count_t d{static_cast<uint32_t>(num_heads_q), 1, 1};
+    ze_group_count_t d{static_cast<uint32_t>(num_heads_q + num_heads_kv), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
              "append(prep_qgkv)");
     return "decode_prepare_qgkv_partial_bf16_ctrl";
@@ -1265,6 +1271,688 @@ std::string append_argmax_bf16_l0(
         return "argmax_bf16+d2h";
     }
     return "argmax_bf16";
+}
+
+// =========================================================================
+// Long-Context 262K QGKV Ext (BF16/INT8 + Direct/Streamed) & KV Stream Resolve
+// =========================================================================
+
+namespace {
+
+inline int8_t quant_i8_kv(float val, float scale) {
+    if (!(sycl::fabs(val) < 3.402823466e38f) || !(scale > 0.0f)) return int8_t(0);
+    return static_cast<int8_t>(sycl::rint(sycl::clamp(val / scale, -127.0f, 127.0f)));
+}
+
+template <bool IsInt8, bool Streamed>
+inline void run_decode_prepare_qgkv_ext(
+    sycl::nd_item<1> it,
+    const bf16* full_qkv, const bf16* q_norm, const bf16* k_norm,
+    bf16* q_out, bf16* gate_out,
+    void* k_cache, void* v_cache,
+    float* k_scale, float* v_scale,
+    const KvStreamWriteDesc* stream_desc,
+    const GraphControl* ctrl,
+    int num_heads_q, int num_heads_kv, int head_dim,
+    int rotary_dim, int max_seq_len, float theta, float eps) {
+    const int heads_total = num_heads_q + num_heads_kv;
+    const int gid = static_cast<int>(it.get_group(0));
+    const int row = gid / heads_total;
+    const int head = gid - row * heads_total;
+    const int lid = static_cast<int>(it.get_local_id(0));
+    const int half_rot = rotary_dim >> 1;
+    const int active_pos = ctrl[row].step;
+    const float pos_f = static_cast<float>(active_pos);
+    const float neg_log2_theta_inv_rot = -sycl::native::log2(theta) / static_cast<float>(rotary_dim);
+    auto sg = it.get_sub_group();
+
+    const size_t q_packed_dim = static_cast<size_t>(num_heads_q) * static_cast<size_t>(head_dim) * 2u;
+    const size_t kv_dim = static_cast<size_t>(num_heads_kv) * static_cast<size_t>(head_dim);
+    const size_t full_qkv_stride = q_packed_dim + 2u * kv_dim;
+    const size_t q_row_stride = static_cast<size_t>(num_heads_q) * static_cast<size_t>(head_dim);
+    const bf16* row_qkv = full_qkv + static_cast<size_t>(row) * full_qkv_stride;
+
+    if (head < num_heads_q) {
+        const bf16* packed_in = row_qkv + static_cast<size_t>(head) * static_cast<size_t>(head_dim * 2);
+        bf16* q_dst = q_out + static_cast<size_t>(row) * q_row_stride + static_cast<size_t>(head) * head_dim;
+        bf16* gate_dst = gate_out + static_cast<size_t>(row) * q_row_stride + static_cast<size_t>(head) * head_dim;
+
+        float sum_sq = 0.0f;
+        for (int d = lid; d < head_dim; d += 16) {
+            const float qv = static_cast<float>(packed_in[d]);
+            gate_dst[d] = packed_in[head_dim + d];
+            sum_sq += qv * qv;
+        }
+        const float q_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+        const float q_inv_rms = sycl::rsqrt(q_sum / static_cast<float>(head_dim) + eps);
+
+        for (int d = lid; d < half_rot; d += 16) {
+            const float v0 = static_cast<float>(bf16(
+                static_cast<float>(packed_in[d]) * q_inv_rms * static_cast<float>(q_norm[d])));
+            const float v1 = static_cast<float>(bf16(
+                static_cast<float>(packed_in[d + half_rot]) * q_inv_rms * static_cast<float>(q_norm[d + half_rot])));
+            const float freq = sycl::native::exp2(static_cast<float>(2 * d) * neg_log2_theta_inv_rot);
+            const float angle = pos_f * freq;
+            const float c = sycl::native::cos(angle);
+            const float s = sycl::native::sin(angle);
+            q_dst[d] = bf16(v0 * c - v1 * s);
+            q_dst[d + half_rot] = bf16(v1 * c + v0 * s);
+        }
+        for (int d = rotary_dim + lid; d < head_dim; d += 16) {
+            q_dst[d] = bf16(static_cast<float>(packed_in[d]) * q_inv_rms * static_cast<float>(q_norm[d]));
+        }
+        return;
+    }
+
+    const int kv_h = head - num_heads_q;
+    if (kv_h >= num_heads_kv) return;
+
+    const bf16* k_in = row_qkv + q_packed_dim + static_cast<size_t>(kv_h) * head_dim;
+    const bf16* v_in = row_qkv + q_packed_dim + kv_dim + static_cast<size_t>(kv_h) * head_dim;
+
+    float sum_sq = 0.0f;
+    for (int d = lid; d < head_dim; d += 16) {
+        const float kv = static_cast<float>(k_in[d]);
+        sum_sq += kv * kv;
+    }
+    const float k_sum = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+    const float k_inv_rms = sycl::rsqrt(k_sum / static_cast<float>(head_dim) + eps);
+
+    int phys_slot = -1;
+    int phys_pos = active_pos;
+    if constexpr (Streamed) {
+        phys_slot = stream_desc->page_table[active_pos >> 2];
+        phys_pos = (phys_slot << 2) | (active_pos & 3);
+    }
+    const bool write_slot = (!Streamed) || (phys_slot >= 0);
+    const size_t cache_base =
+        (static_cast<size_t>(kv_h) * static_cast<size_t>(max_seq_len) +
+         static_cast<size_t>(phys_pos)) * static_cast<size_t>(head_dim);
+
+    int host_seg = 0;
+    int host_local_pos = active_pos;
+    int host_seg_stride = max_seq_len;
+    void* host_k_ptr = nullptr;
+    void* host_v_ptr = nullptr;
+    float* host_ks_ptr = nullptr;
+    float* host_vs_ptr = nullptr;
+    size_t host_base = 0u;
+    if constexpr (Streamed) {
+        host_seg = active_pos / stream_desc->segment_tokens;
+        host_local_pos = active_pos - host_seg * stream_desc->segment_tokens;
+        host_seg_stride = (host_seg + 1 < stream_desc->num_segments)
+            ? stream_desc->segment_tokens : stream_desc->last_segment_tokens;
+        host_k_ptr = stream_desc->host_k[host_seg];
+        host_v_ptr = stream_desc->host_v[host_seg];
+        host_ks_ptr = stream_desc->host_k_scale[host_seg];
+        host_vs_ptr = stream_desc->host_v_scale[host_seg];
+        host_base = (static_cast<size_t>(kv_h) * static_cast<size_t>(host_seg_stride) +
+                     static_cast<size_t>(host_local_pos)) * static_cast<size_t>(head_dim);
+    }
+
+    if constexpr (!IsInt8) {
+        bf16* k_dst = static_cast<bf16*>(k_cache) + cache_base;
+        bf16* v_dst = static_cast<bf16*>(v_cache) + cache_base;
+        bf16* hk_dst = Streamed ? (static_cast<bf16*>(host_k_ptr) + host_base) : nullptr;
+        bf16* hv_dst = Streamed ? (static_cast<bf16*>(host_v_ptr) + host_base) : nullptr;
+
+        for (int d = lid; d < head_dim; d += 16) {
+            const bf16 vv = v_in[d];
+            if constexpr (Streamed) hv_dst[d] = vv;
+            if (write_slot) v_dst[d] = vv;
+        }
+        for (int d = lid; d < half_rot; d += 16) {
+            const float v0 = static_cast<float>(bf16(
+                static_cast<float>(k_in[d]) * k_inv_rms * static_cast<float>(k_norm[d])));
+            const float v1 = static_cast<float>(bf16(
+                static_cast<float>(k_in[d + half_rot]) * k_inv_rms * static_cast<float>(k_norm[d + half_rot])));
+            const float freq = sycl::native::exp2(static_cast<float>(2 * d) * neg_log2_theta_inv_rot);
+            const float angle = pos_f * freq;
+            const float c = sycl::native::cos(angle);
+            const float s = sycl::native::sin(angle);
+            const bf16 r0 = bf16(v0 * c - v1 * s);
+            const bf16 r1 = bf16(v1 * c + v0 * s);
+            if constexpr (Streamed) {
+                hk_dst[d] = r0;
+                hk_dst[d + half_rot] = r1;
+            }
+            if (write_slot) {
+                k_dst[d] = r0;
+                k_dst[d + half_rot] = r1;
+            }
+        }
+        for (int d = rotary_dim + lid; d < head_dim; d += 16) {
+            const bf16 rv = bf16(static_cast<float>(k_in[d]) * k_inv_rms * static_cast<float>(k_norm[d]));
+            if constexpr (Streamed) hk_dst[d] = rv;
+            if (write_slot) k_dst[d] = rv;
+        }
+    } else {
+        struct QgkvI8Slm { float k_rot[256]; };
+        auto slm_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<QgkvI8Slm>(it.get_group());
+        float* k_rot = slm_ptr->k_rot;
+
+        float kamax = 0.0f;
+        for (int d = lid; d < half_rot; d += 16) {
+            const float v0 = static_cast<float>(bf16(
+                static_cast<float>(k_in[d]) * k_inv_rms * static_cast<float>(k_norm[d])));
+            const float v1 = static_cast<float>(bf16(
+                static_cast<float>(k_in[d + half_rot]) * k_inv_rms * static_cast<float>(k_norm[d + half_rot])));
+            const float freq = sycl::native::exp2(static_cast<float>(2 * d) * neg_log2_theta_inv_rot);
+            const float angle = pos_f * freq;
+            const float c = sycl::native::cos(angle);
+            const float s = sycl::native::sin(angle);
+            const float r0 = static_cast<float>(bf16(v0 * c - v1 * s));
+            const float r1 = static_cast<float>(bf16(v1 * c + v0 * s));
+            k_rot[d] = r0;
+            k_rot[d + half_rot] = r1;
+            kamax = sycl::fmax(kamax, sycl::fmax(sycl::fabs(r0), sycl::fabs(r1)));
+        }
+        for (int d = rotary_dim + lid; d < head_dim; d += 16) {
+            const float rv = static_cast<float>(bf16(
+                static_cast<float>(k_in[d]) * k_inv_rms * static_cast<float>(k_norm[d])));
+            k_rot[d] = rv;
+            kamax = sycl::fmax(kamax, sycl::fabs(rv));
+        }
+        float vamax = 0.0f;
+        for (int d = lid; d < head_dim; d += 16) {
+            vamax = sycl::fmax(vamax, sycl::fabs(static_cast<float>(v_in[d])));
+        }
+        const float ks = sycl::reduce_over_group(sg, kamax, sycl::maximum<float>()) / 127.0f;
+        const float vs = sycl::reduce_over_group(sg, vamax, sycl::maximum<float>()) / 127.0f;
+
+        if (lid == 0) {
+            if constexpr (Streamed) {
+                const size_t hs_off = static_cast<size_t>(kv_h) * host_seg_stride + host_local_pos;
+                host_ks_ptr[hs_off] = ks;
+                host_vs_ptr[hs_off] = vs;
+            }
+            if (write_slot) {
+                const size_t cs_off = static_cast<size_t>(kv_h) * max_seq_len + phys_pos;
+                k_scale[cs_off] = ks;
+                v_scale[cs_off] = vs;
+            }
+        }
+        int8_t* k_dst = static_cast<int8_t*>(k_cache) + cache_base;
+        int8_t* v_dst = static_cast<int8_t*>(v_cache) + cache_base;
+        int8_t* hk_dst = Streamed ? (static_cast<int8_t*>(host_k_ptr) + host_base) : nullptr;
+        int8_t* hv_dst = Streamed ? (static_cast<int8_t*>(host_v_ptr) + host_base) : nullptr;
+        for (int d = lid; d < head_dim; d += 16) {
+            const int8_t kq = quant_i8_kv(k_rot[d], ks);
+            const int8_t vq = quant_i8_kv(static_cast<float>(v_in[d]), vs);
+            if constexpr (Streamed) {
+                hk_dst[d] = kq;
+                hv_dst[d] = vq;
+            }
+            if (write_slot) {
+                k_dst[d] = kq;
+                v_dst[d] = vq;
+            }
+        }
+    }
+}
+
+struct DecodePrepareQgkvExtBf16DirectKernel {
+    const bf16* full_qkv; const bf16* q_norm; const bf16* k_norm;
+    bf16* q_out; bf16* gate_out; void* k_cache; void* v_cache;
+    const GraphControl* ctrl;
+    int num_heads_q; int num_heads_kv; int head_dim; int rotary_dim; int max_seq_len;
+    float theta; float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        run_decode_prepare_qgkv_ext<false, false>(
+            it, full_qkv, q_norm, k_norm, q_out, gate_out, k_cache, v_cache,
+            nullptr, nullptr, nullptr, ctrl,
+            num_heads_q, num_heads_kv, head_dim, rotary_dim, max_seq_len, theta, eps);
+    }
+};
+
+struct DecodePrepareQgkvExtBf16StreamKernel {
+    const bf16* full_qkv; const bf16* q_norm; const bf16* k_norm;
+    bf16* q_out; bf16* gate_out; void* k_cache; void* v_cache;
+    const KvStreamWriteDesc* stream_desc;
+    const GraphControl* ctrl;
+    int num_heads_q; int num_heads_kv; int head_dim; int rotary_dim; int max_seq_len;
+    float theta; float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        run_decode_prepare_qgkv_ext<false, true>(
+            it, full_qkv, q_norm, k_norm, q_out, gate_out, k_cache, v_cache,
+            nullptr, nullptr, stream_desc, ctrl,
+            num_heads_q, num_heads_kv, head_dim, rotary_dim, max_seq_len, theta, eps);
+    }
+};
+
+struct DecodePrepareQgkvExtI8DirectKernel {
+    const bf16* full_qkv; const bf16* q_norm; const bf16* k_norm;
+    bf16* q_out; bf16* gate_out; void* k_cache; void* v_cache;
+    float* k_scale; float* v_scale;
+    const GraphControl* ctrl;
+    int num_heads_q; int num_heads_kv; int head_dim; int rotary_dim; int max_seq_len;
+    float theta; float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        run_decode_prepare_qgkv_ext<true, false>(
+            it, full_qkv, q_norm, k_norm, q_out, gate_out, k_cache, v_cache,
+            k_scale, v_scale, nullptr, ctrl,
+            num_heads_q, num_heads_kv, head_dim, rotary_dim, max_seq_len, theta, eps);
+    }
+};
+
+struct DecodePrepareQgkvExtI8StreamKernel {
+    const bf16* full_qkv; const bf16* q_norm; const bf16* k_norm;
+    bf16* q_out; bf16* gate_out; void* k_cache; void* v_cache;
+    float* k_scale; float* v_scale;
+    const KvStreamWriteDesc* stream_desc;
+    const GraphControl* ctrl;
+    int num_heads_q; int num_heads_kv; int head_dim; int rotary_dim; int max_seq_len;
+    float theta; float eps;
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        run_decode_prepare_qgkv_ext<true, true>(
+            it, full_qkv, q_norm, k_norm, q_out, gate_out, k_cache, v_cache,
+            k_scale, v_scale, stream_desc, ctrl,
+            num_heads_q, num_heads_kv, head_dim, rotary_dim, max_seq_len, theta, eps);
+    }
+};
+
+struct QsaKvStreamClockSlm {
+    int sh[4];
+    int warp_sums[16];
+};
+
+// Native L0 CLOCK page-table lookup + victim eviction for streamed QSA KV (1 WG x 256 threads, SG16).
+struct QsaKvStreamLookupClockCtrlKernel {
+    static constexpr int kWg = 256;
+    static constexpr int kSg = 16;
+    static constexpr int kNw = kWg / kSg; // 16
+
+    const QsaKvStreamMapDesc* map_desc;
+    const int32_t* logical_blocks;
+    int32_t* resolved_blocks_out;
+    const GraphControl* ctrl;
+    int rows;
+    int block_topk;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        using g_atomic = sycl::atomic_ref<
+            int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+            sycl::access::address_space::global_space>;
+        using l_atomic = sycl::atomic_ref<
+            int, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+            sycl::access::address_space::local_space>;
+
+        auto slm_ptr = sycl::ext::oneapi::group_local_memory_for_overwrite<QsaKvStreamClockSlm>(it.get_group());
+        int* sh = slm_ptr->sh;
+        int* warp_sums = slm_ptr->warp_sums;
+        const auto grp = it.get_group();
+        const auto sg = it.get_sub_group();
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int w = static_cast<int>(sg.get_group_linear_id());
+
+        const QsaKvStreamMapDesc mm = *map_desc;
+        const int start_pos = ctrl[0].step;
+        const int stride = block_topk + 4;
+        const int epoch = mm.ctl[0] + 1;
+
+        if (tid == 0) {
+            sh[0] = 0;
+            sh[1] = 0;
+        }
+        sycl::group_barrier(grp);
+
+        l_atomic s_nmiss(sh[0]);
+        l_atomic s_lookups(sh[1]);
+        int lookups = 0;
+        for (int r = 0; r < rows; ++r) {
+            const int visible_len = start_pos + r + 1;
+            const int num_comp = visible_len >> 2;
+            const int tail_len = visible_len & 3;
+            const int n_act = (num_comp > block_topk) ? block_topk : num_comp;
+            const int32_t* row_logical =
+                logical_blocks ? (logical_blocks + static_cast<size_t>(r) * stride) : nullptr;
+            for (int i = tid; i < n_act; i += kWg) {
+                const int b = row_logical ? row_logical[i] : i;
+                ++lookups;
+                const int sl = mm.page_table[b];
+                if (sl >= 0) {
+                    mm.slot_stamp[sl] = epoch;
+                    mm.slot_ref[sl] = 1;
+                } else if (sl == -1) {
+                    int expected = -1;
+                    if (g_atomic(mm.page_table[b]).compare_exchange_strong(expected, -2)) {
+                        mm.miss_block[s_nmiss.fetch_add(1)] = b;
+                    }
+                }
+            }
+            if (tail_len > 0 && tid == 0) {
+                const int b_tail = num_comp;
+                ++lookups;
+                const int sl = mm.page_table[b_tail];
+                if (sl >= 0) {
+                    mm.slot_stamp[sl] = epoch;
+                    mm.slot_ref[sl] = 1;
+                } else if (sl == -1) {
+                    int expected = -1;
+                    if (g_atomic(mm.page_table[b_tail]).compare_exchange_strong(expected, -2)) {
+                        mm.miss_block[s_nmiss.fetch_add(1)] = b_tail;
+                    }
+                }
+            }
+        }
+        s_lookups.fetch_add(lookups);
+        sycl::group_barrier(grp);
+
+        const int need = sh[0];
+        const int n = mm.n_slots;
+        int hand = mm.ctl[1];
+        int got = 0;
+        for (int scanned = 0; got < need && scanned < 3 * n; scanned += kWg) {
+            const int j = static_cast<int>((static_cast<long long>(hand) + tid) % n);
+            const bool mine = (mm.slot_stamp[j] == epoch);
+            const bool cand = !mine && (mm.slot_block[j] < 0 || mm.slot_ref[j] == 0);
+            const int v = cand ? 1 : 0;
+            const int x = sycl::inclusive_scan_over_group(sg, v, sycl::plus<int>());
+            if (lane == kSg - 1) warp_sums[w] = x;
+            sycl::group_barrier(grp);
+            if (w == 0) {
+                const int y = sycl::inclusive_scan_over_group(sg, warp_sums[lane], sycl::plus<int>());
+                warp_sums[lane] = y;
+            }
+            sycl::group_barrier(grp);
+            const int total = warp_sums[kNw - 1];
+            const int rank = x - v + (w > 0 ? warp_sums[w - 1] : 0);
+            const int want = need - got;
+            if (tid == 0) sh[2] = kWg;
+            sycl::group_barrier(grp);
+            if (cand && rank == want - 1) sh[2] = tid + 1;
+            sycl::group_barrier(grp);
+            const int cut = sh[2];
+            if (cand && rank < want) {
+                mm.miss_slot[got + rank] = j;
+                mm.slot_stamp[j] = epoch;
+            } else if (tid < cut && !mine) {
+                mm.slot_ref[j] = 0;
+            }
+            got += (total < want) ? total : want;
+            hand = static_cast<int>((static_cast<long long>(hand) + cut) % n);
+            sycl::group_barrier(grp);
+        }
+
+        const int placed = (got < need) ? got : need;
+        for (int k = tid; k < need; k += kWg) {
+            const int b = mm.miss_block[k];
+            if (k >= placed) {
+                mm.page_table[b] = -1;
+                continue;
+            }
+            const int sl = mm.miss_slot[k];
+            const int old = mm.slot_block[sl];
+            if (old >= 0) mm.page_table[old] = -1;
+            mm.slot_block[sl] = b;
+            mm.slot_stamp[sl] = epoch;
+            mm.slot_ref[sl] = 1;
+            mm.page_table[b] = sl;
+        }
+        sycl::group_barrier(grp);
+
+        for (int r = 0; r < rows; ++r) {
+            const int visible_len = start_pos + r + 1;
+            const int num_comp = visible_len >> 2;
+            const int tail_len = visible_len & 3;
+            const int n_act = (num_comp > block_topk) ? block_topk : num_comp;
+            const int32_t* row_logical =
+                logical_blocks ? (logical_blocks + static_cast<size_t>(r) * stride) : nullptr;
+            int32_t* row_out = resolved_blocks_out + static_cast<size_t>(r) * stride;
+            for (int i = tid; i < n_act; i += kWg) {
+                const int b = row_logical ? row_logical[i] : i;
+                row_out[i] = mm.page_table[b];
+            }
+            if (tail_len > 0 && tid < tail_len) {
+                const int tail_sl = mm.page_table[num_comp];
+                row_out[n_act + tid] = (tail_sl << 2) + tid;
+            }
+        }
+
+        if (tid == 0) {
+            mm.ctl[0] = epoch;
+            mm.ctl[1] = hand;
+            mm.ctl[2] = placed;
+            if (placed < need) mm.ctl[3] = 1;
+            auto* counters = reinterpret_cast<unsigned long long*>(mm.ctl + 4);
+            counters[0] += static_cast<unsigned long long>(placed);
+            counters[1] += static_cast<unsigned long long>(sh[1]);
+            counters[2] += 1ull;
+        }
+    }
+};
+
+template <bool IsInt8>
+SYCL_ESIMD_FUNCTION inline void run_qsa_kv_stream_copy_misses(
+    sycl::nd_item<1> it,
+    const QsaKvStreamMapDesc* map_desc,
+    const KvStreamWriteDesc* stream_desc,
+    void* slots_k, void* slots_v,
+    float* slots_k_scale, float* slots_v_scale,
+    int kv_heads, int slot_tokens, int head_dim) {
+    const int need = map_desc->ctl[2];
+    if (need <= 0) return;
+    const int wg = static_cast<int>(it.get_group(0));
+    const int lid = static_cast<int>(it.get_local_linear_id());
+    constexpr int kCopyGroups = 32;
+    constexpr int kCopyWg = 16;
+
+    const int host_capacity = stream_desc->host_capacity;
+    const int seg_tokens = stream_desc->segment_tokens;
+    const int last_seg_tokens = stream_desc->last_segment_tokens;
+    const int num_segments = stream_desc->num_segments;
+    const size_t elem_bytes = IsInt8 ? 1u : 2u;
+    const size_t token_bytes = static_cast<size_t>(head_dim) * elem_bytes;
+    const int chunks64_per_tok = static_cast<int>(token_bytes >> 6); // head_dim*elem_bytes / 64 (4 for I8 D=256, 8 for BF16 D=256)
+    const size_t slot_head_bytes = static_cast<size_t>(slot_tokens) * token_bytes;
+    uint8_t* sk_ptr = static_cast<uint8_t*>(slots_k);
+    uint8_t* sv_ptr = static_cast<uint8_t*>(slots_v);
+
+    for (int k = wg; k < need; k += kCopyGroups) {
+        const int b = map_desc->miss_block[k];
+        const int sl = map_desc->miss_slot[k];
+        const int tok0 = b << 2;
+        int valid_tokens = host_capacity - tok0;
+        if (valid_tokens > 4) valid_tokens = 4;
+        if (valid_tokens <= 0) continue;
+
+        const int seg = tok0 / seg_tokens;
+        const int local_tok0 = tok0 - seg * seg_tokens;
+        const int seg_stride = (seg + 1 < num_segments) ? seg_tokens : last_seg_tokens;
+        const uint8_t* hk_ptr = static_cast<const uint8_t*>(stream_desc->host_k[seg]);
+        const uint8_t* hv_ptr = static_cast<const uint8_t*>(stream_desc->host_v[seg]);
+        const size_t host_head_bytes = static_cast<size_t>(seg_stride) * token_bytes;
+        const size_t src_tok_off = static_cast<size_t>(local_tok0) * token_bytes;
+        const size_t dst_tok_off = static_cast<size_t>(sl << 2) * token_bytes;
+        const int total_chunks64 = valid_tokens * chunks64_per_tok;
+
+        for (int h = 0; h < kv_heads; ++h) {
+            const uint8_t* src_k = hk_ptr + static_cast<size_t>(h) * host_head_bytes + src_tok_off;
+            const uint8_t* src_v = hv_ptr + static_cast<size_t>(h) * host_head_bytes + src_tok_off;
+            uint8_t* dst_k = sk_ptr + static_cast<size_t>(h) * slot_head_bytes + dst_tok_off;
+            uint8_t* dst_v = sv_ptr + static_cast<size_t>(h) * slot_head_bytes + dst_tok_off;
+            for (int c = lid; c < total_chunks64; c += kCopyWg) {
+                const size_t off = static_cast<size_t>(c) << 6;
+                esimd_simd<uint32_t, 16> kv = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(src_k + off));
+                esimd_simd<uint32_t, 16> vv = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(src_v + off));
+                esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(dst_k + off), kv);
+                esimd::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(dst_v + off), vv);
+            }
+            if constexpr (IsInt8) {
+                if (lid < valid_tokens) {
+                    const float* hks = stream_desc->host_k_scale[seg];
+                    const float* hvs = stream_desc->host_v_scale[seg];
+                    const size_t h_off = static_cast<size_t>(h) * seg_stride + local_tok0 + lid;
+                    const size_t s_off = static_cast<size_t>(h) * slot_tokens + (sl << 2) + lid;
+                    slots_k_scale[s_off] = hks[h_off];
+                    slots_v_scale[s_off] = hvs[h_off];
+                }
+            }
+        }
+    }
+}
+
+struct EsimdQsaKvStreamCopyMissesBf16Kernel {
+    static constexpr int kWg = 16;
+    const QsaKvStreamMapDesc* map_desc;
+    const KvStreamWriteDesc* stream_desc;
+    void* slots_k; void* slots_v;
+    int kv_heads; int slot_tokens; int head_dim;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        run_qsa_kv_stream_copy_misses<false>(
+            it, map_desc, stream_desc, slots_k, slots_v, nullptr, nullptr, kv_heads, slot_tokens, head_dim);
+    }
+};
+
+struct EsimdQsaKvStreamCopyMissesI8Kernel {
+    static constexpr int kWg = 16;
+    const QsaKvStreamMapDesc* map_desc;
+    const KvStreamWriteDesc* stream_desc;
+    void* slots_k; void* slots_v;
+    float* slots_k_scale; float* slots_v_scale;
+    int kv_heads; int slot_tokens; int head_dim;
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        run_qsa_kv_stream_copy_misses<true>(
+            it, map_desc, stream_desc, slots_k, slots_v, slots_k_scale, slots_v_scale, kv_heads, slot_tokens, head_dim);
+    }
+};
+
+} // namespace
+
+std::string append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* full_qkv, const bf16* q_norm, const bf16* k_norm,
+    bf16* q_out, bf16* gate_out,
+    void* k_cache, void* v_cache, DType kv_dtype,
+    float* k_scale, float* v_scale,
+    const KvStreamWriteDesc* stream_desc,
+    const GraphControl* d_ctrl,
+    int rows, int num_heads_q, int num_heads_kv, int head_dim,
+    int rotary_dim, int max_seq_len, float theta, float eps) {
+    if (!full_qkv || !q_norm || !k_norm || !q_out || !gate_out || !k_cache || !v_cache || !d_ctrl ||
+        rows < 1 || rows > 4 || head_dim <= 0 || head_dim > 256 || (head_dim & 15) != 0 ||
+        (kv_dtype != DType::BF16 && kv_dtype != DType::I8)) {
+        throw AurexException("append_decode_prepare_qgkv_partial_ext_ctrl_l0: invalid args");
+    }
+    const bool is_i8 = (kv_dtype == DType::I8);
+    const bool streamed = (stream_desc != nullptr);
+    if (is_i8 && (!k_scale || !v_scale)) {
+        throw AurexException("append_decode_prepare_qgkv_partial_ext_ctrl_l0: I8 requires scales");
+    }
+    ze_kernel_handle_t zk = nullptr;
+    std::string key;
+    if (!is_i8 && !streamed) {
+        using K = DecodePrepareQgkvExtBf16DirectKernel;
+        if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), K{nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,0,0,0,0.0f,0.0f});
+        key = "decode_qgkv_ext_bf16_direct";
+        zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 15).ze_kernel;
+    } else if (!is_i8 && streamed) {
+        using K = DecodePrepareQgkvExtBf16StreamKernel;
+        if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), K{nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,0,0,0,0.0f,0.0f});
+        key = "decode_qgkv_ext_bf16_stream";
+        zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 16).ze_kernel;
+    } else if (is_i8 && !streamed) {
+        using K = DecodePrepareQgkvExtI8DirectKernel;
+        if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), K{nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,0,0,0,0.0f,0.0f});
+        key = "decode_qgkv_ext_i8_direct";
+        zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 17).ze_kernel;
+    } else {
+        using K = DecodePrepareQgkvExtI8StreamKernel;
+        if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(16, 16), K{nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,0,0,0,0.0f,0.0f});
+        key = "decode_qgkv_ext_i8_stream";
+        zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 18).ze_kernel;
+    }
+
+    uint32_t a = 0;
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(full_qkv), &full_qkv), "qgkv_ext a0");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(q_norm), &q_norm), "qgkv_ext a1");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(k_norm), &k_norm), "qgkv_ext a2");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(q_out), &q_out), "qgkv_ext a3");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(gate_out), &gate_out), "qgkv_ext a4");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(k_cache), &k_cache), "qgkv_ext a5");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(v_cache), &v_cache), "qgkv_ext a6");
+    if (is_i8) {
+        ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(k_scale), &k_scale), "qgkv_ext ks");
+        ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(v_scale), &v_scale), "qgkv_ext vs");
+    }
+    if (streamed) {
+        ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(stream_desc), &stream_desc), "qgkv_ext sd");
+    }
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(d_ctrl), &d_ctrl), "qgkv_ext ctrl");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(num_heads_q), &num_heads_q), "qgkv_ext nhq");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(num_heads_kv), &num_heads_kv), "qgkv_ext nhkv");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(head_dim), &head_dim), "qgkv_ext hd");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(rotary_dim), &rotary_dim), "qgkv_ext rd");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(max_seq_len), &max_seq_len), "qgkv_ext msl");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(theta), &theta), "qgkv_ext theta");
+    ze_check(zeKernelSetArgumentValue(zk, a++, sizeof(eps), &eps), "qgkv_ext eps");
+    ze_check(zeKernelSetGroupSize(zk, 16, 1, 1), "setGroupSize(qgkv_ext)");
+    ze_group_count_t gc{static_cast<uint32_t>(rows * (num_heads_q + num_heads_kv)), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &gc, nullptr, 0, nullptr), "append(qgkv_ext)");
+    return key;
+}
+
+std::string append_qsa_kv_stream_resolve_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const QsaKvStreamMapDesc* map_desc,
+    const KvStreamWriteDesc* stream_desc,
+    void* slots_k, void* slots_v, DType kv_dtype,
+    float* slots_k_scale, float* slots_v_scale,
+    const int32_t* logical_blocks,
+    int32_t* resolved_blocks_out,
+    const GraphControl* d_ctrl,
+    int rows, int kv_heads, int slot_tokens, int head_dim, int block_topk) {
+    if (!map_desc || !stream_desc || !slots_k || !slots_v || !resolved_blocks_out || !d_ctrl ||
+        rows < 1 || rows > 4 || kv_heads <= 0 || slot_tokens <= 0 || head_dim <= 0 ||
+        (head_dim % 64) != 0 || (kv_dtype != DType::BF16 && kv_dtype != DType::I8)) {
+        throw AurexException("append_qsa_kv_stream_resolve_ctrl_l0: invalid args");
+    }
+    const bool is_i8 = (kv_dtype == DType::I8);
+    if (is_i8 && (!slots_k_scale || !slots_v_scale)) {
+        throw AurexException("append_qsa_kv_stream_resolve_ctrl_l0: I8 requires scale pointers");
+    }
+
+    using K1 = QsaKvStreamLookupClockCtrlKernel;
+    if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K1::kWg, K1::kWg), K1{nullptr,nullptr,nullptr,nullptr,0,0});
+    ze_kernel_handle_t zk1 = ctx.kernel_registry().get_or_load<K1>(ctx, "qsa_kv_stream_clock_ctrl", 6).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk1, 0, sizeof(map_desc), &map_desc), "kv_clk a0");
+    ze_check(zeKernelSetArgumentValue(zk1, 1, sizeof(logical_blocks), &logical_blocks), "kv_clk a1");
+    ze_check(zeKernelSetArgumentValue(zk1, 2, sizeof(resolved_blocks_out), &resolved_blocks_out), "kv_clk a2");
+    ze_check(zeKernelSetArgumentValue(zk1, 3, sizeof(d_ctrl), &d_ctrl), "kv_clk a3");
+    ze_check(zeKernelSetArgumentValue(zk1, 4, sizeof(rows), &rows), "kv_clk a4");
+    ze_check(zeKernelSetArgumentValue(zk1, 5, sizeof(block_topk), &block_topk), "kv_clk a5");
+    ze_check(zeKernelSetGroupSize(zk1, K1::kWg, 1, 1), "setGroupSize(kv_clk)");
+    ze_group_count_t gc1{1, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr), "append(kv_clk)");
+    ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(kv_clk)");
+
+    ze_kernel_handle_t zk2 = nullptr;
+    uint32_t a = 0;
+    if (!is_i8) {
+        using K2 = EsimdQsaKvStreamCopyMissesBf16Kernel;
+        if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K2::kWg, K2::kWg), K2{nullptr,nullptr,nullptr,nullptr,0,0,0});
+        zk2 = ctx.kernel_registry().get_or_load<K2>(ctx, "esimd_qsa_kv_stream_copy_bf16", 7).ze_kernel;
+    } else {
+        using K2 = EsimdQsaKvStreamCopyMissesI8Kernel;
+        if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K2::kWg, K2::kWg), K2{nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0,0});
+        zk2 = ctx.kernel_registry().get_or_load<K2>(ctx, "esimd_qsa_kv_stream_copy_i8", 9).ze_kernel;
+    }
+    ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(map_desc), &map_desc), "kv_cp a0");
+    ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(stream_desc), &stream_desc), "kv_cp a1");
+    ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(slots_k), &slots_k), "kv_cp a2");
+    ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(slots_v), &slots_v), "kv_cp a3");
+    if (is_i8) {
+        ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(slots_k_scale), &slots_k_scale), "kv_cp ks");
+        ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(slots_v_scale), &slots_v_scale), "kv_cp vs");
+    }
+    ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(kv_heads), &kv_heads), "kv_cp kh");
+    ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(slot_tokens), &slot_tokens), "kv_cp st");
+    ze_check(zeKernelSetArgumentValue(zk2, a++, sizeof(head_dim), &head_dim), "kv_cp hd");
+    ze_check(zeKernelSetGroupSize(zk2, 16, 1, 1), "setGroupSize(kv_cp)");
+    ze_group_count_t gc2{32, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr), "append(kv_cp)");
+    return is_i8 ? "qsa_kv_stream_resolve_i8" : "qsa_kv_stream_resolve_bf16";
 }
 
 } // namespace detail
