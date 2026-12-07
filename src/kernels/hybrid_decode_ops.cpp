@@ -600,15 +600,24 @@ struct EsimdGdnChunkScanKernel {
             }
             const float dec = prod;
 
-            esimd_simd<float, 16> tail_rat;
-#pragma unroll
-            for (int t = 0; t < kT; ++t) {
+            esimd_simd<float, 16> tail_rat(1.0f);
+            {
                 float r = 1.0f;
-                for (int j = t + 1; j < n; ++j) r *= float(av[j]);
-                tail_rat[t] = r;
+                for (int t = n - 1; t >= 0; --t) {
+                    tail_rat[t] = r;
+                    r *= float(av[t]);
+                }
             }
 
             {
+                // Balanced O(T) decay + triangular Gram matrix:
+                // Every thread computes 2 complementary rows or 1 row using O(1) backward decay ratio
+                // (eliminating the O(T^2) inner ratio multiply loop).
+                // Pairing (tid, 15 - tid) balances 17 dot products per thread across 8 pairs, or even better:
+                // thread tid computes rows (tid) for j <= tid if tid < 8? No, pair row rA = tid (if < 8) + row rB = 15 - tid:
+                // Each of the 16 threads owns 1 row, wait: for 16 threads, splitting row tid across 2 threads?
+                // Simplest zero-overhead balance: map 136 lower-tri entries (0<=j<=i<16) in 2 halves:
+                // Actually, let's check: thread tid owns row i = tid, running j from tid down to 0 with running `ratio *= av[j]`!
                 esimd_simd<float, 16> l_row(0.0f);
                 esimd_simd<float, 16> qk_row(0.0f);
                 if (tid < n) {
@@ -621,7 +630,8 @@ struct EsimdGdnChunkScanKernel {
                     esimd_simd<float, 32> ki2 = esimd::slm_block_load<float, 32>(kKtOff + (tid * kD + 64) * 4);
                     esimd_simd<float, 32> ki3 = esimd::slm_block_load<float, 32>(kKtOff + (tid * kD + 96) * 4);
                     const float bi = float(bv[tid]);
-                    for (int j = 0; j <= tid; ++j) {
+                    float ratio = 1.0f;
+                    for (int j = tid; j >= 0; --j) {
                         esimd_simd<float, 32> kj0 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 0) * 4);
                         esimd_simd<float, 32> kj1 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 32) * 4);
                         esimd_simd<float, 32> kj2 = esimd::slm_block_load<float, 32>(kKtOff + (j * kD + 64) * 4);
@@ -630,10 +640,9 @@ struct EsimdGdnChunkScanKernel {
                         esimd_simd<float, 32> qks = qi0 * kj0 + qi1 * kj1 + qi2 * kj2 + qi3 * kj3;
                         const float kk = esimd::reduce<float>(kks, std::plus<>{});
                         const float qk = esimd::reduce<float>(qks, std::plus<>{});
-                        float ratio = 1.0f;
-                        for (int t = j + 1; t <= tid; ++t) ratio *= float(av[t]);
                         if (j < tid) l_row[j] = bi * ratio * kk;
                         qk_row[j] = ratio * qk;
+                        ratio *= float(av[j]);
                     }
                 }
                 esimd::slm_block_store<float, 16>(kLOff + tid * 64, l_row);

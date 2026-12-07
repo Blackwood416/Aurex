@@ -110,6 +110,80 @@ sycl::event hc_decode_up_mix_bf16(
     int groups,
     int rows = 1);
 
+// W8A16 (INT8 group-64, BF16/F32 scales) Hyper-Connection down+inject projection:
+//   w_down_q : [lowrank, groups * group_dim] int8_t
+//   s_down   : [lowrank, (groups * group_dim) / 64] bf16 or f32 (scale_dtype)
+//   w_inject : optional [groups, groups * group_dim] bf16
+void hc_decode_down_inject_w8a16_bf16(
+    Context& ctx,
+    const bf16* N,
+    const int8_t* w_down_q,
+    const void* s_down,
+    DType scale_dtype,
+    const bf16* w_inject,
+    bf16* act,
+    float* inj,
+    int lowrank,
+    int group_dim,
+    int groups,
+    int rows = 1);
+
+// W8A16 (INT8 group-64, BF16/F32 scales) Hyper-Connection up+sigmoid+mix projection:
+//   w_up_q : [groups * group_dim, lowrank] int8_t
+//   s_up   : [groups * group_dim, lowrank / 64] bf16 or f32 (scale_dtype)
+sycl::event hc_decode_up_mix_w8a16_bf16(
+    Context& ctx,
+    const bf16* act,
+    const int8_t* w_up_q,
+    const void* s_up,
+    DType scale_dtype,
+    const bf16* N,
+    bf16* x,
+    int lowrank,
+    int group_dim,
+    int groups,
+    int rows = 1);
+
+// PLE gate-value op:
+//   g_raw = dot(K[r, s], Q[r, s]) / sqrt(hidden_size)
+//   gate  = sigmoid(sign(g_raw) * sqrt(max(|g_raw|, 1e-6)))
+//   GV[r, s, d] = bf16(gate * V[r, d])
+void ple_gate_value_bf16(
+    Context& ctx,
+    const bf16* K,
+    const bf16* Q,
+    const bf16* V,
+    bf16* GV,
+    int rows,
+    int hc_count,
+    int hidden_size);
+
+// PLE dilated Conv1D (kernel=4, dilation=3, state_len=9) + SiLU + optional residual add (rows in 1..4).
+// If conv_head_dev is non-null, reads conv_head = conv_head_dev[0] % 9 on device; otherwise uses conv_head.
+void ple_dilated_conv_silu_add_bf16(
+    Context& ctx,
+    const bf16* gv_normed,
+    const bf16* gv,
+    float* conv_state,
+    int conv_head,
+    const int* conv_head_dev,
+    const bf16* conv_w,
+    bf16* out,
+    bf16* residual,
+    int rows,
+    int channels);
+
+// Quantize row-major BF16 [rows, cols] (cols % 64 == 0) into standard BNB NF4 packed [rows, cols/2] U8
+// (high nibble = even index, low nibble = odd index) + absmax [rows, cols/64] (BF16 or F32).
+void quantize_bf16_to_nf4_64(
+    Context& ctx,
+    const bf16* src,
+    uint8_t* packed_out,
+    void* absmax_out,
+    DType absmax_dtype,
+    int rows,
+    int cols);
+
 // --- 2. Nested256 NF4 Grouped MoE Decode Ops (ESIMD) ---
 
 // Grouped NF4 (blocksize=64, nested_blocksize=256) Gate+Up+SwiGLU for active experts.
@@ -203,6 +277,39 @@ void sdpa_decode_qsa_d256_bf16(
     const int* active_indices,
     int row_start_pos,
     float scale);
+
+// Zero-spill ESIMD XMX dpas<8,GTile> QSA sparse prefill attention (head_dim=256, compress_ratio=4).
+// Supports BF16 & INT8 KV, GQA heads_per_kv % 8 == 0 (GTile=8) or % 4 == 0 (GTile=4), optional fused Sigmoid gate.
+void sdpa_prefill_qsa_d256_bf16(
+    Context& ctx,
+    const bf16* Q,
+    const void* K,
+    const void* V,
+    DType kv_dtype,
+    const float* k_scale,
+    const float* v_scale,
+    const bf16* gate_z,
+    bf16* O,
+    const int32_t* active_blocks,
+    int active_blocks_stride,
+    const int32_t* valid_counts,
+    int count,
+    int num_heads,
+    int kv_heads,
+    int max_seq_len,
+    int start_pos,
+    int block_topk,
+    float scale);
+
+// XMX dpas<8,8> accelerated GDN chunk scan (keeps FP32 state S, FP32 Gram matrix & FP32 WY solve;
+// uses BF16 operands with FP32 accumulation for K*S, Q*S, and K^T*D matmuls).
+void gdn_chunk_scan_xmx_f32(
+    Context& ctx,
+    const TensorView& prepared,
+    const TensorView& state,
+    const TensorView& raw_out,
+    int heads,
+    int count);
 
 // --- 3. ESIMD Single-Pass GRF-Resident Gated DeltaNet Decode ---
 
@@ -393,6 +500,38 @@ std::string append_hc_decode_up_mix_bf16_l0(
     const bf16* act, const bf16* w_up, const bf16* N,
     bf16* x, int lowrank, int group_dim, int groups, int rows = 1);
 
+std::string append_hc_inject_add_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    bf16* H, const bf16* y, const void* inj, DType inj_dtype,
+    int rows, int group_dim, int groups);
+
+std::string append_hc_decode_down_inject_w8a16_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* N, const int8_t* w_down_q, const void* s_down, DType scale_dtype,
+    const bf16* w_inject, bf16* act, float* inj,
+    int lowrank, int group_dim, int groups, int rows = 1);
+
+std::string append_hc_decode_up_mix_w8a16_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* act, const int8_t* w_up_q, const void* s_up, DType scale_dtype,
+    const bf16* N, bf16* x, int lowrank, int group_dim, int groups, int rows = 1);
+
+std::string append_ple_gate_value_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* K, const bf16* Q, const bf16* V, bf16* GV,
+    int rows, int hc_count, int hidden_size);
+
+std::string append_ple_dilated_conv_silu_add_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* gv_normed, const bf16* gv, float* conv_state,
+    int conv_head, const int* conv_head_dev, const bf16* conv_w,
+    bf16* out, bf16* residual, int rows, int channels);
+
+// Broadcast row add: dst[g * dim + d] = bf16(float(dst[g * dim + d]) + float(src[d])).
+std::string append_broadcast_add_rows_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    bf16* dst, const bf16* src, int groups, int dim);
+
 std::string append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeNf4NestedSlotDesc* slots, const int* selected,
@@ -449,6 +588,14 @@ std::string append_gdn_decode_2step_esimd_bf16_l0(
     int q_heads, int v_heads, float eps, float scale,
     bool sigmoid_gate, bool commit_history = true,
     const float* state_in = nullptr);
+
+// Standalone GDN conv-history commit emitter (1-step or 2-step), allowing callers
+// to overlap conv_state commit with linear_o_proj between the same L0 barriers.
+std::string append_gdn_commit_conv_history_esimd_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, float* conv_state,
+    int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, int steps = 1);
 
 std::string append_moe_front_fused_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -589,6 +736,13 @@ std::string append_qsa_kv_stream_resolve_ctrl_l0(
     int32_t* resolved_blocks_out,
     const GraphControl* d_ctrl,
     int rows, int kv_heads, int slot_tokens, int head_dim, int block_topk);
+
+// 2-pass ESIMD BF16 argmax on native Level Zero command list (with optional pinned host_out D2H copy).
+std::string append_argmax_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& logits, const TensorView& part_keys,
+    const TensorView& part_ids, const TensorView& out_idx,
+    int32_t* host_out);
 
 } // namespace detail
 } // namespace aurex
