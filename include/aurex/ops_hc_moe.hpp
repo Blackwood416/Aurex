@@ -33,6 +33,15 @@ struct MoeNf4NestedSlotDesc {
     MoeNestedScaleDesc down_nested{};
 };
 
+// Multi-row BF16 argmax + top1/top2 margin + nonfinite flag (16 bytes per row).
+struct alignas(16) ArgmaxMarginResult {
+    int32_t index = 0;
+    float top1 = 0.0f;
+    float top2 = 0.0f;
+    int32_t nonfinite = 0;
+};
+static_assert(sizeof(ArgmaxMarginResult) == 16, "ArgmaxMarginResult must be 16 bytes");
+
 // --- 1. Hyper-Connection Decode Ops (ESIMD) ---
 
 // Fused optional residual inject-add (H += inj * y) + grouped RMSNorm -> out_N.
@@ -359,6 +368,48 @@ void gdn_decode_2step_esimd_bf16(
     bool commit_history = true,
     const float* state_in = nullptr);
 
+// Fused 3-step sequential GDN decode (for MTP rows=3 verify windows / emitted==3 rollback replay).
+void gdn_decode_3step_esimd_bf16(
+    Context& ctx,
+    const bf16* linear_all,
+    const bf16* conv_w,
+    const float* norm_w,
+    const float* a_log,
+    const bf16* dt_bias,
+    float* state,
+    float* conv_state,
+    bf16* out,
+    int conv_head,
+    const int* conv_head_dev,
+    int q_heads,
+    int v_heads,
+    float eps,
+    float scale,
+    bool sigmoid_gate,
+    bool commit_history = true,
+    const float* state_in = nullptr);
+
+// Fused 4-step sequential GDN decode (for MTP rows=4 verify windows).
+void gdn_decode_4step_esimd_bf16(
+    Context& ctx,
+    const bf16* linear_all,
+    const bf16* conv_w,
+    const float* norm_w,
+    const float* a_log,
+    const bf16* dt_bias,
+    float* state,
+    float* conv_state,
+    bf16* out,
+    int conv_head,
+    const int* conv_head_dev,
+    int q_heads,
+    int v_heads,
+    float eps,
+    float scale,
+    bool sigmoid_gate,
+    bool commit_history = true,
+    const float* state_in = nullptr);
+
 // Multi-row (1..4 independent sessions) single-launch ESIMD GDN decode,
 // numerically symmetric with gdn_decode_esimd_bf16.
 struct GdnDecodeRowState {
@@ -589,7 +640,27 @@ std::string append_gdn_decode_2step_esimd_bf16_l0(
     bool sigmoid_gate, bool commit_history = true,
     const float* state_in = nullptr);
 
-// Standalone GDN conv-history commit emitter (1-step or 2-step), allowing callers
+// Fused 3-step sequential GDN decode (for MTP rows=3 verify windows): reads S once, updates 3 steps in GRF, writes S once.
+std::string append_gdn_decode_3step_esimd_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale,
+    bool sigmoid_gate, bool commit_history = true,
+    const float* state_in = nullptr);
+
+// Fused 4-step sequential GDN decode (for MTP rows=4 verify windows): reads S once, updates 4 steps in GRF, writes S once.
+std::string append_gdn_decode_4step_esimd_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* linear_all, const bf16* conv_w, const float* norm_w,
+    const float* a_log, const bf16* dt_bias, float* state, float* conv_state,
+    bf16* out, int conv_head, const int* conv_head_dev,
+    int q_heads, int v_heads, float eps, float scale,
+    bool sigmoid_gate, bool commit_history = true,
+    const float* state_in = nullptr);
+
+// Standalone GDN conv-history commit emitter (1..4 steps), allowing callers
 // to overlap conv_state commit with linear_o_proj between the same L0 barriers.
 std::string append_gdn_commit_conv_history_esimd_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -743,6 +814,15 @@ std::string append_argmax_bf16_l0(
     const TensorView& logits, const TensorView& part_keys,
     const TensorView& part_ids, const TensorView& out_idx,
     int32_t* host_out);
+
+// Multi-row (1..4) 2-pass ESIMD BF16 argmax + top1/top2 margin + nonfinite check on native L0 command list.
+// scratch_i32 must hold at least rows * 320 int32 elements; dev_out holds `rows` ArgmaxMarginResult;
+// optional host_out receives `rows` ArgmaxMarginResult via L0 D2H copy.
+std::string append_argmax_margin_rows_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* logits, int32_t* scratch_i32,
+    ArgmaxMarginResult* dev_out, ArgmaxMarginResult* host_out,
+    int rows, int vocab_size);
 
 } // namespace detail
 } // namespace aurex

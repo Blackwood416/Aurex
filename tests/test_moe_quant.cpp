@@ -2,6 +2,7 @@
 #include "aurex/ops_moe_quant.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace aurex;
@@ -3889,6 +3891,289 @@ void test_sdpa_prefill_qsa_d256(Context& ctx) {
     }
 }
 
+// =========================================================================
+// Test 14: Single-Stream TG Ops
+//   14a. Multi-step ESIMD GDN 3-step & 4-step (sigmoid & silu, all conv_head=0..2, Eager + L0)
+//   14b. Multi-row ESIMD Argmax+Margin (rows=1..4, V=248320 + odd tails + ties + NaN/Inf)
+//   14c. Monolithic L0 WaitOnEvents/HostSignal + Coherent Ordered Accumulate (3 epochs x 2 stages)
+// =========================================================================
+void test_wave1_to_3_tg_ops(Context& ctx) {
+    std::printf("[Test 14] Single-Stream TG Ops (GDN 3/4-Step, Argmax+Margin, Monolithic L0 Coherent Accumulate)...\n");
+    DeviceArena arena(ctx, 128 * 1024 * 1024);
+
+    // 14a. Multi-Step ESIMD GDN 3-step & 4-step (sigmoid & silu, conv_head=0,1,2, Eager + L0)
+    {
+        auto run_gdn_kstep = [&](int steps, bool sig_gate, int conv_head) {
+            arena.rewind(0);
+            constexpr int q_heads = 4, v_heads = 8, D = 128;
+            const int q_dim = q_heads * D;
+            const int v_dim = v_heads * D;
+            const int qkv_dim = 2 * q_dim + v_dim;
+            const int lin_stride = qkv_dim + v_dim + 2 * v_heads;
+            const float eps = 1e-6f;
+            const float scale = 1.0f / std::sqrt(float(D));
+
+            std::vector<bf16> hLin(steps * lin_stride), hConvW(qkv_dim * 4), hDtBias(v_heads);
+            std::vector<float> hNormW(D), hALog(v_heads), hState(v_heads * D * D), hConvS(3 * qkv_dim);
+            fill_bf16(hLin, 14200 + steps * 7 + conv_head, -0.5f, 0.5f);
+            fill_bf16(hConvW, 14210, -0.4f, 0.4f);
+            fill_bf16(hDtBias, 14220, -0.5f, 0.5f);
+            fill_f32(hNormW, 14230, 0.5f, 1.5f);
+            fill_f32(hALog, 14240, -1.5f, 0.5f);
+            fill_f32(hState, 14250, -0.3f, 0.3f);
+            fill_f32(hConvS, 14260, -0.4f, 0.4f);
+
+            auto* dLin = static_cast<bf16*>(arena.allocate(hLin.size() * 2));
+            auto* dConvW = static_cast<bf16*>(arena.allocate(hConvW.size() * 2));
+            auto* dNormW = static_cast<float*>(arena.allocate(hNormW.size() * 4));
+            auto* dALog = static_cast<float*>(arena.allocate(hALog.size() * 4));
+            auto* dDtBias = static_cast<bf16*>(arena.allocate(hDtBias.size() * 2));
+            auto* dSRef = static_cast<float*>(arena.allocate(hState.size() * 4));
+            auto* dSEag = static_cast<float*>(arena.allocate(hState.size() * 4));
+            auto* dSL0 = static_cast<float*>(arena.allocate(hState.size() * 4));
+            auto* dCRef = static_cast<float*>(arena.allocate(hConvS.size() * 4));
+            auto* dCEag = static_cast<float*>(arena.allocate(hConvS.size() * 4));
+            auto* dCL0 = static_cast<float*>(arena.allocate(hConvS.size() * 4));
+            auto* dORef = static_cast<bf16*>(arena.allocate(steps * v_dim * 2));
+            auto* dOEag = static_cast<bf16*>(arena.allocate(steps * v_dim * 2));
+            auto* dOL0 = static_cast<bf16*>(arena.allocate(steps * v_dim * 2));
+            auto* dHead = static_cast<int*>(arena.allocate(16));
+
+            ctx.copy_sync(dLin, hLin.data(), hLin.size() * 2);
+            ctx.copy_sync(dConvW, hConvW.data(), hConvW.size() * 2);
+            ctx.copy_sync(dNormW, hNormW.data(), hNormW.size() * 4);
+            ctx.copy_sync(dALog, hALog.data(), hALog.size() * 4);
+            ctx.copy_sync(dDtBias, hDtBias.data(), hDtBias.size() * 2);
+            ctx.copy_sync(dSRef, hState.data(), hState.size() * 4);
+            ctx.copy_sync(dSEag, hState.data(), hState.size() * 4);
+            ctx.copy_sync(dSL0, hState.data(), hState.size() * 4);
+            ctx.copy_sync(dCRef, hConvS.data(), hConvS.size() * 4);
+            ctx.copy_sync(dCEag, hConvS.data(), hConvS.size() * 4);
+            ctx.copy_sync(dCL0, hConvS.data(), hConvS.size() * 4);
+            ctx.copy_sync(dHead, &conv_head, sizeof(int));
+
+            for (int s = 0; s < steps; ++s) {
+                gdn_decode_esimd_bf16(
+                    ctx, dLin + size_t(s) * lin_stride, dConvW, dNormW, dALog, dDtBias,
+                    dSRef, dCRef, dORef + size_t(s) * v_dim,
+                    (conv_head + s) % 3, nullptr, q_heads, v_heads, eps, scale, sig_gate, true);
+            }
+            if (steps == 3) {
+                gdn_decode_3step_esimd_bf16(
+                    ctx, dLin, dConvW, dNormW, dALog, dDtBias, dSEag, dCEag, dOEag,
+                    conv_head, nullptr, q_heads, v_heads, eps, scale, sig_gate, true);
+            } else {
+                gdn_decode_4step_esimd_bf16(
+                    ctx, dLin, dConvW, dNormW, dALog, dDtBias, dSEag, dCEag, dOEag,
+                    conv_head, nullptr, q_heads, v_heads, eps, scale, sig_gate, true);
+            }
+            ctx.sync_compute();
+
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                if (steps == 3) {
+                    detail::append_gdn_decode_3step_esimd_bf16_l0(
+                        ctx, cl, dLin, dConvW, dNormW, dALog, dDtBias, dSL0, dCL0, dOL0,
+                        0, dHead, q_heads, v_heads, eps, scale, sig_gate, /*commit_history=*/false);
+                } else {
+                    detail::append_gdn_decode_4step_esimd_bf16_l0(
+                        ctx, cl, dLin, dConvW, dNormW, dALog, dDtBias, dSL0, dCL0, dOL0,
+                        0, dHead, q_heads, v_heads, eps, scale, sig_gate, /*commit_history=*/false);
+                }
+                ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "b gdnk");
+                return detail::append_gdn_commit_conv_history_esimd_l0(
+                    ctx, cl, dLin, dCL0, 0, dHead, q_heads, v_heads, steps);
+            });
+
+            std::vector<bf16> oRef(steps * v_dim), oEag(steps * v_dim), oL0(steps * v_dim);
+            std::vector<float> sRef(hState.size()), sEag(hState.size()), sL0(hState.size());
+            std::vector<float> cRef(hConvS.size()), cEag(hConvS.size()), cL0(hConvS.size());
+            ctx.copy_sync(oRef.data(), dORef, oRef.size() * 2);
+            ctx.copy_sync(oEag.data(), dOEag, oEag.size() * 2);
+            ctx.copy_sync(oL0.data(), dOL0, oL0.size() * 2);
+            ctx.copy_sync(sRef.data(), dSRef, sRef.size() * 4);
+            ctx.copy_sync(sEag.data(), dSEag, sEag.size() * 4);
+            ctx.copy_sync(sL0.data(), dSL0, sL0.size() * 4);
+            ctx.copy_sync(cRef.data(), dCRef, cRef.size() * 4);
+            ctx.copy_sync(cEag.data(), dCEag, cEag.size() * 4);
+            ctx.copy_sync(cL0.data(), dCL0, cL0.size() * 4);
+
+            int errs = 0;
+            for (size_t i = 0; i < oRef.size(); ++i) {
+                const float r = float(oRef[i]);
+                if (std::abs(float(oEag[i]) - r) > 5e-3f + 5e-3f * std::abs(r) ||
+                    std::abs(float(oL0[i]) - r) > 5e-3f + 5e-3f * std::abs(r)) ++errs;
+            }
+            for (size_t i = 0; i < sRef.size(); ++i) {
+                const float r = sRef[i];
+                if (std::abs(sEag[i] - r) > 2e-4f + 2e-4f * std::abs(r) ||
+                    std::abs(sL0[i] - r) > 2e-4f + 2e-4f * std::abs(r)) ++errs;
+            }
+            for (size_t i = 0; i < cRef.size(); ++i) {
+                if (cEag[i] != cRef[i] || cL0[i] != cRef[i]) ++errs;
+            }
+            if (errs != 0) {
+                std::fprintf(stderr, "  GDN %d-step FAIL (sig=%d head=%d): errs=%d\n", steps, int(sig_gate), conv_head, errs);
+            }
+            check_true(errs == 0, "gdn_decode_kstep mismatch");
+        };
+        for (int steps : {3, 4}) {
+            for (bool sig : {true, false}) {
+                for (int head : {0, 1, 2}) {
+                    run_gdn_kstep(steps, sig, head);
+                }
+            }
+        }
+        std::printf("  [PASS] 14b: Multi-Step ESIMD GDN 3-step & 4-step (sigmoid/silu x conv_head=0..2, Eager+L0, 0 errors)\n");
+    }
+
+    // 14c. Multi-row ESIMD Argmax+Margin (rows=1..4, V=248320 + odd tails + ties + NaN/Inf)
+    {
+        auto run_argmax_case = [&](int rows, int V, bool edge_cases) {
+            arena.rewind(0);
+            std::vector<bf16> hLogits(size_t(rows) * V);
+            fill_bf16(hLogits, 14300 + rows * 13 + V, -12.0f, 12.0f);
+            if (edge_cases && rows == 4 && V >= 33) {
+                hLogits[0 * V + 17] = bf16(25.0f);
+                hLogits[0 * V + 31] = bf16(25.0f);
+                hLogits[1 * V + 5] = sycl::bit_cast<bf16>(uint16_t(0x7FC0u));
+                hLogits[1 * V + 12] = bf16(19.5f);
+                hLogits[1 * V + 29] = bf16(18.0f);
+                for (int i = 0; i < V; ++i) hLogits[2 * V + i] = bf16(-5.0f - float(i % 7));
+                hLogits[2 * V + 11] = sycl::bit_cast<bf16>(uint16_t(0x8000u));
+                hLogits[2 * V + 22] = bf16(-1.5f);
+                hLogits[3 * V + 3] = sycl::bit_cast<bf16>(uint16_t(0x7F80u));
+                hLogits[3 * V + 19] = bf16(21.0f);
+            }
+
+            auto* dLogits = static_cast<bf16*>(arena.allocate(hLogits.size() * 2));
+            auto* dScratch = static_cast<int32_t*>(arena.allocate(size_t(rows) * 320 * 4));
+            auto* dOut = static_cast<ArgmaxMarginResult*>(arena.allocate(size_t(rows) * sizeof(ArgmaxMarginResult)));
+            PinnedHostBuffer hOutBuf(ctx, size_t(rows) * sizeof(ArgmaxMarginResult));
+            ctx.copy_sync(dLogits, hLogits.data(), hLogits.size() * 2);
+
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_argmax_margin_rows_bf16_l0(
+                    ctx, cl, dLogits, dScratch, dOut, hOutBuf.as<ArgmaxMarginResult>(), rows, V);
+            });
+
+            const auto* got = hOutBuf.as<ArgmaxMarginResult>();
+            int errs = 0;
+            for (int r = 0; r < rows; ++r) {
+                float ref_v1 = -std::numeric_limits<float>::infinity();
+                int ref_i1 = -1;
+                float ref_v2 = -std::numeric_limits<float>::infinity();
+                int ref_nf = 0;
+                for (int i = 0; i < V; ++i) {
+                    const uint16_t raw = sycl::bit_cast<uint16_t>(hLogits[size_t(r) * V + i]);
+                    if ((raw & 0x7FFFu) >= 0x7F80u) ref_nf = 1;
+                    if ((raw & 0x7FFFu) > 0x7F80u) continue;
+                    const float fv = float(hLogits[size_t(r) * V + i]);
+                    if (ref_i1 < 0 || fv > ref_v1) {
+                        ref_v2 = ref_v1;
+                        ref_v1 = fv;
+                        ref_i1 = i;
+                    } else if (fv > ref_v2) {
+                        ref_v2 = fv;
+                    }
+                }
+                if (ref_i1 < 0) ref_i1 = 0;
+                if (got[r].index != ref_i1 || got[r].top1 != ref_v1 ||
+                    got[r].top2 != ref_v2 || got[r].nonfinite != ref_nf) {
+                    std::vector<int32_t> dbgSc(size_t(rows) * 320);
+                    ctx.copy_sync(dbgSc.data(), dScratch, dbgSc.size() * 4);
+                    const int32_t* rs = dbgSc.data() + size_t(r) * 320;
+                    std::fprintf(stderr,
+                        "  ArgmaxMargin FAIL (rows=%d,V=%d,r=%d): got=(%d,%.4f,%.4f,%d) ref=(%d,%.4f,%.4f,%d) sc[0]=(%d,%d,%d,%d) sc[1]=(%d,%d)\n",
+                        rows, V, r, got[r].index, got[r].top1, got[r].top2, got[r].nonfinite,
+                        ref_i1, ref_v1, ref_v2, ref_nf,
+                        rs[0], rs[64], rs[128], rs[192], rs[1], rs[65]);
+                    ++errs;
+                }
+            }
+            check_true(errs == 0, "append_argmax_margin_rows_bf16_l0 mismatch");
+        };
+        run_argmax_case(1, 248320, false);
+        run_argmax_case(2, 248320, false);
+        run_argmax_case(3, 248320, false);
+        run_argmax_case(4, 248320, true);
+        run_argmax_case(4, 31, false);
+        run_argmax_case(4, 33, true);
+        std::printf("  [PASS] 14c: Multi-Row Argmax+Margin (rows=1..4, V=248320/31/33, ties/NaN/Inf, 0 errors)\n");
+    }
+
+    // 14c. Monolithic L0 WaitOnEvents/HostSignal + Coherent Ordered Accumulate (3 epochs x 2 stages)
+    {
+        arena.rewind(0);
+        constexpr int topK = 4, H = 2048;
+        EventPool evPool(ctx, 6, true, false);
+        PinnedHostBuffer cpuValsBuf(ctx, size_t(topK) * H * sizeof(float));
+        PinnedHostBuffer r2rBuf(ctx, 16 * sizeof(int));
+        PinnedHostBuffer wBuf(ctx, 16 * sizeof(float));
+
+        auto* hCpuVals = cpuValsBuf.as<float>();
+        auto* hR2r = r2rBuf.as<int>();
+        auto* hW = wBuf.as<float>();
+
+        auto* dDown = static_cast<float*>(arena.allocate(size_t(topK) * H * sizeof(float)));
+        auto* dOut0 = static_cast<bf16*>(arena.allocate(H * sizeof(bf16)));
+        auto* dOut1 = static_cast<bf16*>(arena.allocate(H * sizeof(bf16)));
+        std::vector<float> hDown(size_t(topK) * H, 1.0f);
+        ctx.copy_sync(dDown, hDown.data(), hDown.size() * sizeof(float));
+
+        ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &cl), "mono cl create");
+        ze_event_handle_t evGpu0 = evPool.event(0), evCpu0 = evPool.event(1);
+        ze_event_handle_t evGpu1 = evPool.event(2), evCpu1 = evPool.event(3);
+        ze_event_handle_t evDone = evPool.event(4);
+        // Stage 0
+        ze_check(zeCommandListAppendBarrier(cl, evGpu0, 0, nullptr), "mono sig0");
+        ze_check(zeCommandListAppendWaitOnEvents(cl, 1, &evCpu0), "mono wait0");
+        detail::append_moe_ordered_accumulate_bf16_l0(
+            ctx, cl, dDown, hCpuVals, hR2r, hW, nullptr, nullptr, dOut0, topK, H);
+        ze_check(zeCommandListAppendBarrier(cl, evGpu1, 0, nullptr), "mono sig1");
+        // Stage 1 (reuses exact same hCpuVals/hR2r/hW addresses -> tests GPU L1/L2 uncached coherency!)
+        ze_check(zeCommandListAppendWaitOnEvents(cl, 1, &evCpu1), "mono wait1");
+        detail::append_moe_ordered_accumulate_bf16_l0(
+            ctx, cl, dDown, hCpuVals, hR2r, hW, nullptr, nullptr, dOut1, topK, H);
+        ze_check(zeCommandListAppendBarrier(cl, evDone, 0, nullptr), "mono done");
+        ze_check(zeCommandListClose(cl), "mono cl close");
+
+        for (uint32_t epoch = 1; epoch <= 3; ++epoch) {
+            evPool.reset_all();
+            ze_check(zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr), "mono exec");
+            for (int st = 0; st < 2; ++st) {
+                evPool.host_sync(static_cast<uint32_t>(st * 2));
+                const float cpu_val = float(epoch * 10 + st + 1);
+                for (int d = 0; d < H; ++d) hCpuVals[d] = cpu_val;
+                hR2r[0] = 0;  hR2r[1] = -1; hR2r[2] = -1; hR2r[3] = -1;
+                hW[0] = 0.5f; hW[1] = 0.25f; hW[2] = 0.125f; hW[3] = 0.125f;
+                std::atomic_thread_fence(std::memory_order_release);
+                _mm_sfence();
+                evPool.host_signal(static_cast<uint32_t>(st * 2 + 1));
+            }
+            evPool.host_sync(4);
+
+            std::vector<bf16> g0(H), g1(H);
+            ctx.copy_sync(g0.data(), dOut0, H * 2);
+            ctx.copy_sync(g1.data(), dOut1, H * 2);
+            const bf16 exp0(float(epoch * 10 + 1) * 0.5f + 1.0f * 0.5f);
+            const bf16 exp1(float(epoch * 10 + 2) * 0.5f + 1.0f * 0.5f);
+            int errs = 0;
+            for (int d = 0; d < H; ++d) {
+                if (g0[d] != exp0 || g1[d] != exp1) ++errs;
+            }
+            if (errs != 0) {
+                std::fprintf(stderr, "  Monolithic coherency FAIL epoch=%u: g0=%.3f(exp %.3f) g1=%.3f(exp %.3f) errs=%d\n",
+                             epoch, float(g0[0]), float(exp0), float(g1[0]), float(exp1), errs);
+            }
+            check_true(errs == 0, "monolithic L0 WaitOnEvents + coherent ordered accumulate mismatch");
+        }
+        ze_check(zeCommandListDestroy(cl), "mono cl destroy");
+        std::printf("  [PASS] 14c: Monolithic L0 WaitOnEvents/HostSignal + Coherent Ordered Accumulate (3 epochs x 2 stages, 0 errors)\n");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         bool do_bench = false;
@@ -3918,6 +4203,7 @@ int main(int argc, char** argv) {
             test_phase2_llm_ext_ops(ctx);
             test_wave1b_sampling_routed_qsa(ctx);
             test_sdpa_prefill_qsa_d256(ctx);
+            test_wave1_to_3_tg_ops(ctx);
         }
 
         if (do_bench_35b) {
