@@ -6381,7 +6381,7 @@ SYCL_ESIMD_FUNCTION inline void run_qsa_prepare_compress(
 
         for (int r = 0; r < rows; ++r) {
             const int step = ctrl[r].step;
-            const float angle = static_cast<float>(step) * freq;
+            const float angle = static_cast<float>(step + ctrl[r].reserved0) * freq;
             const float c = esimd::cos(angle);
             const float s = esimd::sin(angle);
             const bf16* row_in = in_qk_or_k + static_cast<size_t>(r) * 640u;
@@ -6459,7 +6459,8 @@ SYCL_ESIMD_FUNCTION inline void run_qsa_prepare_compress(
         const float n2 = (p2 * inv_rms) * kn2;
         const float n3 = (p3 * inv_rms) * kn3;
 
-        const float angle = static_cast<float>(4 * b) * freq;
+        // The caller enters only once the whole four-token block is in the text suffix.
+        const float angle = static_cast<float>(4 * b + ctrl[0].reserved0) * freq;
         const float c = esimd::cos(angle);
         const float s = esimd::sin(angle);
         bf16* c_dst = compressed_k + static_cast<size_t>(b) * 128u;

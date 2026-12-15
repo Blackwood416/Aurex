@@ -1530,7 +1530,8 @@ inline void run_decode_prepare_qgkv_ext(
     const int lid = static_cast<int>(it.get_local_id(0));
     const int half_rot = rotary_dim >> 1;
     const int active_pos = ctrl[row].step;
-    const float pos_f = static_cast<float>(active_pos);
+    // Only rotary coordinates shift after a vision prefix. KV slots use physical steps.
+    const float pos_f = static_cast<float>(active_pos + ctrl[row].reserved0);
     const float neg_log2_theta_inv_rot = -sycl::native::log2(theta) / static_cast<float>(rotary_dim);
     auto sg = it.get_sub_group();
 

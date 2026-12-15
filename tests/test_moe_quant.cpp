@@ -3207,7 +3207,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
         fill_bf16(hQn, 21002, 0.5f, 1.5f);
         fill_bf16(hKn, 21003, 0.5f, 1.5f);
 
-        auto run_qgkv_ext = [&](bool is_i8, bool streamed) {
+        auto run_qgkv_ext = [&](bool is_i8, bool streamed, int rope_delta = 0) {
             arena.rewind(0);
             auto* dQkv = static_cast<bf16*>(arena.allocate(hQkv.size() * 2));
             auto* dQn = static_cast<bf16*>(arena.allocate(D * 2));
@@ -3232,6 +3232,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             GraphControl hCtrl[2]{};
             hCtrl[0].step = start_pos;     hCtrl[0].seq_len = start_pos + 1;
             hCtrl[1].step = start_pos + 1; hCtrl[1].seq_len = start_pos + 2;
+            for (auto& row : hCtrl) row.reserved0 = rope_delta;
             ctx.copy_sync(dCtrl, hCtrl, sizeof(hCtrl));
 
             detail::KvStreamWriteDesc* dStream = nullptr;
@@ -3294,7 +3295,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
                     for (int d = 0; d < D; ++d) ref[d] = float(bf16(float(pin[d]) * inv * float(hQn[d])));
                     for (int d = 0; d < rot / 2; ++d) {
                         const float freq = 1.0f / std::pow(theta, (2.0f * d) / float(rot));
-                        const float ang = float(pos) * freq;
+                        const float ang = float(pos + rope_delta) * freq;
                         const float c = std::cos(ang), s = std::sin(ang);
                         const float r0 = ref[d], r1 = ref[d + rot / 2];
                         ref[d] = float(bf16(r0 * c - r1 * s));
@@ -3330,7 +3331,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
                         for (int d = 0; d < D; ++d) rk[d] = float(bf16(float(kin[d]) * inv * float(hKn[d])));
                         for (int d = 0; d < rot / 2; ++d) {
                             const float freq = 1.0f / std::pow(theta, (2.0f * d) / float(rot));
-                            const float ang = float(pos) * freq;
+                            const float ang = float(pos + rope_delta) * freq;
                             const float c = std::cos(ang), s = std::sin(ang);
                             const float r0 = rk[d], r1 = rk[d + rot / 2];
                             rk[d] = float(bf16(r0 * c - r1 * s));
@@ -3354,10 +3355,12 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
         run_qgkv_ext(false, true);
         run_qgkv_ext(true,  false);
         run_qgkv_ext(true,  true);
+        run_qgkv_ext(false, false, -7);
+        run_qgkv_ext(true,  true, -7);
         std::printf("  [PASS] decode_prepare_qgkv_partial_ext_ctrl_l0 (BF16/INT8 x Direct/Streamed, rows=2, 0 errors)\n");
 
         // 4b. append_qsa_prepare_q_compress_k_ctrl_l0 (crossing 4-token block boundary with tail_only=true, rows=2)
-        {
+        for (int rope_delta : {0, -5}) {
             arena.rewind(0);
             const int start_p = 11; // block 2 has tokens 8,9,10 already; rows=2 writes 11 (completes block 2!) and 12 (tail 0 of block 3)
             std::vector<bf16> hIdxQk(2 * 640), hQn128(128), hKn128(128), hIdxKInit(8 * 128);
@@ -3381,6 +3384,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             GraphControl hc[2]{};
             hc[0].step = start_p;     hc[0].seq_len = start_p + 1;
             hc[1].step = start_p + 1; hc[1].seq_len = start_p + 2;
+            for (auto& row : hc) row.reserved0 = rope_delta;
             ctx.copy_sync(dCtrl, hc, sizeof(hc));
             ctx.sync_compute();
 
@@ -3395,11 +3399,31 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             ctx.copy_sync(gotQOut.data(), dQOut, gotQOut.size() * 2);
 
             int errs = 0;
+            // The logical rotation changes for both rows across the block boundary.
+            for (int r = 0; r < 2; ++r) {
+                for (int h = 0; h < 4; ++h) {
+                    const auto* q = hIdxQk.data() + r * 640 + h * 128;
+                    float sum = 0.0f;
+                    for (int d = 0; d < 128; ++d) sum += float(q[d]) * float(q[d]);
+                    const float scale = 1.0f / std::sqrt(sum / 128.0f + eps);
+                    for (int d = 0; d < 128; ++d) {
+                        float ref = float(q[d]) * scale * float(hQn128[d]);
+                        if (d < 64) {
+                            const float angle = float(start_p + r + rope_delta) /
+                                std::pow(theta, float(d % 32) / 32.0f);
+                            const float pair = float(q[d ^ 32]) * scale * float(hQn128[d ^ 32]);
+                            ref = ref * std::cos(angle) + (d < 32 ? -pair : pair) * std::sin(angle);
+                        }
+                        const float got = float(gotQOut[r * 512 + h * 128 + d]);
+                        if (!std::isfinite(got) || std::abs(got - ref) > 0.02f + 0.02f * std::abs(ref)) ++errs;
+                    }
+                }
+            }
             // Verify tail compaction: token 12 (row 1 K) moved to indexer_k[0]
             for (int d = 0; d < 128; ++d) {
                 if (gotIdxK[d] != hIdxQk[640 + 512 + d]) ++errs;
             }
-            // Verify compressed block 2 = RoPE(RMSNorm(mean(init[0..2], row0_k)), pos=8)
+            // Verify compressed block 2 = RoPE(RMSNorm(mean(init[0..2], row0_k)), pos=8+delta)
             std::vector<float> pk(128);
             float ss = 0.0f;
             for (int d = 0; d < 128; ++d) {
@@ -3413,7 +3437,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             for (int d = 0; d < 128; ++d) nk[d] = (pk[d] * inv) * float(hKn128[d]);
             for (int d = 0; d < 32; ++d) {
                 const float freq = 1.0f / std::pow(theta, (2.0f * d) / 64.0f);
-                const float ang = 8.0f * freq;
+                const float ang = float(8 + rope_delta) * freq;
                 const float c = std::cos(ang), s = std::sin(ang);
                 const float v0 = nk[d], v1 = nk[d + 32];
                 nk[d] = float(bf16(v0 * c - v1 * s));
