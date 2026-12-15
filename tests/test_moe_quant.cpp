@@ -2875,8 +2875,11 @@ void test_pair_replay(Context& ctx) {
     std::vector<bf16> input(2 * H), got_h(N * I);
     std::vector<float> got_y(N * H);
     int runs = 0;
-    auto exercise = [&](int tokens, int top, bool request, bool duplicates) {
-        const bool pair = H == 2048 && I == 512 && request && tokens == 2 && top == K;
+    using Mode = detail::RoutedMoeMode;
+    auto exercise = [&](int tokens, int top, Mode request, bool duplicates) {
+        const bool supported = H == 2048 && I == 512 && tokens == 2 && top == K;
+        const bool pair = supported && request == Mode::Pair;
+        const bool cached = supported && request == Mode::TileCached;
         GraphBuilder gb(ctx, arena);
         gb.custom_l0_node({}, {}, [&](ze_command_list_handle_t cl, const auto&, const auto&) {
             auto gu = detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
@@ -2884,13 +2887,13 @@ void test_pair_replay(Context& ctx) {
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "pair replay barrier");
             auto dn = detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 ctx, cl, slots, map, ids, zeros, h, y, tokens, top, I, H, request);
-            check_true(gu == (pair ? "esimd_moe_n256_gu_pair" : "esimd_moe_n256_gu_routed") &&
-                       dn == (pair ? "esimd_moe_n256_down_pair" : "esimd_moe_n256_down_routed_f32"),
+            check_true(gu == (cached ? "esimd_moe_n256_gu_gc1" : pair ? "esimd_moe_n256_gu_pair" : "esimd_moe_n256_gu_routed") &&
+                       dn == (cached ? "esimd_moe_n256_down_gc1" : pair ? "esimd_moe_n256_down_pair" : "esimd_moe_n256_down_routed_f32"),
                        "routed projection dispatch");
         }, "paired projections");
         auto graph = gb.compile(false, false);
-        for (int pass = 0; pass < (pair ? 4 : 1); ++pass) {
-            for (int overlap = 0; overlap <= (tokens == 2 && top == K && request ? K : 0); ++overlap) {
+        for (int pass = 0; pass < ((pair || cached) ? 4 : 1); ++pass) {
+            for (int overlap = 0; overlap <= (tokens == 2 && top == K && request != Mode::Slot ? K : 0); ++overlap) {
                 std::iota(route.begin(), route.end(), 0);
                 std::iota(resident.begin(), resident.end(), 0);
                 std::shuffle(resident.begin(), resident.end(), rng);
@@ -2898,7 +2901,7 @@ void test_pair_replay(Context& ctx) {
                 if (pass) std::shuffle(route.begin() + K, route.end(), rng);
                 if (pass == 2) for (int& s : resident) if (rng() & 1) s = -1;
                 if (pass == 3) std::fill(resident.begin(), resident.end(), -1);
-                // Duplicates violate the pairing contract. Explicit per-slot mode
+                // Duplicates violate the pairing contract. Both per-slot modes
                 // must still compute each rank, including both duplicated rows.
                 if (duplicates) route[1] = route[K] = route[K + 1] = route[0];
                 for (auto& v : input) v = bf16(float(1 + rng() % 4));
@@ -2935,11 +2938,16 @@ void test_pair_replay(Context& ctx) {
             }
         }
     };
-    exercise(2, K, true, false);
+    for (auto mode : {Mode::Pair, Mode::TileCached}) {
+        exercise(2, K, mode, false);
+        if constexpr (H == 2048 && I == 512) {
+            exercise(1, K, mode, false);
+            exercise(2, 4, mode, false);
+        }
+    }
     if constexpr (H == 2048 && I == 512) {
-        exercise(1, K, true, false);
-        exercise(2, 4, true, false);
-        exercise(2, K, false, true);
+        exercise(2, K, Mode::Slot, true);
+        exercise(2, K, Mode::TileCached, true);
     }
     std::printf("  [PASS] %d graph replays: CPU Gate+Up/Down, H=%d I=%d\n", runs, H, I);
 }
@@ -4358,7 +4366,8 @@ void test_wave1_to_3_tg_ops(Context& ctx) {
 enum class PairOrder { Reverse, Same, Shuffled };
 
 template<class Bench>
-void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool reverse_pair, PairOrder order) {
+void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool reverse_pair, PairOrder order, bool gc1) {
+    using Mode = detail::RoutedMoeMode;
     // Routed MoE Nested256 (H=2048, I=512, numE=8 and 16)
     for (int numE : {8, 16}) {
         arena.rewind(0);
@@ -4455,20 +4464,21 @@ void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool re
                     if (j >= topK && hRids[j] < topK) ++shared;
                 }
                 for (int mode = 0; mode < (numE == 16 ? 2 : 1); ++mode) {
-                    const bool reuse = numE == 16 && mode == (reverse_pair ? 0 : 1);
-                    const int reads = hits - (reuse ? shared : 0);
+                    const bool candidate = numE == 16 && mode == (reverse_pair ? 0 : 1);
+                    const auto policy = !candidate ? Mode::Slot : gc1 ? Mode::TileCached : Mode::Pair;
+                    const int reads = hits - (policy == Mode::Pair ? shared : 0);
                     auto gu = [&](ze_command_list_handle_t cl, int c) {
                         detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
-                            ctx, cl, hSlots + c * numE, dMap, dRids, dQmap, dX, dH, numE / topK, topK, H, I, reuse);
+                            ctx, cl, hSlots + c * numE, dMap, dRids, dQmap, dX, dH, numE / topK, topK, H, I, policy);
                     };
                     auto dn = [&](ze_command_list_handle_t cl, int c) {
                         detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
-                            ctx, cl, hSlots + c * numE, dMap, dRids, dQmap, dH, dDn, numE / topK, topK, I, H, reuse);
+                            ctx, cl, hSlots + c * numE, dMap, dRids, dQmap, dH, dDn, numE / topK, topK, I, H, policy);
                     };
                     // Bytes are logical packed weights + codes, not DRAM counters.
                     auto measure = [&](const char* op, size_t bytes, auto record) {
                         std::snprintf(lbl, sizeof(lbl), "moe_%s_%s E=%d mix=%d p=%d hot=%d hits=%d",
-                                      op, reuse ? "pair" : "slot", numE, mixed, pairs, shared, hits);
+                                      op, !candidate ? "slot" : gc1 ? "gc1" : "pair", numE, mixed, pairs, shared, hits);
                         bench_l0(lbl, C, 32, double(reads) * bytes, 40, record);
                     };
                     measure("gu", gu_wb + gu_cb, gu);
@@ -4488,9 +4498,10 @@ int main(int argc, char** argv) {
     try {
         bool do_bench = false;
         PairOrder order = PairOrder::Reverse;
-        bool do_bench_35b = false, pair_only = false, reverse_pair = false;
+        bool do_bench_35b = false, pair_only = false, reverse_pair = false, gc1 = false;
         for (int i = 1; i < argc; ++i) {
             if (std::string(argv[i]) == "--bench") do_bench = true;
+            if (std::string(argv[i]) == "--bench-gc1") gc1 = pair_only = do_bench_35b = true;
             if (std::string(argv[i]) == "--bench-pair") pair_only = do_bench_35b = true;
             if (std::string(argv[i]) == "--same-rank") order = PairOrder::Same;
             if (std::string(argv[i]) == "--shuffle-ranks") order = PairOrder::Shuffled;
@@ -4528,7 +4539,7 @@ int main(int argc, char** argv) {
             std::printf("\n=== Qwen4-35B-A3B Native L0 Kernel Microbench ===\n");
             std::printf("MoE rank order=%s, first mode=%s\n",
                         order == PairOrder::Same ? "same" : order == PairOrder::Shuffled ? "shuffled" : "reverse",
-                        reverse_pair ? "pair" : "slot");
+                        reverse_pair ? (gc1 ? "gc1" : "pair") : "slot");
             DeviceArena arena(ctx, 160 * 1024 * 1024);
 
             auto bench_l0 = [&](const char* name, int copies, int repeats_per_run, double bytes_per_call,
@@ -4563,7 +4574,7 @@ int main(int argc, char** argv) {
             };
 
             if (pair_only) {
-                bench_routed_moe(ctx, arena, bench_l0, reverse_pair, order);
+                bench_routed_moe(ctx, arena, bench_l0, reverse_pair, order, gc1);
                 return 0;
             }
 
@@ -4758,7 +4769,7 @@ int main(int argc, char** argv) {
                 });
             }
 
-            bench_routed_moe(ctx, arena, bench_l0, reverse_pair, order);
+            bench_routed_moe(ctx, arena, bench_l0, reverse_pair, order, gc1);
 
             // 6. ESIMD GQA-Fused QSA SDPA (H=16, KV=2, D=256: BF16 S=256 & INT8 Sparse S=2051)
             {

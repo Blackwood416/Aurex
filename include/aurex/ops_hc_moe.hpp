@@ -596,9 +596,27 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
     const bf16* h, float* down_acc, int num_experts, int top_k,
     int intermediate, int hidden);
 
-// Both routed projections accept reuse_pair only for two distinct-id Top-8
-// rows (H=2048, I=512). Other shapes retain per-slot execution. Each rank
-// keeps its own input and output, including untouched nonresident slots.
+// Two Top-8 rows at H=2048, I=512 support two optional weight reuse modes.
+// Pair requires distinct IDs within each row. TileCached (G-C1) interleaves
+// output tiles and caches packed weights, without matching or merging ranks.
+// Other shapes fall back to Slot. Nonresident outputs remain untouched.
+enum class RoutedMoeMode { Slot, Pair, TileCached };
+
+std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const float* nested_qmap,
+    const bf16* x, bf16* h, int num_tokens, int top_k,
+    int hidden, int intermediate, RoutedMoeMode mode);
+
+std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const float* nested_qmap,
+    const bf16* h, float* down_acc, int num_tokens, int top_k,
+    int intermediate, int hidden, RoutedMoeMode mode);
+
+// Preserve the original ABI and default dispatch (false = Slot, true = Pair).
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,

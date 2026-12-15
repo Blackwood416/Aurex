@@ -53,6 +53,29 @@ add_subdirectory(path/to/Aurex aurex_build)
 target_link_libraries(your_target PRIVATE Aurex::aurex)
 ```
 
+### Two-token routed NF4 projections
+
+The Level Zero Nested256 Gate+Up+SwiGLU and Down append functions in
+[ops_hc_moe.hpp](include/aurex/ops_hc_moe.hpp) accept an optional final argument
+of type `aurex::detail::RoutedMoeMode`. Use the same mode for both projections.
+
+- `Slot` (B0, default) processes each routed rank independently.
+- `Pair` (B1) explicitly shares weight loads for matching experts. Each Top-8 row must contain distinct IDs.
+- `TileCached` (G-C1) visits the same output tile across 16 slots and requests L2 caching for packed weights. It keeps per-rank arithmetic and requires no matching pass. Cache hits depend on hardware scheduling and routing.
+
+Both optimizations fall back to `Slot` unless T=2, Top-8, H=2048 and I=512.
+Existing boolean callers keep `false` for `Slot` and `true` for `Pair`.
+
+Run the synthetic B0/G-C1 comparison in both orders. Add `--same-rank` or
+`--shuffle-ranks` to vary the rank layout. Compare the `moe_chain_*` times
+at matching `mix`, `p` (total matches) and `hot` (resident matches). The
+reported bandwidth uses logical weight bytes and does not measure DRAM traffic.
+
+```powershell
+python ops/gpu_lease.py --oneapi -- build\test_moe_quant.exe --bench-gc1
+python ops/gpu_lease.py --oneapi -- build\test_moe_quant.exe --bench-gc1 --reverse-pair
+```
+
 ## Verified GPU Results (Intel Arc A770, Windows 11 25H2, oneAPI 2026.2, Level Zero SDK 1.33.1)
 
 > **Validated Environment**: Windows 11 25H2 + Intel Arc A770 (`Xe-HPG / DG2`, 512 EUs / 32 Xe-cores, Driver `32.0.101.9150`), Intel oneAPI `2026.2.0`, Intel oneDNN `3.13.2`. Linux and newer Xe2/Xe3 architectures are currently unverified.
