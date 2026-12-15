@@ -5316,11 +5316,12 @@ void gemm_w8a16_bf16(Context& ctx,
     const bool has_zp = (is_u8 && zero_points && zero_points->valid());
     const bool zp_is_u8 = (has_zp && zero_points->dtype == DType::U8);
 
-    // For large M (prefill) and compact weights (<= 16 MB in BF16, e.g. HC [256, 8192] = 4 MB),
-    // dequantizing W_q once into scratch (~9 us) and running full-speed BF16 XMX GEMM avoids
-    // 60x redundant per-M-tile inner-loop int8 dequantization and yields 3-4x higher TFLOPs!
+    // For prefill / multi-row M and compact weights (<= 16 MB in BF16, e.g. HC [256, 8192] = 4 MB),
+    // dequantizing W_q once into scratch (~10 us) and running full-speed BF16 XMX GEMM avoids
+    // both redundant inner-loop int8 dequantization (large M) and the slow tiled fallback
+    // for small unaligned M (5..255, e.g. multi-turn prefix-cache suffix prefill).
     const size_t w_bf16_bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(bf16);
-    if (M >= 256 && group_size == 64 && (K & 63) == 0 && !has_zp &&
+    if ((M >= 256 || (M >= 5 && (N & 63) == 0)) && group_size == 64 && (K & 63) == 0 && !has_zp &&
         !(bias && bias->valid()) && C.dtype == DType::BF16 &&
         w_bf16_bytes > 0 && w_bf16_bytes <= 16ull * 1024ull * 1024ull) {
         bf16* w_bf16 = static_cast<bf16*>(ctx.scratch_buffer(w_bf16_bytes));
