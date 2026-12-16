@@ -2879,7 +2879,6 @@ void test_pair_replay(Context& ctx) {
     auto exercise = [&](int tokens, int top, Mode request, bool duplicates) {
         const bool supported = H == 2048 && I == 512 && tokens == 2 && top == K;
         const bool pair = supported && request == Mode::Pair;
-        const bool gc1 = supported && request == Mode::TileCached;
         const bool gc2 = supported && request == Mode::TileCachedL1L2;
         GraphBuilder gb(ctx, arena);
         gb.custom_l0_node({}, {}, [&](ze_command_list_handle_t cl, const auto&, const auto&) {
@@ -2888,14 +2887,14 @@ void test_pair_replay(Context& ctx) {
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "pair replay barrier");
             auto dn = detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 ctx, cl, slots, map, ids, zeros, h, y, tokens, top, I, H, request);
-            check_true(gu == (gc2 ? "esimd_moe_n256_gu_gc2_77" : gc1 ? "esimd_moe_n256_gu_gc1" :
+            check_true(gu == (gc2 ? "esimd_moe_n256_gu_gc2_77" :
                               pair ? "esimd_moe_n256_gu_pair" : "esimd_moe_n256_gu_routed") &&
-                       dn == (gc2 ? "esimd_moe_n256_down_gc2_77" : gc1 ? "esimd_moe_n256_down_gc1" :
+                       dn == (gc2 ? "esimd_moe_n256_down_gc2_77" :
                               pair ? "esimd_moe_n256_down_pair" : "esimd_moe_n256_down_routed_f32"),
                        "routed projection dispatch");
         }, "paired projections");
         auto graph = gb.compile(false, false);
-        for (int pass = 0; pass < ((pair || gc1 || gc2) ? 4 : 1); ++pass) {
+        for (int pass = 0; pass < ((pair || gc2) ? 4 : 1); ++pass) {
             for (int overlap = 0; overlap <= (tokens == 2 && top == K && request != Mode::Slot ? K : 0); ++overlap) {
                 std::iota(route.begin(), route.end(), 0);
                 std::iota(resident.begin(), resident.end(), 0);
@@ -2941,7 +2940,7 @@ void test_pair_replay(Context& ctx) {
             }
         }
     };
-    for (auto mode : {Mode::Pair, Mode::TileCached, Mode::TileCachedL1L2}) {
+    for (auto mode : {Mode::Pair, Mode::TileCachedL1L2}) {
         exercise(2, K, mode, false);
         if constexpr (H == 2048 && I == 512) {
             exercise(1, K, mode, false);
@@ -2950,7 +2949,6 @@ void test_pair_replay(Context& ctx) {
     }
     if constexpr (H == 2048 && I == 512) {
         exercise(2, K, Mode::Slot, true);
-        exercise(2, K, Mode::TileCached, true);
         exercise(2, K, Mode::TileCachedL1L2, true);
     }
     std::printf("  [PASS] %d graph replays: CPU Gate+Up/Down, H=%d I=%d\n", runs, H, I);
@@ -4373,7 +4371,6 @@ const char* routed_mode_name(detail::RoutedMoeMode mode) {
     using Mode = detail::RoutedMoeMode;
     switch (mode) {
     case Mode::TileCachedL1L2: return "gc2_77";
-    case Mode::TileCached: return "gc1";
     case Mode::Pair: return "pair";
     default: return "slot";
     }
@@ -4517,10 +4514,10 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--bench") do_bench = true;
-            if (arg == "--bench-gc1" || arg == "--bench-gc2-77" || arg == "--bench-pair") {
+            if (arg == "--bench-gc2-77" || arg == "--bench-pair") {
                 pair_only = do_bench_35b = true;
                 candidate_mode = arg == "--bench-gc2-77" ? detail::RoutedMoeMode::TileCachedL1L2 :
-                                 arg == "--bench-gc1" ? detail::RoutedMoeMode::TileCached : detail::RoutedMoeMode::Pair;
+                                 detail::RoutedMoeMode::Pair;
             }
             if (arg == "--same-rank") order = PairOrder::Same;
             if (arg == "--shuffle-ranks") order = PairOrder::Shuffled;

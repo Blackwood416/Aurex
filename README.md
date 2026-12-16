@@ -61,13 +61,12 @@ of type `aurex::detail::RoutedMoeMode`. Use the same mode for both projections.
 
 - `Slot` (B0, default) processes each routed rank independently.
 - `Pair` (B1) explicitly shares weight loads for matching experts. Each Top-8 row must contain distinct IDs.
-- `TileCached` (G-C1) visits the same output tile across 16 slots and requests L2 caching for packed weights. It keeps per-rank arithmetic and requires no matching pass. Cache hits depend on hardware scheduling and routing.
-- `TileCachedL1L2` (G-C2-77) uses the G-C1 tile order and requests L1 and L2 caching (`ca.ca`) for packed Gate+Up and Down weights. It needs no routing metadata beyond the original slots and IDs.
+- `TileCachedL1L2` (G-C2-77) visits the same output tile across 16 slots and requests L1 and L2 caching (`ca.ca`) for packed Gate+Up and Down weights. It keeps per-rank arithmetic without a matching pass. Cache hits depend on hardware scheduling and routing.
 
 All optimizations fall back to `Slot` unless T=2, Top-8, H=2048 and I=512.
 Existing boolean callers keep `false` for `Slot` and `true` for `Pair`.
 
-Run the synthetic B0/G-C2-77 comparison in both orders. Substitute `--bench-gc1` for G-C1. Add `--same-rank` or
+Run the synthetic B0/G-C2-77 comparison in both orders. Add `--same-rank` or
 `--shuffle-ranks` to vary the rank layout. Compare the `moe_chain_*` times
 at matching `mix`, `p` (total matches) and `hot` (resident matches). The
 reported bandwidth uses logical weight bytes and does not measure DRAM traffic.
