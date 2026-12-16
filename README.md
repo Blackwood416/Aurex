@@ -60,18 +60,23 @@ The Level Zero Nested256 Gate+Up+SwiGLU and Down append functions in
 of type `aurex::detail::RoutedMoeMode`. Use the same mode for both projections.
 
 - `Slot` (B0, default) processes each routed rank independently.
-- `Pair` (B1) explicitly shares weight loads for matching experts. Each Top-8 row must contain distinct IDs.
+- `Pair` (B1) explicitly shares weight loads for matching experts. Each Top-8 row must contain distinct IDs. Duplicates within a row can leave outputs unwritten or cause concurrent writes. If uniqueness is uncertain, use `Slot` or `TileCachedL1L2`.
 - `TileCachedL1L2` (G-C2-77) visits the same output tile across 16 slots and requests L1 and L2 caching (`ca.ca`) for packed Gate+Up and Down weights. It keeps per-rank arithmetic without a matching pass. Cache hits depend on hardware scheduling and routing.
 
-All optimizations fall back to `Slot` unless T=2, Top-8, H=2048 and I=512.
+The optimized modes require T=2, Top-8, H=2048 and I=512. Other valid shapes
+fall back to `Slot`. The original dimension and alignment requirements still apply.
+Invalid mode values raise `AurexException` before shape fallback.
 Omit the mode to keep the default `Slot` behavior. Replace earlier experimental
 `true` arguments with `RoutedMoeMode::Pair` and `false` with `RoutedMoeMode::Slot`.
 The C++ signatures changed. Rebuild and relink callers against the updated headers.
 
-Run the synthetic B0/G-C2-77 comparison in both orders. Add `--same-rank` or
+Choose one comparison per run, `--bench-pair` or `--bench-gc2-77`. Add at most one of `--same-rank` or
 `--shuffle-ranks` to vary the rank layout. Compare the `moe_chain_*` times
 at matching `mix`, `p` (total matches) and `hot` (resident matches). The
 reported bandwidth uses logical weight bytes and does not measure DRAM traffic.
+For two-token MoE calls, `us/call` measures one invocation. The 40-layer estimate
+is shown as `ms/window` and divided by two for `ms/input-token`. Neither figure
+accounts for draft acceptance or measures time per generated token.
 
 ```powershell
 python ops/gpu_lease.py --oneapi -- build\test_moe_quant.exe --bench-gc2-77

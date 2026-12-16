@@ -599,10 +599,13 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
 // Omitting mode keeps Slot dispatch at source level. The C++ signatures
 // changed, so rebuild callers against this header.
 // Two Top-8 rows at H=2048, I=512 support optional weight reuse modes.
-// Pair requires distinct IDs within each row. TileCachedL1L2 interleaves
-// output tiles across slots and requests L1 and L2 caching for both
-// projections without matching or merging ranks.
-// Other shapes fall back to Slot. Nonresident outputs remain untouched.
+// Pair requires distinct IDs within each row. Duplicates can leave ranks
+// unwritten or cause concurrent writes. Use Slot or TileCachedL1L2 if IDs may repeat.
+// TileCachedL1L2 interleaves tiles across slots and requests L1/L2 caching.
+// Other valid shapes fall back to Slot. Callers must still satisfy the original
+// alignment and dimension requirements (Gate+Up: H divisible by 256, I by 32,
+// Down: H and I divisible by 128). Nonresident outputs remain untouched.
+// Invalid mode values throw AurexException even for fallback shapes.
 enum class RoutedMoeMode { Slot = 0, Pair = 1, TileCachedL1L2 = 2 };
 
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(

@@ -1309,6 +1309,8 @@ void test_hc_w8a16_ple_nf4_quant(Context& ctx) {
         std::vector<int> gpuIds(2 * topK);
         ctx.copy_sync(gpuIds.data(), mirror, gpuIds.size() * sizeof(int));
         check_true(gpuIds == outIdsL, "topk256 device mirror");
+        for (int k = 0; k < topK; ++k)
+            check_true(gpuIds[topK + k] == k, "Pair requires unique IDs even on a fully tied row");
         ctx.copy_sync(outWE.data(), dWE, 2 * topK * 4);
         ctx.copy_sync(outWL.data(), dWL, 2 * topK * 4);
 
@@ -2968,6 +2970,28 @@ void test_pair_replay(Context& ctx) {
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "default projection barrier");
             auto dn = detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 ctx, cl, slots, map, ids, zeros, h, y, 2, K, I, H);
+            // Invalid modes must fail before either optimized dispatch or shape fallback.
+            auto expect_invalid = [](auto append) {
+                try {
+                    append();
+                } catch (const AurexException& e) {
+                    check_true(std::string(e.what()).find("Invalid RoutedMoeMode") != std::string::npos,
+                               "unexpected projection error");
+                    return;
+                }
+                check_true(false, "invalid routed mode was accepted");
+            };
+            for (int tokens : {1, 2}) {
+                const auto invalid = static_cast<Mode>(99);
+                expect_invalid([&] {
+                    detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+                        ctx, cl, slots, map, ids, zeros, x, h, tokens, K, H, I, invalid);
+                });
+                expect_invalid([&] {
+                    detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                        ctx, cl, slots, map, ids, zeros, h, y, tokens, K, I, H, invalid);
+                });
+            }
             check_true(gu == "esimd_moe_n256_gu_routed" && dn == "esimd_moe_n256_down_routed_f32",
                        "omitting the mode must select Slot");
             return dn;
@@ -4459,17 +4483,18 @@ void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool re
         ctx.copy_sync(dX, input.data(), input.size() * sizeof(bf16));
         ctx.copy_sync(dQmap, qmap.data(), qmap.size() * sizeof(float));
         ctx.copy_sync(dNabs, absmax.data(), absmax.size() * sizeof(float));
+        const int tokens_per_call = numE / topK;
         char lbl[64];
         std::snprintf(lbl, sizeof(lbl), "moe_n256_gu (E=%d,H=2048,I=512)", numE);
         bench_l0(lbl, C, 32, double(numE) * (gu_wb + gu_cb), 40, [&](ze_command_list_handle_t cl, int c) {
             detail::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
                 ctx, cl, hSlots + c * numE, nullptr, numE > 8 ? hToks : nullptr, dQmap, dX, dH, numE, H, I);
-        });
+        }, tokens_per_call);
         std::snprintf(lbl, sizeof(lbl), "moe_n256_dn (E=%d,I=512,H=2048)", numE);
         bench_l0(lbl, C, 32, double(numE) * (dn_wb + dn_cb), 40, [&](ze_command_list_handle_t cl, int c) {
             detail::append_moe_nf4_nested256_down_to_rank_f32_l0(
                 ctx, cl, hSlots + c * numE, nullptr, hRanks, numE > 8 ? hToks : nullptr, dQmap, dH, dDn, numE, topK, I, H);
-        });
+        }, tokens_per_call);
 
         // Also benchmark the routed variants (used in Aila L0 decode!)
         auto* dMap = static_cast<int*>(arena.allocate(256 * 4));
@@ -4516,7 +4541,7 @@ void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool re
                     auto measure = [&](const char* op, size_t bytes, auto record) {
                         std::snprintf(lbl, sizeof(lbl), "moe_%s_%s E=%d mix=%d p=%d hot=%d hits=%d",
                                       op, routed_mode_name(policy), numE, mixed, pairs, shared, hits);
-                        bench_l0(lbl, C, 32, double(reads) * bytes, 40, record);
+                        bench_l0(lbl, C, 32, double(reads) * bytes, 40, record, tokens_per_call);
                     };
                     measure("gu", gu_wb + gu_cb, gu);
                     measure("dn", dn_wb + dn_cb, dn);
@@ -4541,12 +4566,19 @@ int main(int argc, char** argv) {
             const std::string arg(argv[i]);
             if (arg == "--bench") do_bench = true;
             if (arg == "--bench-gc2-77" || arg == "--bench-pair") {
+                const auto requested = arg == "--bench-gc2-77" ? detail::RoutedMoeMode::TileCachedL1L2
+                                                               : detail::RoutedMoeMode::Pair;
+                if (pair_only && requested != candidate_mode)
+                    throw AurexException("--bench-pair and --bench-gc2-77 are mutually exclusive");
                 pair_only = do_bench_35b = true;
-                candidate_mode = arg == "--bench-gc2-77" ? detail::RoutedMoeMode::TileCachedL1L2 :
-                                 detail::RoutedMoeMode::Pair;
+                candidate_mode = requested;
             }
-            if (arg == "--same-rank") order = PairOrder::Same;
-            if (arg == "--shuffle-ranks") order = PairOrder::Shuffled;
+            if (arg == "--same-rank" || arg == "--shuffle-ranks") {
+                const auto requested = arg == "--same-rank" ? PairOrder::Same : PairOrder::Shuffled;
+                if (order != PairOrder::Reverse && order != requested)
+                    throw AurexException("--same-rank and --shuffle-ranks are mutually exclusive");
+                order = requested;
+            }
             if (arg == "--reverse-pair") reverse_pair = true;
             if (arg == "--bench-35b") do_bench_35b = true;
         }
@@ -4585,7 +4617,7 @@ int main(int argc, char** argv) {
             DeviceArena arena(ctx, 160 * 1024 * 1024);
 
             auto bench_l0 = [&](const char* name, int copies, int repeats_per_run, double bytes_per_call,
-                                int calls_per_tok, auto record_one) {
+                                int calls_per_window, auto record_one, int tokens_per_call = 1) {
                 ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
                 ze_command_list_handle_t cl = nullptr;
                 ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &cl), "cl create");
@@ -4610,9 +4642,14 @@ int main(int argc, char** argv) {
                 const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() /
                                   static_cast<double>(kRuns * repeats_per_run);
                 const double gbps = (bytes_per_call > 0.0) ? (bytes_per_call / 1e3) / us : 0.0;
-                const double tok_ms = us * calls_per_tok / 1000.0;
-                std::printf("  %-36s | %6.2f us | %6.1f GB/s | x%-2d = %5.3f ms/tok\n",
-                            name, us, gbps, calls_per_tok, tok_ms);
+                const double ms = us * calls_per_window / 1000.0;
+                if (tokens_per_call > 1) {
+                    std::printf("  %-36s | %6.2f us/call | %6.1f GB/s | x%-2d = %5.3f ms/window | %5.3f ms/input-token\n",
+                                name, us, gbps, calls_per_window, ms, ms / tokens_per_call);
+                } else {
+                    std::printf("  %-36s | %6.2f us | %6.1f GB/s | x%-2d = %5.3f ms/tok\n",
+                                name, us, gbps, calls_per_window, ms);
+                }
             };
 
             if (pair_only) {

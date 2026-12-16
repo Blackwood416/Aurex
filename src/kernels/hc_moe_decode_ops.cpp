@@ -6222,6 +6222,8 @@ std::string append_copy_row_by_ctrl_bf16_l0(
 }
 
 static RoutedMoeMode routed_moe_mode(RoutedMoeMode mode, int tokens, int top_k, int hidden, int intermediate) {
+    if (mode != RoutedMoeMode::Slot && mode != RoutedMoeMode::Pair && mode != RoutedMoeMode::TileCachedL1L2)
+        throw AurexException("Invalid RoutedMoeMode");
     return tokens == 2 && top_k == 8 && hidden == 2048 && intermediate == 512
         ? mode : RoutedMoeMode::Slot;
 }
@@ -6241,14 +6243,20 @@ template<template<RoutedMoeMode> class Kernel>
 static ze_kernel_handle_t select_routed_kernel(
     Context& ctx, RoutedMoeMode mode, std::string& key,
     const char* slot, const char* pair, const char* gc2_77) {
+    // Both launchers derive their grid and group size from the Slot specialization.
+    constexpr int wg = Kernel<RoutedMoeMode::Slot>::kWg;
+    static_assert(Kernel<RoutedMoeMode::Pair>::kWg == wg);
+    static_assert(Kernel<RoutedMoeMode::TileCachedL1L2>::kWg == wg);
+    static_assert(wg == 32, "The 16 x 16 tile transpose requires 32 threads per group");
     switch (mode) {
     case RoutedMoeMode::TileCachedL1L2:
         return load_routed_kernel<Kernel<RoutedMoeMode::TileCachedL1L2>>(ctx, key = gc2_77);
     case RoutedMoeMode::Pair:
         return load_routed_kernel<Kernel<RoutedMoeMode::Pair>>(ctx, key = pair);
-    default:
+    case RoutedMoeMode::Slot:
         return load_routed_kernel<Kernel<RoutedMoeMode::Slot>>(ctx, key = slot);
     }
+    throw AurexException("Invalid RoutedMoeMode");
 }
 
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
