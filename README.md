@@ -22,6 +22,7 @@ Designed as the hardware body to pair with the **Aila** inference engine — rep
    - **`bf16` Prefill SDPA**: two-sided safe Online-Softmax FlashAttention with GQA and Causal early exit.
    - **`bf16` RMSNorm / FusedAddRMSNorm** (auto-fused in `GraphBuilder`), **RoPE** (full & partial rotary, Aila half-rotation), **BF16 GEMV** (`[M, K]` row-major, `rows=1..4` weight reuse), and **NF4 / INT4Sym GEMV** (Aila `Bnb4BitLinear` nibble & LUT exact match).
    - **Qwen3 / Qwen3.5 Hybrid Decode Ops (`hybrid_decode_ops.cpp`)**: fused `decode_prepare_qkv_bf16`, `decode_prepare_qgkv_partial_bf16`, `sigmoid_mul_bf16`, `gdn_decode_step_bf16` (Gated DeltaNet recurrent step), `copy_embedding_row_bf16`, and `argmax_bf16` — all supporting indirect `GraphControl` dynamic replay inside Tier-1 Regular Command Lists.
+   - **Qwen4Exp / Hyper-Connection MoE & LLM Extension Ops (`hc_moe_decode_ops.cpp`, `llm_ext_ops.cpp`, `quant_nf4_gemm.cpp`)**: native L0/ESIMD Nested-256 NF4 Grouped MoE decode & prefill GEMM, Hyper-Connection residual mixing, QSA sparse attention / GDN recurrent decode, batched embedding/SwiGLU/multimodal building blocks (`include/aurex/ops_hc_moe.hpp`, `include/aurex/ops_llm_ext.hpp`).
 4. **Tier-3 Generic Domain-I DAG Fusion Compiler (`aurex::Tier3FusionCompiler`, `tier3_fusion.cpp`)**:
    - Automatically clusters arbitrary contiguous Domain-I pointwise / 1D-broadcast / trailing row-reduction (`RMSNorm`, `Softmax`) subgraphs into a single coalesced OpenCL-C kernel during `GraphBuilder::compile()`.
    - In-process `ocloc64.dll` (`oclocInvoke -spv_only -device dg2`, with `ocloc.exe` fallback) $\rightarrow$ `zeModuleCreate(ZE_MODULE_FORMAT_IL_SPIRV)` $\rightarrow$ `zeModuleGetNativeBinary` persisted to SHA-256 disk cache (`.zebin`) for zero-JIT `ZE_MODULE_FORMAT_NATIVE` reload, directly injected into Tier-1 Regular Command Lists.
@@ -55,7 +56,7 @@ target_link_libraries(your_target PRIVATE Aurex::aurex)
 
 ## Verified GPU Results (Intel Arc A770, Windows 11 25H2, oneAPI 2026.2, Level Zero SDK 1.33.1)
 
-> **Validated Environment**: Windows 11 25H2 + Intel Arc A770 (`Xe-HPG / DG2`, 512 EUs / 32 Xe-cores, Driver `32.0.101.9150`), Intel oneAPI `2026.2.0`, Intel oneDNN `3.13.2`. Linux and newer Xe2/Xe3 architectures are currently unverified.
+> **Validated Environment**: Windows 11 25H2 + Intel Arc A770 (`Xe-HPG / DG2`, 512 EUs / 32 Xe-cores, Driver `32.0.101.9150`), Intel oneAPI `2026.2.0`, Intel oneDNN `3.13.2`. Linux x64 (Arc A770 / DG2) builds and passes integration tests through Aila; standalone oneDNN benchmark sweeps are validated on Windows 11, while newer Xe2/Xe3 architectures remain unverified.
 
 - **Unit Test Suites (8/8 executables PASS, 0 errors, `0 B` spill/private across 231 `[KernelDiag]` records)**:
   - `test_aurex_mvp` · `test_aurex_v02` (13 test groups incl. fusion dependency safety, Tier-3 SSA conflict guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI capture/replay, async/scratch lifetime & API boundary guards) · `test_gemm_ext` · `test_norm_tensor` (98 cases) · `test_conv_pool` · `test_fp16` · `test_moe_quant` · `test_tier3_eltwise` (incl. Tier-3 v2 Prologue→Reduction→Epilogue, 3D flatten, Cast fusion, non-adjacent DAG clustering, and 8192-wide SLM staging).
@@ -100,4 +101,12 @@ Use `--filter <substring>` (case-sensitive substring match) to run a single case
 
 ## Aila Integration Status (v0.3 / Direction D — Completed)
 
-- `Aurex::aurex` is integrated into **Aila** via CMake (`add_subdirectory`), powering BF16/NF4 GEMM/GEMV, SDPA, Norm/RoPE, Qwen3.5 Hybrid decode ops (`hybrid_decode_ops.cpp`), and zero-rebuild Level Zero Regular Command List Decode Graphs (`ExecutableGraph` + `GraphControl`) across unified `Qwen3Backend` and `Qwen35HybridBackend` (with zero oneDNN fallback on the primary decode/prefill paths).
+- `Aurex::aurex` is integrated into **Aila** via CMake (`add_subdirectory`), powering BF16/NF4 GEMM/GEMV, SDPA, Norm/RoPE, Qwen3.5 Hybrid decode ops (`hybrid_decode_ops.cpp`), Qwen4Exp Hyper-Connection / Nested-256 NF4 MoE / QSA ops (`hc_moe_decode_ops.cpp`, `quant_nf4_gemm.cpp`), reusable LLM/Vision ops (`llm_ext_ops.cpp`), and zero-rebuild Level Zero Regular Command List Decode Graphs (`ExecutableGraph` + `GraphControl`) across `Qwen3Backend`, `Qwen35HybridBackend`, and `Qwen4ExpBnb4Backend` (with zero oneDNN fallback on the primary decode/prefill paths).
+
+### Runtime Environment Variables
+
+| Variable | Description |
+| :--- | :--- |
+| `AUREX_DEVICE_INDEX` | Explicit Level Zero GPU index override (`0, 1, ...`) |
+| `AUREX_CACHE_DIR` | Override directory for Tier-3 `.zebin` SHA-256 disk cache |
+| `AUREX_DUMP_ISA_DIR` | Dump per-kernel native `.zebin` binaries during `dump_kernel_diagnostics()` |

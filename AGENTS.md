@@ -54,7 +54,7 @@ python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all --filte
 | `src/runtime/graph.cpp` | `GraphBuilder` (Passes 1–4: Epilogue/SwiGLU -> Domain-I Add+RMSNorm -> Tier-3 DAG -> Liveness Arena -> L0 Regular Command List emission) & `ExecutableGraph` |
 | `src/runtime/tier3_fusion.cpp` | `Tier3FusionCompiler`: OpenCL-C codegen -> in-process `ocloc64.dll` (or `ocloc.exe` fallback) -> `zeModuleCreate` -> SHA-256 `.zebin` disk cache |
 | `src/internal/kernel_registry.hpp` | `KernelRegistry`: extracts and caches native `ze_kernel_handle_t`, verifies `numKernelArgs`, prints `[KernelDiag]` spill/private/SLM stats, optional `.zebin` dump |
-| `src/kernels/` | Domain-II ESIMD XMX GEMMs (`gemm_bf16*.cpp`, `gemm_ext_bf16.cpp`, `gemm_int8.cpp`, `quant_int4_nf4.cpp`), Domain-I / SDPA / Hybrid decode (`sdpa_bf16.cpp`, `domain1*.cpp`, `hybrid_decode_ops.cpp`, `norm_tensor_ops.cpp`, `conv_pool_ops.cpp`, `ops_fp16.cpp`, `moe_quant_ops.cpp`, `eltwise_ext_ops.cpp`) |
+| `src/kernels/` | Domain-II ESIMD XMX GEMMs (`gemm_bf16*.cpp`, `gemm_ext_bf16.cpp`, `gemm_int8.cpp`, `quant_int4_nf4.cpp`, `quant_nf4_gemm.cpp`), Domain-I / SDPA / Hybrid / MoE / LLM ext (`sdpa_bf16.cpp`, `domain1*.cpp`, `hybrid_decode_ops.cpp`, `hc_moe_decode_ops.cpp`, `llm_ext_ops.cpp`, `norm_tensor_ops.cpp`, `conv_pool_ops.cpp`, `ops_fp16.cpp`, `moe_quant_ops.cpp`, `eltwise_ext_ops.cpp`) |
 | `tests/` & `bench/` | 8 GPU unit test binaries, 2 standalone benchmarks, 7 `*_vs_onednn` audited suites, `bench/viz/` charts & JSON |
 
 ---
@@ -97,6 +97,6 @@ Follow these non-negotiable constraints when writing or modifying kernels and ru
 
 ## 4. Aila Integration & Commit Hygiene
 
-- **Cross-Repo Contract**: Aila links `Aurex::aurex` via `add_subdirectory` (`AILA_AUREX_DIR`, default `../Aurex`) and calls Aurex for BF16/NF4 GEMM/GEMV, SDPA, Norm/RoPE, `hybrid_decode_ops.cpp`, and Level Zero Decode Graphs (`ExecutableGraph` + `GraphControl`). Any change to public headers under `include/aurex/`, `GraphControl` layout, `CustomL0Callback`, or `hybrid_decode_ops.cpp` must be verified against Aila's build and tests as well.
+- **Cross-Repo Contract**: Aila links `Aurex::aurex` via `add_subdirectory` (`AILA_AUREX_DIR`, default `../Aurex`) and calls Aurex for BF16/NF4 GEMM/GEMV, SDPA, Norm/RoPE, `hybrid_decode_ops.cpp`, `hc_moe_decode_ops.cpp`, `llm_ext_ops.cpp`, `quant_nf4_gemm.cpp`, and Level Zero Decode Graphs (`ExecutableGraph` + `GraphControl`). Any change to public headers under `include/aurex/`, `GraphControl` layout, `CustomL0Callback`, or `hybrid_decode_ops.cpp` must be verified against Aila's build and tests as well.
 - **No Stale Benchmark Claims**: Never hand-edit summary ratios in `README.md` or `bench/viz/BENCHMARK_METHODOLOGY.md` without matching `bench/viz/aurex_vs_onednn_202cases.json` (and note `bench/viz/extract_data.py` expects all 7 suites with `--mode all`).
 - **Commit Discipline**: Keep generated build artifacts (`build/`, `ops/out/`) untracked, verify all relevant GPU tests pass after the final edit, and commit verified changes cleanly.

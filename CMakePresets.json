@@ -1,0 +1,129 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "AUREX_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "win-jit",
+      "displayName": "Windows x64 Release (JIT)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "icx-cl",
+        "AUREX_SYCL_AOT_DG2": "OFF"
+      }
+    },
+    {
+      "name": "win-aot-dg2",
+      "displayName": "Windows x64 Release (DG2 AOT)",
+      "inherits": "win-jit",
+      "binaryDir": "${sourceDir}/build-aot",
+      "cacheVariables": {
+        "AUREX_SYCL_AOT_DG2": "ON",
+        "AUREX_SYCL_NO_RDC": "ON",
+        "AUREX_SYCL_DEVICE_CODE_SPLIT": "per_kernel"
+      }
+    },
+    {
+      "name": "linux-aot-dg2",
+      "displayName": "Linux x64 Release (DG2 AOT)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-dg2",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "icpx",
+        "AUREX_SYCL_AOT_DG2": "ON",
+        "AUREX_SYCL_NO_RDC": "ON",
+        "AUREX_SYCL_DEVICE_CODE_SPLIT": "per_kernel"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "win-jit",
+      "configurePreset": "win-jit",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "win-aot-dg2",
+      "configurePreset": "win-aot-dg2",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "linux-aot-dg2",
+      "configurePreset": "linux-aot-dg2",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "win-jit",
+      "configurePreset": "win-jit",
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "win-aot-dg2",
+      "configurePreset": "win-aot-dg2",
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "linux-aot-dg2",
+      "configurePreset": "linux-aot-dg2",
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    }
+  ]
+}

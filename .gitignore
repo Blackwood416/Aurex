@@ -21,3 +21,9 @@ HANDOFF.md
 __pycache__/
 *.pyc
 ops/out/
+
+# Local agent tooling
+.pi/
+.pi-subagents/
+.claude/
+.codex/
