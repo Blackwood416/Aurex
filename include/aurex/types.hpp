@@ -231,11 +231,16 @@ struct TensorView {
     }
 };
 
+// Extended QGKV and QSA replay support a constant text RoPE delta per window.
+#define AUREX_HAS_QSA_ROPE_DELTA 1
+
 // Fixed-address device scalar block shared across replays of a closed Regular Command List.
 struct alignas(64) GraphControl {
     int32_t step = 0;
     int32_t seq_len = 0;
     int32_t abort_flag = 0;
+    // Signed RoPE delta for QGKV ext and QSA only. Keep step physical for KV
+    // addressing. All rows in a QSA window must use the same delta.
     int32_t reserved0 = 0;
     float alpha = 1.0f;
     float beta = 0.0f;
