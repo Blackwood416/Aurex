@@ -596,11 +596,13 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
     const bf16* h, float* down_acc, int num_experts, int top_k,
     int intermediate, int hidden);
 
-// Two Top-8 rows at H=2048, I=512 support two optional weight reuse modes.
+// Two Top-8 rows at H=2048, I=512 support optional weight reuse modes.
 // Pair requires distinct IDs within each row. TileCached (G-C1) interleaves
-// output tiles and caches packed weights, without matching or merging ranks.
+// output tiles with streaming L1 and cached L2 packed weights. TileCachedL1L2
+// (G-C2-77) uses the same order with cached L1 and L2 for both projections.
+// Neither tile mode matches or merges ranks.
 // Other shapes fall back to Slot. Nonresident outputs remain untouched.
-enum class RoutedMoeMode { Slot, Pair, TileCached };
+enum class RoutedMoeMode { Slot, Pair, TileCached, TileCachedL1L2 };
 
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,

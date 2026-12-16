@@ -1803,9 +1803,11 @@ SYCL_ESIMD_FUNCTION inline int routed_logical_group(int group) {
 // Device-routed Nested256 NF4 Gate+Up+SwiGLU for static L0 layer_cl inlining.
 // Every WG owns 32 rows of a single (token, rank) slot (intermediate % 32 == 0).
 // Cold/non-resident experts (layer_slot_map[router_ids[expert_idx]] < 0) exit immediately as a whole WG!
-template<bool Pair, bool TileCached = false>
+template<bool Pair, bool TileCached = false, bool CacheL1 = false>
 struct EsimdMoeNested256GateUpSwigluRoutedKernel {
     static constexpr int kWg = 32;
+    static_assert(!CacheL1 || (TileCached && !Pair));
+    static constexpr auto weight_l1 = CacheL1 ? esimd::cache_hint::cached : esimd::cache_hint::streaming;
     static constexpr auto weight_l2 = TileCached ? esimd::cache_hint::cached : esimd::cache_hint::uncached;
     static constexpr int kSlmBytes = kMoeBaseSlmBytes;
 
@@ -1855,7 +1857,7 @@ struct EsimdMoeNested256GateUpSwigluRoutedKernel {
 
         constexpr esimd::properties props_w64{
             esimd::alignment<64>,
-            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L1<weight_l1>,
             esimd::cache_hint_L2<weight_l2>};
         constexpr esimd::properties props_x64{
             esimd::alignment<64>,
@@ -2018,9 +2020,11 @@ struct EsimdMoeNested256GateUpSwigluRoutedKernel {
 
 // Device-routed Nested256 NF4 Down projection to F32 rank accumulator.
 // Every WG owns 128 output rows of a single (token, rank) slot (hidden % 128 == 0).
-template<bool Pair, bool TileCached = false>
+template<bool Pair, bool TileCached = false, bool CacheL1 = false>
 struct EsimdMoeNested256DownToRankRoutedF32Kernel {
     static constexpr int kWg = 32;
+    static_assert(!CacheL1 || (TileCached && !Pair));
+    static constexpr auto weight_l1 = CacheL1 ? esimd::cache_hint::cached : esimd::cache_hint::streaming;
     static constexpr auto weight_l2 = TileCached ? esimd::cache_hint::cached : esimd::cache_hint::uncached;
     static constexpr int kRowsPerThread = 4;
 
@@ -2079,7 +2083,7 @@ struct EsimdMoeNested256DownToRankRoutedF32Kernel {
 
         constexpr esimd::properties props_w64{
             esimd::alignment<64>,
-            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L1<weight_l1>,
             esimd::cache_hint_L2<weight_l2>};
         constexpr esimd::properties props_x64{
             esimd::alignment<64>,
@@ -6231,6 +6235,23 @@ static ze_kernel_handle_t load_routed_kernel(Context& ctx, const std::string& ke
     return ctx.kernel_registry().get_or_load<Kernel>(ctx, key, 10).ze_kernel;
 }
 
+// Keep each registry key tied to the specialization that defines its cache hints.
+template<template<bool, bool, bool> class Kernel>
+static ze_kernel_handle_t select_routed_kernel(
+    Context& ctx, RoutedMoeMode mode, std::string& key,
+    const char* slot, const char* pair, const char* gc1, const char* gc2_77) {
+    switch (mode) {
+    case RoutedMoeMode::TileCachedL1L2:
+        return load_routed_kernel<Kernel<false, true, true>>(ctx, key = gc2_77);
+    case RoutedMoeMode::TileCached:
+        return load_routed_kernel<Kernel<false, true, false>>(ctx, key = gc1);
+    case RoutedMoeMode::Pair:
+        return load_routed_kernel<Kernel<true, false, false>>(ctx, key = pair);
+    default:
+        return load_routed_kernel<Kernel<false, false, false>>(ctx, key = slot);
+    }
+}
+
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
@@ -6249,14 +6270,11 @@ std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     const bf16* x, bf16* h, int num_tokens, int top_k,
     int hidden, int intermediate, RoutedMoeMode mode) {
     mode = routed_moe_mode(mode, num_tokens, top_k, hidden, intermediate);
-    const std::string key = mode == RoutedMoeMode::TileCached ? "esimd_moe_n256_gu_gc1" :
-                            mode == RoutedMoeMode::Pair ? "esimd_moe_n256_gu_pair" : "esimd_moe_n256_gu_routed";
     using K = EsimdMoeNested256GateUpSwigluRoutedKernel<false>;
-    using PairKernel = EsimdMoeNested256GateUpSwigluRoutedKernel<true>;
-    using CachedKernel = EsimdMoeNested256GateUpSwigluRoutedKernel<false, true>;
-    ze_kernel_handle_t zk = mode == RoutedMoeMode::TileCached ? load_routed_kernel<CachedKernel>(ctx, key) :
-                            mode == RoutedMoeMode::Pair ? load_routed_kernel<PairKernel>(ctx, key) :
-                            load_routed_kernel<K>(ctx, key);
+    std::string key;
+    ze_kernel_handle_t zk = select_routed_kernel<EsimdMoeNested256GateUpSwigluRoutedKernel>(
+        ctx, mode, key, "esimd_moe_n256_gu_routed", "esimd_moe_n256_gu_pair",
+        "esimd_moe_n256_gu_gc1", "esimd_moe_n256_gu_gc2_77");
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_gur arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_gur arg1");
     ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_gur arg2");
@@ -6293,14 +6311,11 @@ std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
     const bf16* h, float* down_acc, int num_tokens, int top_k,
     int intermediate, int hidden, RoutedMoeMode mode) {
     mode = routed_moe_mode(mode, num_tokens, top_k, hidden, intermediate);
-    const std::string key = mode == RoutedMoeMode::TileCached ? "esimd_moe_n256_down_gc1" :
-                            mode == RoutedMoeMode::Pair ? "esimd_moe_n256_down_pair" : "esimd_moe_n256_down_routed_f32";
     using K = EsimdMoeNested256DownToRankRoutedF32Kernel<false>;
-    using PairKernel = EsimdMoeNested256DownToRankRoutedF32Kernel<true>;
-    using CachedKernel = EsimdMoeNested256DownToRankRoutedF32Kernel<false, true>;
-    ze_kernel_handle_t zk = mode == RoutedMoeMode::TileCached ? load_routed_kernel<CachedKernel>(ctx, key) :
-                            mode == RoutedMoeMode::Pair ? load_routed_kernel<PairKernel>(ctx, key) :
-                            load_routed_kernel<K>(ctx, key);
+    std::string key;
+    ze_kernel_handle_t zk = select_routed_kernel<EsimdMoeNested256DownToRankRoutedF32Kernel>(
+        ctx, mode, key, "esimd_moe_n256_down_routed_f32", "esimd_moe_n256_down_pair",
+        "esimd_moe_n256_down_gc1", "esimd_moe_n256_down_gc2_77");
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_dnr arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_dnr arg1");
     ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_dnr arg2");
