@@ -6256,17 +6256,6 @@ std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const float* nested_qmap,
     const bf16* x, bf16* h, int num_tokens, int top_k,
-    int hidden, int intermediate, bool reuse_pair) {
-    return append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
-        ctx, cmd_list, resident_slots, layer_slot_map, router_ids, nested_qmap,
-        x, h, num_tokens, top_k, hidden, intermediate, reuse_pair ? RoutedMoeMode::Pair : RoutedMoeMode::Slot);
-}
-
-std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
-    Context& ctx, ze_command_list_handle_t cmd_list,
-    const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
-    const int* router_ids, const float* nested_qmap,
-    const bf16* x, bf16* h, int num_tokens, int top_k,
     int hidden, int intermediate, RoutedMoeMode mode) {
     mode = routed_moe_mode(mode, num_tokens, top_k, hidden, intermediate);
     using K = EsimdMoeNested256GateUpSwigluRoutedKernel<detail::RoutedMoeMode::Slot>;
@@ -6290,17 +6279,6 @@ std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(moe_gur)");
     return key;
-}
-
-std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
-    Context& ctx, ze_command_list_handle_t cmd_list,
-    const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
-    const int* router_ids, const float* nested_qmap,
-    const bf16* h, float* down_acc, int num_tokens, int top_k,
-    int intermediate, int hidden, bool reuse_pair) {
-    return append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
-        ctx, cmd_list, resident_slots, layer_slot_map, router_ids, nested_qmap,
-        h, down_acc, num_tokens, top_k, intermediate, hidden, reuse_pair ? RoutedMoeMode::Pair : RoutedMoeMode::Slot);
 }
 
 std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(

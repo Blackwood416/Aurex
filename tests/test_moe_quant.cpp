@@ -2833,6 +2833,18 @@ void test_phase2_llm_ext_ops(Context& ctx) {
     }
 }
 
+// Neither projection may silently route an integer (e.g. 2) through a bool overload.
+template<class T>
+concept AcceptsRoutedMode = requires(Context& ctx, ze_command_list_handle_t cl, T mode) {
+    detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+        ctx, cl, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 2, 8, 2048, 512, mode);
+} || requires(Context& ctx, ze_command_list_handle_t cl, T mode) {
+    detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+        ctx, cl, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 2, 8, 512, 2048, mode);
+};
+static_assert(!AcceptsRoutedMode<bool>);
+static_assert(!AcceptsRoutedMode<int>);
+
 // Sparse NF4 rows contain exactly one +1 or -1. Unit nested scales make
 // Gate, Up and Down independent CPU lookups, including BF16 rounding at h.
 template<int H, int I>
@@ -2949,6 +2961,17 @@ void test_pair_replay(Context& ctx) {
     }
     if constexpr (H == 2048 && I == 512) {
         exercise(2, K, Mode::Slot, true);
+        // Check the original call syntax on a shape eligible for all three modes.
+        run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+            auto gu = detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+                ctx, cl, slots, map, ids, zeros, x, h, 2, K, H, I);
+            ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "default projection barrier");
+            auto dn = detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                ctx, cl, slots, map, ids, zeros, h, y, 2, K, I, H);
+            check_true(gu == "esimd_moe_n256_gu_routed" && dn == "esimd_moe_n256_down_routed_f32",
+                       "omitting the mode must select Slot");
+            return dn;
+        });
         exercise(2, K, Mode::TileCachedL1L2, true);
     }
     std::printf("  [PASS] %d graph replays: CPU Gate+Up/Down, H=%d I=%d\n", runs, H, I);
@@ -3131,10 +3154,12 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
             detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
-                ctx, cl, dSlots, dSlotMap, dRouterIds, dQmap, dX, dHRtL, rows, topK, H, I, true);
+                ctx, cl, dSlots, dSlotMap, dRouterIds, dQmap, dX, dHRtL, rows, topK, H, I,
+                detail::RoutedMoeMode::Pair);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "routed b");
             return detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
-                ctx, cl, dSlots, dSlotMap, dRouterIds, dQmap, dHRtL, dDnRtL, rows, topK, I, H, true);
+                ctx, cl, dSlots, dSlotMap, dRouterIds, dQmap, dHRtL, dDnRtL, rows, topK, I, H,
+                detail::RoutedMoeMode::Pair);
         });
 
         std::vector<bf16> hE(rows * topK * I), hL(hE.size());
@@ -3199,7 +3224,8 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             ctx.sycl_queue().memset(output, 0xff, y.size() * sizeof(float)).wait_and_throw();
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
                 return detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
-                    ctx, cl, slots, map, ids, zeros, input, output, 2, K, I, H, true);
+                    ctx, cl, slots, map, ids, zeros, input, output, 2, K, I, H,
+                    detail::RoutedMoeMode::Pair);
             });
             ctx.copy_sync(y.data(), output, y.size() * sizeof(float));
             for (int j = 0; j < N; ++j) {

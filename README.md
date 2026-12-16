@@ -64,7 +64,9 @@ of type `aurex::detail::RoutedMoeMode`. Use the same mode for both projections.
 - `TileCachedL1L2` (G-C2-77) visits the same output tile across 16 slots and requests L1 and L2 caching (`ca.ca`) for packed Gate+Up and Down weights. It keeps per-rank arithmetic without a matching pass. Cache hits depend on hardware scheduling and routing.
 
 All optimizations fall back to `Slot` unless T=2, Top-8, H=2048 and I=512.
-Existing boolean callers keep `false` for `Slot` and `true` for `Pair`.
+Omit the mode to keep the default `Slot` behavior. Replace earlier experimental
+`true` arguments with `RoutedMoeMode::Pair` and `false` with `RoutedMoeMode::Slot`.
+The C++ signatures changed. Rebuild and relink callers against the updated headers.
 
 Run the synthetic B0/G-C2-77 comparison in both orders. Add `--same-rank` or
 `--shuffle-ranks` to vary the rank layout. Compare the `moe_chain_*` times

@@ -596,6 +596,8 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
     const bf16* h, float* down_acc, int num_experts, int top_k,
     int intermediate, int hidden);
 
+// Omitting mode keeps Slot dispatch at source level. The C++ signatures
+// changed, so rebuild callers against this header.
 // Two Top-8 rows at H=2048, I=512 support optional weight reuse modes.
 // Pair requires distinct IDs within each row. TileCachedL1L2 interleaves
 // output tiles across slots and requests L1 and L2 caching for both
@@ -608,29 +610,14 @@ std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const float* nested_qmap,
     const bf16* x, bf16* h, int num_tokens, int top_k,
-    int hidden, int intermediate, RoutedMoeMode mode);
+    int hidden, int intermediate, RoutedMoeMode mode = RoutedMoeMode::Slot);
 
 std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const float* nested_qmap,
     const bf16* h, float* down_acc, int num_tokens, int top_k,
-    int intermediate, int hidden, RoutedMoeMode mode);
-
-// Preserve the original ABI and default dispatch (false = Slot, true = Pair).
-std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
-    Context& ctx, ze_command_list_handle_t cmd_list,
-    const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
-    const int* router_ids, const float* nested_qmap,
-    const bf16* x, bf16* h, int num_tokens, int top_k,
-    int hidden, int intermediate, bool reuse_pair = false);
-
-std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
-    Context& ctx, ze_command_list_handle_t cmd_list,
-    const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
-    const int* router_ids, const float* nested_qmap,
-    const bf16* h, float* down_acc, int num_tokens, int top_k,
-    int intermediate, int hidden, bool reuse_pair = false);
+    int intermediate, int hidden, RoutedMoeMode mode = RoutedMoeMode::Slot);
 
 std::string append_sdpa_decode_qsa_d256_ctrl_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
