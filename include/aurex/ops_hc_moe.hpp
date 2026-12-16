@@ -601,8 +601,7 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
 // output tiles across slots and requests L1 and L2 caching for both
 // projections without matching or merging ranks.
 // Other shapes fall back to Slot. Nonresident outputs remain untouched.
-// Keep existing values stable. Value 2 is retired.
-enum class RoutedMoeMode { Slot = 0, Pair = 1, TileCachedL1L2 = 3 };
+enum class RoutedMoeMode { Slot = 0, Pair = 1, TileCachedL1L2 = 2 };
 
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,

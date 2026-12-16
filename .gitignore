@@ -4,6 +4,7 @@ out/
 .vs/
 .vscode/
 .idea/
+.cache/
 *.exe
 *.obj
 *.o
