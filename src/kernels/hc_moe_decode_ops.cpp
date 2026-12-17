@@ -1779,11 +1779,39 @@ struct EsimdMoeNested256DownToRankF32Kernel {
     }
 };
 
+// The router guarantees unique ids within each row. The matched row-zero WG
+// writes both original rank slots. Its row-one peer exits before the SLM barrier.
+SYCL_ESIMD_FUNCTION inline int find_top8_peer(const int* ids, int index, int expert) {
+    const int other = index < 8 ? 8 : 0;
+    auto candidates = esimd::block_load<int, 8>(ids + other);
+    int peer = -1;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        if (candidates[k] == expert) peer = other + k;
+    return peer;
+}
+
+template<detail::RoutedMoeMode Mode>
+struct RoutedProjection {
+    static constexpr bool paired = Mode == detail::RoutedMoeMode::Pair;
+    static constexpr bool tiled = Mode == detail::RoutedMoeMode::TileCachedL1L2;
+    static constexpr auto weight_l1 = tiled ? esimd::cache_hint::cached : esimd::cache_hint::streaming;
+    static constexpr auto weight_l2 = tiled ? esimd::cache_hint::cached : esimd::cache_hint::uncached;
+
+    // Transpose the 16-slot x 16-tile grid without changing per-rank output indices.
+    SYCL_ESIMD_FUNCTION static inline int logical_group(int group) {
+        if constexpr (tiled) return ((group & 15) << 4) | (group >> 4);
+        return group;
+    }
+};
+
 // Device-routed Nested256 NF4 Gate+Up+SwiGLU for static L0 layer_cl inlining.
 // Every WG owns 32 rows of a single (token, rank) slot (intermediate % 32 == 0).
 // Cold/non-resident experts (layer_slot_map[router_ids[expert_idx]] < 0) exit immediately as a whole WG!
+template<detail::RoutedMoeMode Mode>
 struct EsimdMoeNested256GateUpSwigluRoutedKernel {
     static constexpr int kWg = 32;
+    using Projection = RoutedProjection<Mode>;
     static constexpr int kSlmBytes = kMoeBaseSlmBytes;
 
     const MoeNf4NestedSlotDesc* resident_slots;
@@ -1800,12 +1828,15 @@ struct EsimdMoeNested256GateUpSwigluRoutedKernel {
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
         const int lid = static_cast<int>(it.get_local_linear_id());
-        const int wg_row0 = static_cast<int>(it.get_group(0)) * kWg;
+        const int wg_row0 = Projection::logical_group(static_cast<int>(it.get_group(0))) * kWg;
         const int expert_idx = wg_row0 / intermediate;
         if (expert_idx >= num_tokens * top_k) return;
         const int exp_id = router_ids[expert_idx];
         const int slot_idx = (exp_id >= 0) ? layer_slot_map[exp_id] : -1;
         if (slot_idx < 0) return;
+
+        const int peer = Projection::paired ? find_top8_peer(router_ids, expert_idx, exp_id) : -1;
+        if (peer >= 0 && expert_idx >= 8) return;
 
         // Whole WG is active for this resident expert -> populate SLM LUTs.
         for (int b = lid; b < 256; b += kWg) {
@@ -1829,8 +1860,8 @@ struct EsimdMoeNested256GateUpSwigluRoutedKernel {
 
         constexpr esimd::properties props_w64{
             esimd::alignment<64>,
-            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+            esimd::cache_hint_L1<Projection::weight_l1>,
+            esimd::cache_hint_L2<Projection::weight_l2>};
         constexpr esimd::properties props_x64{
             esimd::alignment<64>,
             esimd::cache_hint_L1<esimd::cache_hint::cached>,
@@ -1851,6 +1882,7 @@ struct EsimdMoeNested256GateUpSwigluRoutedKernel {
         esimd_simd<float, 32> g_acc(0.0f);
         esimd_simd<float, 32> u_acc(0.0f);
 
+        esimd_simd<float, 32> g_peer(0.0f), u_peer(0.0f);
         auto load_w256 = [&](const uint8_t* base, int k) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, 256> {
             auto u = esimd::block_load<uint32_t, 64>(
                 reinterpret_cast<const uint32_t*>(base + (k >> 1)), props_w64);
@@ -1887,6 +1919,17 @@ struct EsimdMoeNested256GateUpSwigluRoutedKernel {
                               * esimd::convert<float>(x64.template select<32, 1>(0).read())
                         + esimd::convert<float>(gh64.template select<32, 1>(32).read())
                               * esimd::convert<float>(x64.template select<32, 1>(32).read())) * gsc;
+                if constexpr (Projection::paired) {
+                    if (peer >= 0) {
+                        auto x2 = esimd::block_load<bf16, 64>(x + hidden + k, props_x64);
+                        u_peer += (uwe * esimd::convert<float>(x2.template select<32, 2>(0).read())
+                                + uwo * esimd::convert<float>(x2.template select<32, 2>(1).read())) * usc;
+                        g_peer += (esimd::convert<float>(gh64.template select<32, 1>(0).read())
+                                        * esimd::convert<float>(x2.template select<32, 1>(0).read())
+                                + esimd::convert<float>(gh64.template select<32, 1>(32).read())
+                                        * esimd::convert<float>(x2.template select<32, 1>(32).read())) * gsc;
+                    }
+                }
             }
         };
 
@@ -1967,13 +2010,23 @@ struct EsimdMoeNested256GateUpSwigluRoutedKernel {
         const float usum = reduce_simd32(u_acc);
         const float sig = 1.0f / (1.0f + esimd::exp(-gsum));
         h[static_cast<size_t>(global_row)] = bf16((gsum * sig) * usum);
+        if constexpr (Projection::paired) {
+            if (peer >= 0) {
+                const float g = reduce_simd32(g_peer);
+                const float u = reduce_simd32(u_peer);
+                const float sigma = 1.0f / (1.0f + esimd::exp(-g));
+                h[size_t(peer) * intermediate + row] = bf16((g * sigma) * u);
+            }
+        }
     }
 };
 
 // Device-routed Nested256 NF4 Down projection to F32 rank accumulator.
 // Every WG owns 128 output rows of a single (token, rank) slot (hidden % 128 == 0).
+template<detail::RoutedMoeMode Mode>
 struct EsimdMoeNested256DownToRankRoutedF32Kernel {
     static constexpr int kWg = 32;
+    using Projection = RoutedProjection<Mode>;
     static constexpr int kRowsPerThread = 4;
 
     const MoeNf4NestedSlotDesc* resident_slots;
@@ -1991,12 +2044,15 @@ struct EsimdMoeNested256DownToRankRoutedF32Kernel {
         esimd::slm_init<kMoeBaseSlmBytes>();
         const int lid = static_cast<int>(it.get_local_linear_id());
         const int row_quads_per_exp = hidden >> 2;
-        const int wg_quad0 = static_cast<int>(it.get_group(0)) * kWg;
+        const int wg_quad0 = Projection::logical_group(static_cast<int>(it.get_group(0))) * kWg;
         const int expert_idx = wg_quad0 / row_quads_per_exp;
         if (expert_idx >= num_tokens * top_k) return;
         const int exp_id = router_ids[expert_idx];
         const int slot_idx = (exp_id >= 0) ? layer_slot_map[exp_id] : -1;
         if (slot_idx < 0) return;
+
+        const int peer = Projection::paired ? find_top8_peer(router_ids, expert_idx, exp_id) : -1;
+        if (peer >= 0 && expert_idx >= 8) return;
 
         for (int b = lid; b < 256; b += kWg) {
             const uint16_t u0 = sycl::bit_cast<uint16_t>(fp16(kDefaultNf4QuantMap[(b >> 4) & 0xF]));
@@ -2028,13 +2084,51 @@ struct EsimdMoeNested256DownToRankRoutedF32Kernel {
 
         constexpr esimd::properties props_w64{
             esimd::alignment<64>,
-            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+            esimd::cache_hint_L1<Projection::weight_l1>,
+            esimd::cache_hint_L2<Projection::weight_l2>};
         constexpr esimd::properties props_x64{
             esimd::alignment<64>,
             esimd::cache_hint_L1<esimd::cache_hint::cached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
+        if constexpr (Projection::paired) {
+            if (peer >= 0) {
+                constexpr esimd::properties props_w32{
+                    esimd::alignment<32>,
+                    esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+                    esimd::cache_hint_L2<Projection::weight_l2>};
+                const bf16* second = h + size_t(peer) * intermediate;
+                const auto scales = load_nested256_scales32_aligned(codes, n_abs, n_off, sbase0);
+                esimd_simd<float, 4> first_out, second_out;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    esimd_simd<float, 32> a(0.0f), b(0.0f);
+                    #pragma unroll
+                    for (int block = 0; block < 8; ++block) {
+                        auto packed = esimd::block_load<uint32_t, 8>(
+                            reinterpret_cast<const uint32_t*>(dw_base + j * 256 + block * 32), props_w32);
+                        auto bytes = packed.template bit_cast_view<uint8_t>().read();
+                        auto table = esimd::slm_gather<uint32_t, 32>(esimd::convert<uint32_t>(bytes) << 2);
+                        auto w = table.template bit_cast_view<fp16>();
+                        const auto lo = esimd::convert<float>(w.template select<32, 1>(0).read());
+                        const auto hi = esimd::convert<float>(w.template select<32, 1>(32).read());
+                        auto dot = [&](const bf16* input) SYCL_ESIMD_FUNCTION {
+                            auto x = esimd::block_load<bf16, 64>(input + block * 64, props_x64);
+                            return (lo * esimd::convert<float>(x.template select<32, 1>(0).read()) +
+                                    hi * esimd::convert<float>(x.template select<32, 1>(32).read())) *
+                                   float(scales[j * 8 + block]);
+                        };
+                        a += dot(in_h);
+                        b += dot(second);
+                    }
+                    first_out[j] = reduce_simd32(a);
+                    second_out[j] = reduce_simd32(b);
+                }
+                esimd::block_store<float, 4>(down_acc + size_t(expert_idx) * hidden + row0, first_out);
+                esimd::block_store<float, 4>(down_acc + size_t(peer) * hidden + row0, second_out);
+                return;
+            }
+        }
         esimd_simd<float, 32> acc0(0.0f), acc1(0.0f), acc2(0.0f), acc3(0.0f);
         if (intermediate == 512) {
             // Fast 35B path: load all 32 aligned nested scales (4 rows x 8 blocks) once before the 4-step loop.
@@ -3950,6 +4044,7 @@ struct EsimdRouterSoftmaxTopK256Kernel {
     float* expert_weights;
     int top_k;
     int norm_topk_prob;
+    int* device_ids;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         const int token = static_cast<int>(it.get_group(0));
@@ -4046,6 +4141,7 @@ struct EsimdRouterSoftmaxTopK256Kernel {
             int32_t win_i = 999999;
             argmax_pair32(best_v, best_i, win_v, win_i);
             dst_ids[k] = win_i;
+            if (device_ids) device_ids[token * top_k + k] = win_i;
             dst_w[k] = win_v;
             top_sum += win_v;
 
@@ -5049,12 +5145,12 @@ sycl::event moe_nf4_nested256_gate_up_swiglu_routed_bf16(
         hidden <= 0 || (hidden & 255) != 0 || intermediate <= 0 || (intermediate & 31) != 0) {
         throw AurexException("moe_nf4_nested256_gate_up_swiglu_routed_bf16: invalid args");
     }
-    constexpr int kWg = EsimdMoeNested256GateUpSwigluRoutedKernel::kWg;
+    constexpr int kWg = EsimdMoeNested256GateUpSwigluRoutedKernel<detail::RoutedMoeMode::Slot>::kWg;
     const size_t total_rows = static_cast<size_t>(num_tokens) * top_k * intermediate;
     const size_t wgs = (total_rows + kWg - 1) / kWg;
     return ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg)),
-        EsimdMoeNested256GateUpSwigluRoutedKernel{
+        EsimdMoeNested256GateUpSwigluRoutedKernel<detail::RoutedMoeMode::Slot>{
             resident_slots, layer_slot_map, router_ids, nested_qmap, x, h,
             num_tokens, top_k, hidden, intermediate});
 }
@@ -5069,12 +5165,12 @@ sycl::event moe_nf4_nested256_down_to_rank_routed_f32(
         intermediate <= 0 || (intermediate & 127) != 0 || hidden <= 0 || (hidden & 127) != 0) {
         throw AurexException("moe_nf4_nested256_down_to_rank_routed_f32: invalid args");
     }
-    constexpr int kWg = EsimdMoeNested256DownToRankRoutedF32Kernel::kWg;
+    constexpr int kWg = EsimdMoeNested256DownToRankRoutedF32Kernel<detail::RoutedMoeMode::Slot>::kWg;
     const size_t total_quads = static_cast<size_t>(num_tokens) * top_k * (hidden >> 2);
     const size_t wgs = (total_quads + kWg - 1) / kWg;
     return ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg)),
-        EsimdMoeNested256DownToRankRoutedF32Kernel{
+        EsimdMoeNested256DownToRankRoutedF32Kernel<detail::RoutedMoeMode::Slot>{
             resident_slots, layer_slot_map, router_ids, nested_qmap, h, down_acc,
             num_tokens, top_k, intermediate, hidden});
 }
@@ -5409,7 +5505,7 @@ sycl::event router_softmax_topk256_bf16(
     constexpr int kWg = EsimdRouterSoftmaxTopK256Kernel::kWg;
     return ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(tokens) * kWg), sycl::range<1>(kWg)),
-        EsimdRouterSoftmaxTopK256Kernel{router_scores, expert_ids, expert_weights, top_k, norm_topk_prob ? 1 : 0});
+        EsimdRouterSoftmaxTopK256Kernel{router_scores, expert_ids, expert_weights, top_k, norm_topk_prob ? 1 : 0, nullptr});
 }
 
 sycl::event moe_ordered_accumulate_bf16(
@@ -6023,21 +6119,22 @@ std::string append_router_softmax_topk512_bf16_l0(
 std::string append_router_softmax_topk256_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* router_scores, int* expert_ids, float* expert_weights,
-    int tokens, int top_k, bool norm_topk_prob) {
+    int tokens, int top_k, bool norm_topk_prob, int* device_ids) {
     using K = EsimdRouterSoftmaxTopK256Kernel;
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
-            K{nullptr, nullptr, nullptr, 0, 0});
+            K{nullptr, nullptr, nullptr, 0, 0, nullptr});
     }
     const std::string key = "esimd_router_softmax_topk256";
-    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 5).ze_kernel;
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 6).ze_kernel;
     const int norm_i = norm_topk_prob ? 1 : 0;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(router_scores), &router_scores), "topk256 arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(expert_ids), &expert_ids), "topk256 arg1");
     ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(expert_weights), &expert_weights), "topk256 arg2");
     ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(top_k), &top_k), "topk256 arg3");
     ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(norm_i), &norm_i), "topk256 arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(device_ids), &device_ids), "topk256 arg5");
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(topk256)");
     ze_group_count_t d{static_cast<uint32_t>(tokens), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(topk256)");
@@ -6124,20 +6221,56 @@ std::string append_copy_row_by_ctrl_bf16_l0(
     return key;
 }
 
+static RoutedMoeMode routed_moe_mode(RoutedMoeMode mode, int tokens, int top_k, int hidden, int intermediate) {
+    if (mode != RoutedMoeMode::Slot && mode != RoutedMoeMode::Pair && mode != RoutedMoeMode::TileCachedL1L2)
+        throw AurexException("Invalid RoutedMoeMode");
+    return tokens == 2 && top_k == 8 && hidden == 2048 && intermediate == 512
+        ? mode : RoutedMoeMode::Slot;
+}
+
+template<class Kernel>
+static ze_kernel_handle_t load_routed_kernel(Context& ctx, const std::string& key) {
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(Kernel::kWg), sycl::range<1>(Kernel::kWg)),
+            Kernel{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0});
+    }
+    return ctx.kernel_registry().get_or_load<Kernel>(ctx, key, 10).ze_kernel;
+}
+
+// Keep each registry key tied to the specialization that defines its cache hints.
+template<template<RoutedMoeMode> class Kernel>
+static ze_kernel_handle_t select_routed_kernel(
+    Context& ctx, RoutedMoeMode mode, std::string& key,
+    const char* slot, const char* pair, const char* gc2_77) {
+    // Both launchers derive their grid and group size from the Slot specialization.
+    constexpr int wg = Kernel<RoutedMoeMode::Slot>::kWg;
+    static_assert(Kernel<RoutedMoeMode::Pair>::kWg == wg);
+    static_assert(Kernel<RoutedMoeMode::TileCachedL1L2>::kWg == wg);
+    static_assert(wg == 32, "The 16 x 16 tile transpose requires 32 threads per group");
+    switch (mode) {
+    case RoutedMoeMode::TileCachedL1L2:
+        return load_routed_kernel<Kernel<RoutedMoeMode::TileCachedL1L2>>(ctx, key = gc2_77);
+    case RoutedMoeMode::Pair:
+        return load_routed_kernel<Kernel<RoutedMoeMode::Pair>>(ctx, key = pair);
+    case RoutedMoeMode::Slot:
+        return load_routed_kernel<Kernel<RoutedMoeMode::Slot>>(ctx, key = slot);
+    }
+    throw AurexException("Invalid RoutedMoeMode");
+}
+
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const float* nested_qmap,
     const bf16* x, bf16* h, int num_tokens, int top_k,
-    int hidden, int intermediate) {
-    using K = EsimdMoeNested256GateUpSwigluRoutedKernel;
-    if (false) {
-        ctx.sycl_queue().parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
-            K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0});
-    }
-    const std::string key = "esimd_moe_n256_gu_routed";
-    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 10).ze_kernel;
+    int hidden, int intermediate, RoutedMoeMode mode) {
+    mode = routed_moe_mode(mode, num_tokens, top_k, hidden, intermediate);
+    using K = EsimdMoeNested256GateUpSwigluRoutedKernel<detail::RoutedMoeMode::Slot>;
+    std::string key;
+    ze_kernel_handle_t zk = select_routed_kernel<EsimdMoeNested256GateUpSwigluRoutedKernel>(
+        ctx, mode, key, "esimd_moe_n256_gu_routed", "esimd_moe_n256_gu_pair",
+        "esimd_moe_n256_gu_gc2_77");
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_gur arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_gur arg1");
     ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_gur arg2");
@@ -6161,15 +6294,13 @@ std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const float* nested_qmap,
     const bf16* h, float* down_acc, int num_tokens, int top_k,
-    int intermediate, int hidden) {
-    using K = EsimdMoeNested256DownToRankRoutedF32Kernel;
-    if (false) {
-        ctx.sycl_queue().parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(K::kWg), sycl::range<1>(K::kWg)),
-            K{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0});
-    }
-    const std::string key = "esimd_moe_n256_down_routed_f32";
-    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 10).ze_kernel;
+    int intermediate, int hidden, RoutedMoeMode mode) {
+    mode = routed_moe_mode(mode, num_tokens, top_k, hidden, intermediate);
+    using K = EsimdMoeNested256DownToRankRoutedF32Kernel<detail::RoutedMoeMode::Slot>;
+    std::string key;
+    ze_kernel_handle_t zk = select_routed_kernel<EsimdMoeNested256DownToRankRoutedF32Kernel>(
+        ctx, mode, key, "esimd_moe_n256_down_routed_f32", "esimd_moe_n256_down_pair",
+        "esimd_moe_n256_down_gc2_77");
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_dnr arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_dnr arg1");
     ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_dnr arg2");
