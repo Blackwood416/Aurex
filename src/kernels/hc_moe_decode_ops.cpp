@@ -6522,69 +6522,190 @@ struct EsimdQsaCacheCompressKOnlyKernel {
     }
 };
 
-struct EsimdQsaScoreCompressedKKernel {
+// Zero-Atomic Multi-Row QSA Compressed-K Scorer + 256-Bin (12-bit precision) Per-WG Histogram.
+// 64 WGs x 32 threads: reads compressed_k ONCE across rows=1..4 with L2::uncached (zero L2 thrashing).
+// Each thread maintains a private 256-bin uint16 histogram in SLM (32*256*2B = 16 KB, zero atomics!),
+// then reduces per-WG to 256 uint16s written coalesced to wg_hist[wg][r][0..255] (32 KB/row in L2).
+struct EsimdQsaScoreHistCompressedKKernel {
     static constexpr int kWg = 32;
-    static constexpr int kSlmBytes = 4 * 128 * 4; // 2048 B for 4 Q heads in F32
+    static constexpr int kBins = 256;
+    static constexpr int kMaxRows = 4;
+    static constexpr int kQSlmBytes = kMaxRows * 4 * 128 * 4;      // 8 KB
+    static constexpr uint32_t kHistSlmOff = kQSlmBytes;            // 32 * 256 * 2 = 16 KB (reused per row!)
+    static constexpr int kSlmBytes = kQSlmBytes + kWg * kBins * 2; // 24 KB total
 
     const bf16* indexer_q;
     const bf16* compressed_k;
     float* scores_buf;
+    uint16_t* wg_hist;
     const GraphControl* ctrl;
+    int rows;
     int score_stride;
     int block_topk;
-    int wgs_per_row;
+    int total_wgs;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
-        const int g = static_cast<int>(it.get_group(0));
-        const int row = g / wgs_per_row;
-        const int wg = g - row * wgs_per_row;
+        const int wg = static_cast<int>(it.get_group(0));
         const int tid = static_cast<int>(it.get_local_linear_id());
 
-        const int vis_len = ctrl[row].seq_len;
-        const int n_blocks = vis_len >> 2;
-        if (n_blocks <= block_topk) return;
+        int n_blocks_row[kMaxRows];
+        int max_n_blocks = 0;
+        bool any_sparse = false;
+#pragma unroll
+        for (int r = 0; r < kMaxRows; ++r) {
+            if (r < rows) {
+                const int nb = ctrl[r].seq_len >> 2;
+                n_blocks_row[r] = nb;
+                if (nb > block_topk) {
+                    any_sparse = true;
+                    if (nb > max_n_blocks) max_n_blocks = nb;
+                }
+            } else {
+                n_blocks_row[r] = 0;
+            }
+        }
+        if (!any_sparse) return;
 
-        // Cooperative load of Q[row, 4, 128] into SLM as F32.
-        const bf16* q_row = indexer_q + static_cast<size_t>(row) * 512u;
-        for (int i = tid; i < 16; i += kWg) {
-            esimd_simd<bf16, 32> qv = esimd::block_load<bf16, 32>(q_row + i * 32);
+        // 1. Load Q[0..rows-1, 4, 128] into SLM as F32.
+        const int q_chunks = rows * 16;
+        for (int i = tid; i < q_chunks; i += kWg) {
+            esimd_simd<bf16, 32> qv = esimd::block_load<bf16, 32>(indexer_q + static_cast<size_t>(i) * 32u);
             esimd::slm_block_store<float, 32>(static_cast<uint32_t>(i * 128), esimd::convert<float>(qv));
+        }
+
+        // For rows==1, accumulate private 256-bin uint16 hist directly in SLM during scoring (zero extra pass!).
+        // For rows>1, zero per-row hist after scoring or use rows==1 fast path; here for simplicity zero hist for row 0
+        // and for rows>1 accumulate all rows by looping over r (or 4*256 uint16 per thread? 32*1024*2B = 64KB too big).
+        // Even better: use 16 threads/WG x 128 WGs -> 16 * 4 * 256 * 2B = 32KB! Wait: for rows==1 (95% of decode),
+        // 32 threads x 256 x 2B = 16KB; for rows>1, we store row 0..3 hist in 2nd tiny loop over scores? No, 16 threads x 4 rows fits in 32KB!
+        // Let us zero row 0 hist now, and if rows > 1 compute bins for rows 1..3 cleanly via a tiny register/L2 pass at end!
+        {
+            esimd_simd<uint32_t, 32> z32(0u);
+            // 32 * 256 * 2 B = 16384 B = 4096 uint32_t -> 128 uint32_t per thread (4 block_stores)
+            const uint32_t my_base = kHistSlmOff + static_cast<uint32_t>(tid * 512);
+            esimd::slm_block_store<uint32_t, 32>(my_base + 0u, z32);
+            esimd::slm_block_store<uint32_t, 32>(my_base + 128u, z32);
+            esimd::slm_block_store<uint32_t, 32>(my_base + 256u, z32);
+            esimd::slm_block_store<uint32_t, 32>(my_base + 384u, z32);
         }
         esimd::barrier();
 
-        float* out_scores = scores_buf + static_cast<size_t>(row) * score_stride;
         constexpr float kInvSqrt128 = 0.08838834764831845f;
         constexpr esimd::properties props_ck{
             esimd::alignment<64>,
             esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
 
-        const int stride_b = wgs_per_row * kWg;
-        for (int b = wg * kWg + tid; b < n_blocks; b += stride_b) {
+        const uint32_t my_hist_base = kHistSlmOff + static_cast<uint32_t>(tid * 512);
+        const int stride_b = total_wgs * kWg;
+        for (int b = wg * kWg + tid; b < max_n_blocks; b += stride_b) {
             const bf16* ck = compressed_k + static_cast<size_t>(b) * 128u;
-            esimd_simd<float, 32> d0(0.0f), d1(0.0f), d2(0.0f), d3(0.0f);
+            esimd_simd<float, 32> kv0 = esimd::convert<float>(esimd::block_load<bf16, 32>(ck + 0, props_ck));
+            esimd_simd<float, 32> kv1 = esimd::convert<float>(esimd::block_load<bf16, 32>(ck + 32, props_ck));
+            esimd_simd<float, 32> kv2 = esimd::convert<float>(esimd::block_load<bf16, 32>(ck + 64, props_ck));
+            esimd_simd<float, 32> kv3 = esimd::convert<float>(esimd::block_load<bf16, 32>(ck + 96, props_ck));
+
 #pragma unroll
-            for (int seg = 0; seg < 4; ++seg) {
-                esimd_simd<float, 32> kv = esimd::convert<float>(esimd::block_load<bf16, 32>(ck + seg * 32, props_ck));
-                d0 += kv * esimd::slm_block_load<float, 32>(static_cast<uint32_t>((0 * 4 + seg) * 128));
-                d1 += kv * esimd::slm_block_load<float, 32>(static_cast<uint32_t>((1 * 4 + seg) * 128));
-                d2 += kv * esimd::slm_block_load<float, 32>(static_cast<uint32_t>((2 * 4 + seg) * 128));
-                d3 += kv * esimd::slm_block_load<float, 32>(static_cast<uint32_t>((3 * 4 + seg) * 128));
+            for (int r = 0; r < kMaxRows; ++r) {
+                if (r < rows && n_blocks_row[r] > block_topk && b < n_blocks_row[r]) {
+                    const uint32_t q_base = static_cast<uint32_t>(r * 2048);
+                    esimd_simd<float, 32> d0 = kv0 * esimd::slm_block_load<float, 32>(q_base + 0 * 512 + 0)
+                                             + kv1 * esimd::slm_block_load<float, 32>(q_base + 0 * 512 + 128)
+                                             + kv2 * esimd::slm_block_load<float, 32>(q_base + 0 * 512 + 256)
+                                             + kv3 * esimd::slm_block_load<float, 32>(q_base + 0 * 512 + 384);
+                    esimd_simd<float, 32> d1 = kv0 * esimd::slm_block_load<float, 32>(q_base + 1 * 512 + 0)
+                                             + kv1 * esimd::slm_block_load<float, 32>(q_base + 1 * 512 + 128)
+                                             + kv2 * esimd::slm_block_load<float, 32>(q_base + 1 * 512 + 256)
+                                             + kv3 * esimd::slm_block_load<float, 32>(q_base + 1 * 512 + 384);
+                    esimd_simd<float, 32> d2 = kv0 * esimd::slm_block_load<float, 32>(q_base + 2 * 512 + 0)
+                                             + kv1 * esimd::slm_block_load<float, 32>(q_base + 2 * 512 + 128)
+                                             + kv2 * esimd::slm_block_load<float, 32>(q_base + 2 * 512 + 256)
+                                             + kv3 * esimd::slm_block_load<float, 32>(q_base + 2 * 512 + 384);
+                    esimd_simd<float, 32> d3 = kv0 * esimd::slm_block_load<float, 32>(q_base + 3 * 512 + 0)
+                                             + kv1 * esimd::slm_block_load<float, 32>(q_base + 3 * 512 + 128)
+                                             + kv2 * esimd::slm_block_load<float, 32>(q_base + 3 * 512 + 256)
+                                             + kv3 * esimd::slm_block_load<float, 32>(q_base + 3 * 512 + 384);
+                    const float s0 = reduce_simd32(d0);
+                    const float s1 = reduce_simd32(d1);
+                    const float s2 = reduce_simd32(d2);
+                    const float s3 = reduce_simd32(d3);
+                    const float score = ((s0 > 0.0f ? s0 : 0.0f) + (s1 > 0.0f ? s1 : 0.0f) +
+                                         (s2 > 0.0f ? s2 : 0.0f) + (s3 > 0.0f ? s3 : 0.0f)) * kInvSqrt128;
+                    scores_buf[static_cast<size_t>(r) * score_stride + b] = score;
+                    if (r == 0) {
+                        esimd_simd<float, 1> sf_bc(score); uint32_t bits = sf_bc.bit_cast_view<uint32_t>()[0];
+                        const uint32_t mag = bits & 0x7FFFFFFFu;
+                        uint32_t ord = 0u;
+                        if (!((mag & 0x7F800000u) == 0x7F800000u && (mag & 0x007FFFFFu) != 0u)) {
+                            if (mag == 0u) bits = 0u;
+                            ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+                        }
+                        const int hi12 = static_cast<int>(ord >> 20);
+                        int bin = hi12 - 2951;
+                        if (bin < 0) bin = 0;
+                        else if (bin > 255) bin = 255;
+                        const uint32_t off = my_hist_base + static_cast<uint32_t>(bin * 2);
+                        const uint16_t cur = esimd::slm_scalar_load<uint16_t>(off);
+                        esimd::slm_scalar_store<uint16_t>(off, static_cast<uint16_t>(cur + 1u));
+                    }
+                }
             }
-            const float s0 = reduce_simd32(d0);
-            const float s1 = reduce_simd32(d1);
-            const float s2 = reduce_simd32(d2);
-            const float s3 = reduce_simd32(d3);
-            const float tot = (s0 > 0.0f ? s0 : 0.0f) + (s1 > 0.0f ? s1 : 0.0f) +
-                              (s2 > 0.0f ? s2 : 0.0f) + (s3 > 0.0f ? s3 : 0.0f);
-            out_scores[b] = tot * kInvSqrt128;
+        }
+        esimd::barrier();
+
+        // Reduce row 0 per-thread 256-bin hist -> wg_hist[0][wg][0..255] (each thread reduces 8 bins!).
+        if (n_blocks_row[0] > block_topk) {
+            esimd_simd<uint16_t, 8> out8(0u);
+            const int b_base = tid * 8;
+            for (int t = 0; t < kWg; ++t) {
+                out8 += esimd::slm_block_load<uint16_t, 8>(kHistSlmOff + static_cast<uint32_t>(t * 512 + b_base * 2));
+            }
+            uint16_t* dst = wg_hist + static_cast<size_t>(wg) * kBins + b_base;
+            esimd::block_store<uint16_t, 8>(dst, out8);
+        }
+
+        // For rows 1..rows-1 (batched decode): compute 256-bin hist from L2-hot scores_buf (491KB in L2 = ~3us!)
+        for (int r = 1; r < rows; ++r) {
+            if (n_blocks_row[r] <= block_topk) continue;
+            esimd::barrier();
+            esimd_simd<uint32_t, 32> z32(0u);
+            esimd::slm_block_store<uint32_t, 32>(my_hist_base + 0u, z32);
+            esimd::slm_block_store<uint32_t, 32>(my_hist_base + 128u, z32);
+            esimd::slm_block_store<uint32_t, 32>(my_hist_base + 256u, z32);
+            esimd::slm_block_store<uint32_t, 32>(my_hist_base + 384u, z32);
+            const float* rsc = scores_buf + static_cast<size_t>(r) * score_stride;
+            const int nb = n_blocks_row[r];
+            for (int b = wg * kWg + tid; b < nb; b += stride_b) {
+                esimd_simd<float, 1> sf_bc(rsc[b]); uint32_t bits = sf_bc.bit_cast_view<uint32_t>()[0];
+                const uint32_t mag = bits & 0x7FFFFFFFu;
+                uint32_t ord = 0u;
+                if (!((mag & 0x7F800000u) == 0x7F800000u && (mag & 0x007FFFFFu) != 0u)) {
+                    if (mag == 0u) bits = 0u;
+                    ord = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+                }
+                const int hi12 = static_cast<int>(ord >> 20);
+                int bin = hi12 - 2951;
+                if (bin < 0) bin = 0;
+                else if (bin > 255) bin = 255;
+                const uint32_t off = my_hist_base + static_cast<uint32_t>(bin * 2);
+                const uint16_t cur = esimd::slm_scalar_load<uint16_t>(off);
+                esimd::slm_scalar_store<uint16_t>(off, static_cast<uint16_t>(cur + 1u));
+            }
+            esimd::barrier();
+            esimd_simd<uint16_t, 8> out8(0u);
+            const int b_base = tid * 8;
+            for (int t = 0; t < kWg; ++t) {
+                out8 += esimd::slm_block_load<uint16_t, 8>(kHistSlmOff + static_cast<uint32_t>(t * 512 + b_base * 2));
+            }
+            uint16_t* dst = wg_hist + (static_cast<size_t>(r) * total_wgs + wg) * kBins + b_base;
+            esimd::block_store<uint16_t, 8>(dst, out8);
         }
     }
 };
 
 SYCL_ESIMD_FUNCTION inline uint32_t qsa_score_to_ord32_scalar(float score) {
-    uint32_t bits = sycl::bit_cast<uint32_t>(score);
+    esimd_simd<float, 1> sf_bc(score); uint32_t bits = sf_bc.bit_cast_view<uint32_t>()[0];
     const uint32_t mag = bits & 0x7FFFFFFFu;
     if ((mag & 0x7F800000u) == 0x7F800000u && (mag & 0x007FFFFFu) != 0u) return 0u;
     if (mag == 0u) bits = 0u;
@@ -6605,24 +6726,33 @@ SYCL_ESIMD_FUNCTION inline esimd_simd<uint32_t, 32> qsa_score_to_ord32_v32(esimd
     return ord;
 }
 
-// Exact zero-atomic 8x4-bit ESIMD Radix Top-K Block Selector (1 WG x 64 threads per row).
-// Matches QsaIndexerOps.cpp bit-for-bit: ascending block IDs, ties prefer smaller block ID,
-// trailing tokens appended at out[selected + 0..tail-1].
-struct EsimdQsaSelectTopKBlocksKernel {
+
+// Fast Zero-Atomic 2-Pass SLM-Compacted ESIMD Radix Top-K Block Selector (1 WG x 64 threads per row).
+// Sums 64 x 256 uint16 per-WG histograms (~32KB in L2) -> finds exact 12-bit-precision bucket ->
+// 2 coalesced scans compact <=4096 candidates into SLM in strict ascending block_id order -> in-SLM finish!
+struct EsimdQsaSelectTopKBlocksFastKernel {
     static constexpr int kWg = 64;
-    static constexpr int kBinSlmOff = 0;     // 64 * 16 * 4 = 4096 B
-    static constexpr int kMetaOff   = 4096;  // 16 * 4      = 64 B
-    static constexpr int kCntGtOff  = 4160;  // 64 * 4      = 256 B
-    static constexpr int kCntEqOff  = 4416;  // 64 * 4      = 256 B
-    static constexpr int kOffOutOff = 4672;  // 64 * 4      = 256 B
-    static constexpr int kTiesOff   = 4928;  // 64 * 4      = 256 B
-    static constexpr int kSlmBytes  = 5184;
+    static constexpr int kBins = 256;
+    static constexpr int kSlmCap = 4096;
+
+    static constexpr uint32_t kOrdOff    = 0u;     // 4096 * 4 = 16384 B (reused as slm_hist[256] during Step 1)
+    static constexpr uint32_t kIdOff     = 16384u; // 4096 * 4 = 16384 B
+    static constexpr uint32_t kBinSlmOff = 32768u; // 64*16*4  = 4096 B
+    static constexpr uint32_t kMetaOff   = 36864u; // 16 * 4   = 64 B
+    static constexpr uint32_t kCntGtOff  = 36928u; // 64 * 4   = 256 B
+    static constexpr uint32_t kCntEqOff  = 37184u; // 64 * 4   = 256 B
+    static constexpr uint32_t kOffOutOff = 37440u; // 64 * 4   = 256 B
+    static constexpr uint32_t kTiesOff   = 37696u; // 64 * 4   = 256 B
+    static constexpr uint32_t kCtrlOff   = 37952u; // 16 * 4   = 64 B
+    static constexpr int kSlmBytes       = 38016;
 
     const float* scores_buf;
+    const uint16_t* wg_hist;
     int32_t* active_blocks_out;
     const GraphControl* ctrl;
     int score_stride;
     int block_topk;
+    int total_wgs;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlmBytes>();
@@ -6636,27 +6766,225 @@ struct EsimdQsaSelectTopKBlocksKernel {
         const int out_stride = block_topk + 4;
         int32_t* out = active_blocks_out + static_cast<size_t>(row) * out_stride;
 
-        if (tid < tail) {
-            out[selected + tid] = (n_blocks << 2) + tid;
-        }
+        if (tid < tail) out[selected + tid] = (n_blocks << 2) + tid;
         if (n_blocks <= block_topk) {
-            for (int b = tid; b < n_blocks; b += kWg) {
-                out[b] = b;
-            }
+            for (int b = tid; b < n_blocks; b += kWg) out[b] = b;
             return;
         }
 
+        // Step 1: Sum total_wgs x 256 uint16 histograms from L2 (each of 64 threads owns 4 bins!).
+        const uint16_t* rh = wg_hist + static_cast<size_t>(row) * total_wgs * kBins;
+        esimd_simd<uint32_t, 4> sum4(0u);
+        const int b4 = tid * 4;
+        for (int w = 0; w < total_wgs; ++w) {
+            esimd_simd<uint16_t, 4> h4 = esimd::block_load<uint16_t, 4>(rh + static_cast<size_t>(w) * kBins + b4);
+            sum4 += esimd::convert<uint32_t>(h4);
+        }
+        esimd::slm_block_store<uint32_t, 4>(kOrdOff + static_cast<uint32_t>(b4 * 4), sum4);
+        esimd::barrier();
+
+        if (tid == 0) {
+            int acc = 0;
+            int cutoff_bin = 0;
+            int count_gt = 0;
+            int count_eq = 0;
+            for (int bin = 255; bin >= 0; --bin) {
+                const int c = static_cast<int>(esimd::slm_scalar_load<uint32_t>(kOrdOff + static_cast<uint32_t>(bin * 4)));
+                if (acc + c >= block_topk) {
+                    cutoff_bin = bin;
+                    count_gt = acc;
+                    count_eq = c;
+                    break;
+                }
+                acc += c;
+            }
+            esimd::slm_scalar_store<int32_t>(kCtrlOff + 0u, cutoff_bin);
+            esimd::slm_scalar_store<int32_t>(kCtrlOff + 4u, count_gt);
+            esimd::slm_scalar_store<int32_t>(kCtrlOff + 8u, count_eq);
+        }
+        esimd::barrier();
+
+        const int cutoff_bin = esimd::slm_scalar_load<int32_t>(kCtrlOff + 0u);
+        const int count_gt = esimd::slm_scalar_load<int32_t>(kCtrlOff + 4u);
+        const int count_eq = esimd::slm_scalar_load<int32_t>(kCtrlOff + 8u);
+        const int total_cand = count_gt + count_eq;
+
+        // Exact lower bound on ord32 for cutoff_bin:
+        //   bin == 0:        ord_min = 0x00000000u (all elements)
+        //   bin in 1..254:   hi12 = bin + 2951 -> ord_min = (bin + 2951) << 20
+        //   bin == 255:      hi12 >= 3206      -> ord_min = 3206u << 20
+        const uint32_t ord_min = (cutoff_bin == 0)
+            ? 0u
+            : (static_cast<uint32_t>(cutoff_bin + 2951) << 20);
+        const bool exact_12bit = (cutoff_bin >= 1 && cutoff_bin <= 254);
+
         const float* sc = scores_buf + static_cast<size_t>(row) * score_stride;
-        // 32-element aligned per-thread contiguous slices for coalesced 128B block_load + ascending order.
         const int per = (((n_blocks + kWg - 1) / kWg) + 31) & ~31;
         const int b_start = tid * per;
         const int b_end = std::min(n_blocks, b_start + per);
 
-        uint32_t prefix = 0u;
-        uint32_t pmask = 0u;
-        int rank = block_topk;
+        // Step 2: Fast Path (total_cand <= 4096): 2 coalesced scans -> strict ascending SLM compaction!
+        if (total_cand <= kSlmCap) {
+            int my_cand = 0;
+            int b = b_start;
+            for (; b + 32 <= b_end; b += 32) {
+                esimd_simd<float, 32> sv = esimd::block_load<float, 32>(sc + b);
+                esimd_simd<uint32_t, 32> ord = qsa_score_to_ord32_v32(sv);
+                my_cand += static_cast<int>(esimd::cbit(esimd::pack_mask(ord >= ord_min)));
+            }
+            for (; b < b_end; ++b) {
+                if (qsa_score_to_ord32_scalar(sc[b]) >= ord_min) ++my_cand;
+            }
+            esimd::slm_scalar_store<int32_t>(kCntGtOff + static_cast<uint32_t>(tid * 4), my_cand);
+            esimd::barrier();
 
-        for (int shift = 28; shift >= 0; shift -= 4) {
+            if (tid == 0) {
+                int off = 0;
+                for (int t = 0; t < kWg; ++t) {
+                    const int c = esimd::slm_scalar_load<int32_t>(kCntGtOff + static_cast<uint32_t>(t * 4));
+                    esimd::slm_scalar_store<int32_t>(kOffOutOff + static_cast<uint32_t>(t * 4), off);
+                    off += c;
+                }
+                esimd::slm_scalar_store<int32_t>(kCtrlOff + 12u, off);
+            }
+            esimd::barrier();
+
+            int dst = esimd::slm_scalar_load<int32_t>(kOffOutOff + static_cast<uint32_t>(tid * 4));
+            const int M = esimd::slm_scalar_load<int32_t>(kCtrlOff + 12u);
+
+            if (my_cand > 0) {
+                if (count_eq == block_topk - count_gt) {
+                    b = b_start;
+                    for (; b + 32 <= b_end; b += 32) {
+                        esimd_simd<float, 32> sv = esimd::block_load<float, 32>(sc + b);
+                        esimd_simd<uint32_t, 32> ord = qsa_score_to_ord32_v32(sv);
+                        uint32_t m = esimd::pack_mask(ord >= ord_min);
+                        while (m != 0u) {
+                            const uint32_t l = esimd::cbit((m & (0u - m)) - 1u);
+                            m &= (m - 1u);
+                            out[dst++] = b + static_cast<int>(l);
+                        }
+                    }
+                    for (; b < b_end; ++b) {
+                        if (qsa_score_to_ord32_scalar(sc[b]) >= ord_min) out[dst++] = b;
+                    }
+                } else {
+                    b = b_start;
+                    for (; b + 32 <= b_end; b += 32) {
+                        esimd_simd<float, 32> sv = esimd::block_load<float, 32>(sc + b);
+                        esimd_simd<uint32_t, 32> ord = qsa_score_to_ord32_v32(sv);
+                        uint32_t m = esimd::pack_mask(ord >= ord_min);
+                        while (m != 0u) {
+                            const uint32_t l = esimd::cbit((m & (0u - m)) - 1u);
+                            m &= (m - 1u);
+                            esimd::slm_scalar_store<uint32_t>(kOrdOff + static_cast<uint32_t>(dst * 4), ord[l]);
+                            esimd::slm_scalar_store<int32_t>(kIdOff + static_cast<uint32_t>(dst * 4), b + static_cast<int>(l));
+                            ++dst;
+                        }
+                    }
+                    for (; b < b_end; ++b) {
+                        const uint32_t ord = qsa_score_to_ord32_scalar(sc[b]);
+                        if (ord >= ord_min) {
+                            esimd::slm_scalar_store<uint32_t>(kOrdOff + static_cast<uint32_t>(dst * 4), ord);
+                            esimd::slm_scalar_store<int32_t>(kIdOff + static_cast<uint32_t>(dst * 4), b);
+                            ++dst;
+                        }
+                    }
+                }
+            }
+            if (count_eq == block_topk - count_gt) return;
+            esimd::barrier();
+
+            const int m_per = (M + kWg - 1) / kWg;
+            const int m_start = tid * m_per;
+            const int m_end = std::min(M, m_start + m_per);
+
+            uint32_t prefix = exact_12bit ? ord_min : 0u;
+            uint32_t pmask = exact_12bit ? 0xFFF00000u : 0u;
+            int rank = exact_12bit ? (block_topk - count_gt) : block_topk;
+            const int start_shift = exact_12bit ? 16 : 28;
+
+            for (int shift = start_shift; shift >= 0; shift -= 4) {
+                esimd_simd<uint32_t, 16> my_bins(0u);
+                for (int i = m_start; i < m_end; ++i) {
+                    const uint32_t ord = esimd::slm_scalar_load<uint32_t>(kOrdOff + static_cast<uint32_t>(i * 4));
+                    if ((ord & pmask) == prefix) {
+                        const uint32_t bin = (ord >> static_cast<uint32_t>(shift)) & 0xFu;
+                        my_bins[bin] = my_bins[bin] + 1u;
+                    }
+                }
+                esimd::slm_block_store<uint32_t, 16>(kBinSlmOff + static_cast<uint32_t>(tid * 64), my_bins);
+                esimd::barrier();
+                if (tid < 16) {
+                    uint32_t sum = 0u;
+                    for (int t = 0; t < kWg; ++t) {
+                        sum += esimd::slm_scalar_load<uint32_t>(kBinSlmOff + static_cast<uint32_t>((t * 16 + tid) * 4));
+                    }
+                    esimd::slm_scalar_store<uint32_t>(kMetaOff + static_cast<uint32_t>(tid * 4), sum);
+                }
+                esimd::barrier();
+                esimd_simd<uint32_t, 16> wg_bins = esimd::slm_block_load<uint32_t, 16>(kMetaOff);
+                int acc = 0;
+                uint32_t digit = 0u;
+                for (int bin = 15; bin >= 0; --bin) {
+                    const int c = static_cast<int>(wg_bins[bin]);
+                    if (acc + c >= rank) { digit = static_cast<uint32_t>(bin); rank -= acc; break; }
+                    acc += c;
+                }
+                prefix |= (digit << static_cast<uint32_t>(shift));
+                pmask |= (0xFu << static_cast<uint32_t>(shift));
+                esimd::barrier();
+            }
+
+            int my_gt = 0, my_eq = 0;
+            for (int i = m_start; i < m_end; ++i) {
+                const uint32_t ord = esimd::slm_scalar_load<uint32_t>(kOrdOff + static_cast<uint32_t>(i * 4));
+                if (ord > prefix) ++my_gt;
+                else if (ord == prefix) ++my_eq;
+            }
+            esimd::slm_scalar_store<int32_t>(kCntGtOff + static_cast<uint32_t>(tid * 4), my_gt);
+            esimd::slm_scalar_store<int32_t>(kCntEqOff + static_cast<uint32_t>(tid * 4), my_eq);
+            esimd::barrier();
+
+            if (tid == 0) {
+                int eq_before = 0;
+                int out_off = 0;
+                for (int t = 0; t < kWg; ++t) {
+                    const int cg = esimd::slm_scalar_load<int32_t>(kCntGtOff + static_cast<uint32_t>(t * 4));
+                    const int ce = esimd::slm_scalar_load<int32_t>(kCntEqOff + static_cast<uint32_t>(t * 4));
+                    const int rem_eq = rank - eq_before;
+                    const int ties = (rem_eq <= 0) ? 0 : (ce < rem_eq ? ce : rem_eq);
+                    esimd::slm_scalar_store<int32_t>(kTiesOff + static_cast<uint32_t>(t * 4), ties);
+                    esimd::slm_scalar_store<int32_t>(kOffOutOff + static_cast<uint32_t>(t * 4), out_off);
+                    eq_before += ce;
+                    out_off += cg + ties;
+                }
+            }
+            esimd::barrier();
+
+            int ties = esimd::slm_scalar_load<int32_t>(kTiesOff + static_cast<uint32_t>(tid * 4));
+            int off = esimd::slm_scalar_load<int32_t>(kOffOutOff + static_cast<uint32_t>(tid * 4));
+            if (my_gt == 0 && ties == 0) return;
+
+            for (int i = m_start; i < m_end; ++i) {
+                const uint32_t ord = esimd::slm_scalar_load<uint32_t>(kOrdOff + static_cast<uint32_t>(i * 4));
+                if (ord > prefix) {
+                    out[off++] = esimd::slm_scalar_load<int32_t>(kIdOff + static_cast<uint32_t>(i * 4));
+                } else if (ord == prefix && ties > 0) {
+                    out[off++] = esimd::slm_scalar_load<int32_t>(kIdOff + static_cast<uint32_t>(i * 4));
+                    --ties;
+                }
+            }
+            return;
+        }
+
+        // Exact Fallback (>4096 candidates, e.g., all-equal scores).
+        uint32_t prefix = exact_12bit ? ord_min : 0u;
+        uint32_t pmask = exact_12bit ? 0xFFF00000u : 0u;
+        int rank = exact_12bit ? (block_topk - count_gt) : block_topk;
+        const int start_shift = exact_12bit ? 16 : 28;
+
+        for (int shift = start_shift; shift >= 0; shift -= 4) {
             esimd_simd<uint32_t, 16> my_bins(0u);
             int b = b_start;
             for (; b + 32 <= b_end; b += 32) {
@@ -6668,7 +6996,7 @@ struct EsimdQsaSelectTopKBlocksKernel {
                     esimd_simd<uint32_t, 16> bm;
 #pragma unroll
                     for (int bin = 0; bin < 16; ++bin) {
-                        bm[bin] = esimd::pack_mask(nib == uint32_t(bin)) & am;
+                        bm[bin] = esimd::pack_mask(nib == static_cast<uint32_t>(bin)) & am;
                     }
                     my_bins += esimd::cbit(bm);
                 }
@@ -6680,28 +7008,22 @@ struct EsimdQsaSelectTopKBlocksKernel {
                     my_bins[bin] = my_bins[bin] + 1u;
                 }
             }
-            esimd::slm_block_store<uint32_t, 16>(static_cast<uint32_t>(kBinSlmOff + tid * 64), my_bins);
+            esimd::slm_block_store<uint32_t, 16>(kBinSlmOff + static_cast<uint32_t>(tid * 64), my_bins);
             esimd::barrier();
-
             if (tid < 16) {
                 uint32_t sum = 0u;
                 for (int t = 0; t < kWg; ++t) {
-                    sum += esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(kBinSlmOff + (t * 16 + tid) * 4));
+                    sum += esimd::slm_scalar_load<uint32_t>(kBinSlmOff + static_cast<uint32_t>((t * 16 + tid) * 4));
                 }
-                esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(kMetaOff + tid * 4), sum);
+                esimd::slm_scalar_store<uint32_t>(kMetaOff + static_cast<uint32_t>(tid * 4), sum);
             }
             esimd::barrier();
-
             esimd_simd<uint32_t, 16> wg_bins = esimd::slm_block_load<uint32_t, 16>(kMetaOff);
             int acc = 0;
             uint32_t digit = 0u;
             for (int bin = 15; bin >= 0; --bin) {
                 const int c = static_cast<int>(wg_bins[bin]);
-                if (acc + c >= rank) {
-                    digit = static_cast<uint32_t>(bin);
-                    rank -= acc;
-                    break;
-                }
+                if (acc + c >= rank) { digit = static_cast<uint32_t>(bin); rank -= acc; break; }
                 acc += c;
             }
             prefix |= (digit << static_cast<uint32_t>(shift));
@@ -6709,8 +7031,7 @@ struct EsimdQsaSelectTopKBlocksKernel {
             esimd::barrier();
         }
 
-        int my_gt = 0;
-        int my_eq = 0;
+        int my_gt = 0, my_eq = 0;
         int b = b_start;
         for (; b + 32 <= b_end; b += 32) {
             esimd_simd<float, 32> sv = esimd::block_load<float, 32>(sc + b);
@@ -6723,28 +7044,28 @@ struct EsimdQsaSelectTopKBlocksKernel {
             if (ord > prefix) ++my_gt;
             else if (ord == prefix) ++my_eq;
         }
-        esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kCntGtOff + tid * 4), my_gt);
-        esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kCntEqOff + tid * 4), my_eq);
+        esimd::slm_scalar_store<int32_t>(kCntGtOff + static_cast<uint32_t>(tid * 4), my_gt);
+        esimd::slm_scalar_store<int32_t>(kCntEqOff + static_cast<uint32_t>(tid * 4), my_eq);
         esimd::barrier();
 
         if (tid == 0) {
             int eq_before = 0;
             int out_off = 0;
             for (int t = 0; t < kWg; ++t) {
-                const int cg = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kCntGtOff + t * 4));
-                const int ce = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kCntEqOff + t * 4));
+                const int cg = esimd::slm_scalar_load<int32_t>(kCntGtOff + static_cast<uint32_t>(t * 4));
+                const int ce = esimd::slm_scalar_load<int32_t>(kCntEqOff + static_cast<uint32_t>(t * 4));
                 const int rem_eq = rank - eq_before;
                 const int ties = (rem_eq <= 0) ? 0 : (ce < rem_eq ? ce : rem_eq);
-                esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kTiesOff + t * 4), ties);
-                esimd::slm_scalar_store<int32_t>(static_cast<uint32_t>(kOffOutOff + t * 4), out_off);
+                esimd::slm_scalar_store<int32_t>(kTiesOff + static_cast<uint32_t>(t * 4), ties);
+                esimd::slm_scalar_store<int32_t>(kOffOutOff + static_cast<uint32_t>(t * 4), out_off);
                 eq_before += ce;
                 out_off += cg + ties;
             }
         }
         esimd::barrier();
 
-        int ties = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kTiesOff + tid * 4));
-        int off = esimd::slm_scalar_load<int32_t>(static_cast<uint32_t>(kOffOutOff + tid * 4));
+        int ties = esimd::slm_scalar_load<int32_t>(kTiesOff + static_cast<uint32_t>(tid * 4));
+        int off = esimd::slm_scalar_load<int32_t>(kOffOutOff + static_cast<uint32_t>(tid * 4));
         if (my_gt == 0 && ties == 0) return;
 
         b = b_start;
@@ -6756,23 +7077,15 @@ struct EsimdQsaSelectTopKBlocksKernel {
             if ((gt_m | eq_m) != 0u) {
                 for (int l = 0; l < 32; ++l) {
                     const uint32_t bit = 1u << l;
-                    if ((gt_m & bit) != 0u) {
-                        out[off++] = b + l;
-                    } else if ((eq_m & bit) != 0u && ties > 0) {
-                        out[off++] = b + l;
-                        --ties;
-                    }
+                    if ((gt_m & bit) != 0u) out[off++] = b + l;
+                    else if ((eq_m & bit) != 0u && ties > 0) { out[off++] = b + l; --ties; }
                 }
             }
         }
         for (; b < b_end; ++b) {
             const uint32_t ord = qsa_score_to_ord32_scalar(sc[b]);
-            if (ord > prefix) {
-                out[off++] = b;
-            } else if (ord == prefix && ties > 0) {
-                out[off++] = b;
-                --ties;
-            }
+            if (ord > prefix) out[off++] = b;
+            else if (ord == prefix && ties > 0) { out[off++] = b; --ties; }
         }
     }
 };
@@ -6839,34 +7152,47 @@ std::string append_qsa_score_and_select_blocks_ctrl_l0(
         rows < 1 || rows > 4 || score_stride <= 0 || block_topk <= 0) {
         throw AurexException("append_qsa_score_and_select_blocks_ctrl_l0: invalid args");
     }
-    const int wgs_per_row = 64;
-    using K1 = EsimdQsaScoreCompressedKKernel;
-    if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K1::kWg, K1::kWg), K1{nullptr,nullptr,nullptr,nullptr,0,0,1});
-    ze_kernel_handle_t zk1 = ctx.kernel_registry().get_or_load<K1>(ctx, "esimd_qsa_score_compressed_k", 7).ze_kernel;
+    const int total_wgs = 64;
+    constexpr int kBins = EsimdQsaScoreHistCompressedKKernel::kBins;
+    const size_t hist_bytes = static_cast<size_t>(rows) * static_cast<size_t>(total_wgs) *
+                              static_cast<size_t>(kBins) * sizeof(uint16_t);
+    uint16_t* wg_hist = static_cast<uint16_t*>(ctx.scratch_buffer(hist_bytes));
+
+    using K1 = EsimdQsaScoreHistCompressedKKernel;
+    if (false) ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(K1::kWg, K1::kWg),
+        K1{nullptr, nullptr, nullptr, nullptr, nullptr, 1, 0, 0, 1});
+    ze_kernel_handle_t zk1 = ctx.kernel_registry().get_or_load<K1>(ctx, "esimd_qsa_score_hist256_compressed_k", 9).ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk1, 0, sizeof(indexer_q), &indexer_q), "qsa_sc a0");
     ze_check(zeKernelSetArgumentValue(zk1, 1, sizeof(compressed_k), &compressed_k), "qsa_sc a1");
     ze_check(zeKernelSetArgumentValue(zk1, 2, sizeof(scores_buf), &scores_buf), "qsa_sc a2");
-    ze_check(zeKernelSetArgumentValue(zk1, 3, sizeof(d_ctrl), &d_ctrl), "qsa_sc a3");
-    ze_check(zeKernelSetArgumentValue(zk1, 4, sizeof(score_stride), &score_stride), "qsa_sc a4");
-    ze_check(zeKernelSetArgumentValue(zk1, 5, sizeof(block_topk), &block_topk), "qsa_sc a5");
-    ze_check(zeKernelSetArgumentValue(zk1, 6, sizeof(wgs_per_row), &wgs_per_row), "qsa_sc a6");
+    ze_check(zeKernelSetArgumentValue(zk1, 3, sizeof(wg_hist), &wg_hist), "qsa_sc a3");
+    ze_check(zeKernelSetArgumentValue(zk1, 4, sizeof(d_ctrl), &d_ctrl), "qsa_sc a4");
+    ze_check(zeKernelSetArgumentValue(zk1, 5, sizeof(rows), &rows), "qsa_sc a5");
+    ze_check(zeKernelSetArgumentValue(zk1, 6, sizeof(score_stride), &score_stride), "qsa_sc a6");
+    ze_check(zeKernelSetArgumentValue(zk1, 7, sizeof(block_topk), &block_topk), "qsa_sc a7");
+    ze_check(zeKernelSetArgumentValue(zk1, 8, sizeof(total_wgs), &total_wgs), "qsa_sc a8");
     ze_check(zeKernelSetGroupSize(zk1, K1::kWg, 1, 1), "setGroupSize(qsa_sc)");
-    ze_group_count_t gc1{static_cast<uint32_t>(rows * wgs_per_row), 1, 1};
+    ze_group_count_t gc1{static_cast<uint32_t>(total_wgs), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr), "append(qsa_sc)");
     ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(qsa_sc)");
 
-    using K2 = EsimdQsaSelectTopKBlocksKernel;
-    if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K2::kWg, K2::kWg), K2{nullptr,nullptr,nullptr,0,0});
-    ze_kernel_handle_t zk2 = ctx.kernel_registry().get_or_load<K2>(ctx, "esimd_qsa_select_topk_blocks", 5).ze_kernel;
+    using K2 = EsimdQsaSelectTopKBlocksFastKernel;
+    if (false) ctx.sycl_queue().parallel_for(
+        sycl::nd_range<1>(K2::kWg, K2::kWg),
+        K2{nullptr, nullptr, nullptr, nullptr, 0, 0, 1});
+    ze_kernel_handle_t zk2 = ctx.kernel_registry().get_or_load<K2>(ctx, "esimd_qsa_select_topk256_blocks", 7).ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk2, 0, sizeof(scores_buf), &scores_buf), "qsa_sel a0");
-    ze_check(zeKernelSetArgumentValue(zk2, 1, sizeof(active_blocks_out), &active_blocks_out), "qsa_sel a1");
-    ze_check(zeKernelSetArgumentValue(zk2, 2, sizeof(d_ctrl), &d_ctrl), "qsa_sel a2");
-    ze_check(zeKernelSetArgumentValue(zk2, 3, sizeof(score_stride), &score_stride), "qsa_sel a3");
-    ze_check(zeKernelSetArgumentValue(zk2, 4, sizeof(block_topk), &block_topk), "qsa_sel a4");
+    ze_check(zeKernelSetArgumentValue(zk2, 1, sizeof(wg_hist), &wg_hist), "qsa_sel a1");
+    ze_check(zeKernelSetArgumentValue(zk2, 2, sizeof(active_blocks_out), &active_blocks_out), "qsa_sel a2");
+    ze_check(zeKernelSetArgumentValue(zk2, 3, sizeof(d_ctrl), &d_ctrl), "qsa_sel a3");
+    ze_check(zeKernelSetArgumentValue(zk2, 4, sizeof(score_stride), &score_stride), "qsa_sel a4");
+    ze_check(zeKernelSetArgumentValue(zk2, 5, sizeof(block_topk), &block_topk), "qsa_sel a5");
+    ze_check(zeKernelSetArgumentValue(zk2, 6, sizeof(total_wgs), &total_wgs), "qsa_sel a6");
     ze_check(zeKernelSetGroupSize(zk2, K2::kWg, 1, 1), "setGroupSize(qsa_sel)");
     ze_group_count_t gc2{static_cast<uint32_t>(rows), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr), "append(qsa_sel)");
-    return "esimd_qsa_score_and_select_blocks";
+    return "esimd_qsa_score_and_select_blocks_fast";
 }
 
 } // namespace detail
