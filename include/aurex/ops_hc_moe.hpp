@@ -596,19 +596,31 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
     const bf16* h, float* down_acc, int num_experts, int top_k,
     int intermediate, int hidden);
 
+// Omitting mode keeps Slot dispatch at source level. The C++ signatures
+// changed, so rebuild callers against this header.
+// Two Top-8 rows at H=2048, I=512 support optional weight reuse modes.
+// Pair requires distinct IDs within each row. Duplicates can leave ranks
+// unwritten or cause concurrent writes. Use Slot or TileCachedL1L2 if IDs may repeat.
+// TileCachedL1L2 interleaves tiles across slots and requests L1/L2 caching.
+// Other valid shapes fall back to Slot. Callers must still satisfy the original
+// alignment and dimension requirements (Gate+Up: H divisible by 256, I by 32,
+// Down: H and I divisible by 128). Nonresident outputs remain untouched.
+// Invalid mode values throw AurexException even for fallback shapes.
+enum class RoutedMoeMode { Slot = 0, Pair = 1, TileCachedL1L2 = 2 };
+
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const float* nested_qmap,
     const bf16* x, bf16* h, int num_tokens, int top_k,
-    int hidden, int intermediate);
+    int hidden, int intermediate, RoutedMoeMode mode = RoutedMoeMode::Slot);
 
 std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeNf4NestedSlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const float* nested_qmap,
     const bf16* h, float* down_acc, int num_tokens, int top_k,
-    int intermediate, int hidden);
+    int intermediate, int hidden, RoutedMoeMode mode = RoutedMoeMode::Slot);
 
 std::string append_sdpa_decode_qsa_d256_ctrl_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -679,10 +691,11 @@ std::string append_router_softmax_topk512_bf16_l0(
     const bf16* router_scores, int* expert_ids, float* expert_weights,
     int tokens, int top_k, bool norm_topk_prob = true);
 
+// Optional device_ids mirrors the same [tokens, top_k] indices for GPU consumers.
 std::string append_router_softmax_topk256_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* router_scores, int* expert_ids, float* expert_weights,
-    int tokens, int top_k, bool norm_topk_prob = true);
+    int tokens, int top_k, bool norm_topk_prob = true, int* device_ids = nullptr);
 
 std::string append_moe_ordered_accumulate_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
