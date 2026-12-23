@@ -720,6 +720,89 @@ TensorId GraphBuilder::gemm_nf4_gate_up_swiglu_bf16(TensorId a, TensorId w_packe
     return out;
 }
 
+TensorId GraphBuilder::embedding_lookup_mlx_affine_bf16(TensorId w_packed, TensorId scales,
+                                                        TensorId biases, TensorId token_id,
+                                                        int bits, int group_size, TensorId out) {
+    ensure_not_compiled("embedding_lookup_mlx_affine_bf16");
+    const TensorView vw = tensors_.at(w_packed.id).view;
+    const TensorView vt = tensors_.at(token_id.id).view;
+    const int64_t K = (vw.dtype == DType::U32) ? (vw.shape[1] * (32 / bits))
+                                               : (vw.shape[1] * (8 / bits));
+    out = ensure_out_2d(out, vt.numel(), K, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::EmbeddingLookupMlxAffineBF16;
+    node.in0 = w_packed;
+    node.in1 = scales;
+    node.in2 = biases;
+    node.in3 = token_id;
+    node.out = out;
+    node.iarg0 = bits;
+    node.iarg1 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemv_mlx_affine_bf16(TensorId w_packed, TensorId scales, TensorId biases,
+                                            TensorId x, int bits, int group_size, TensorId out) {
+    ensure_not_compiled("gemv_mlx_affine_bf16");
+    const TensorView vw = tensors_.at(w_packed.id).view;
+    const TensorView vx = tensors_.at(x.id).view;
+    out = (vx.ndim == 1) ? ensure_out_1d(out, vw.shape[0], DType::BF16)
+                         : ensure_out_2d(out, vx.shape[0], vw.shape[0], DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GemvMlxAffineBF16;
+    node.in0 = w_packed;
+    node.in1 = scales;
+    node.in2 = biases;
+    node.in3 = x;
+    node.out = out;
+    node.iarg0 = bits;
+    node.iarg1 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemv_mlx_affine_gate_up_swiglu_bf16(TensorId w_packed, TensorId scales,
+                                                           TensorId biases, TensorId x,
+                                                           int bits, int group_size, TensorId out) {
+    ensure_not_compiled("gemv_mlx_affine_gate_up_swiglu_bf16");
+    const TensorView vw = tensors_.at(w_packed.id).view;
+    const TensorView vx = tensors_.at(x.id).view;
+    const int64_t ff_dim = vw.shape[0] / 2;
+    out = (vx.ndim == 1) ? ensure_out_1d(out, ff_dim, DType::BF16)
+                         : ensure_out_2d(out, vx.shape[0], ff_dim, DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GemvMlxAffineGateUpSwiGLUBF16;
+    node.in0 = w_packed;
+    node.in1 = scales;
+    node.in2 = biases;
+    node.in3 = x;
+    node.out = out;
+    node.iarg0 = bits;
+    node.iarg1 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
+TensorId GraphBuilder::gemm_mlx_affine_bf16(TensorId a, TensorId w_packed, TensorId scales,
+                                            TensorId biases, int bits, int group_size, TensorId out) {
+    ensure_not_compiled("gemm_mlx_affine_bf16");
+    const TensorView va = tensors_.at(a.id).view;
+    const TensorView vw = tensors_.at(w_packed.id).view;
+    out = ensure_out_2d(out, va.shape[0], vw.shape[0], DType::BF16);
+    OpNode node;
+    node.kind = OpKind::GemmMlxAffineBF16;
+    node.in0 = a;
+    node.in1 = w_packed;
+    node.in2 = scales;
+    node.in3 = biases;
+    node.out = out;
+    node.iarg0 = bits;
+    node.iarg1 = group_size;
+    ops_.push_back(node);
+    return out;
+}
+
 TensorId GraphBuilder::argmax_bf16(TensorId logits, TensorId out, int32_t* host_out) {
     ensure_not_compiled("argmax_bf16");
     TensorId part_keys = alloc_virtual_1d(64, DType::I32);
@@ -2990,6 +3073,34 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
                     tensors_[op.in1.id].view, tensors_[op.in2.id].view,
                     tensors_[op.out.id].view, op.iarg0);
+                break;
+            case OpKind::EmbeddingLookupMlxAffineBF16:
+                label = detail::append_embedding_lookup_mlx_affine_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.in2.id].view,
+                    tensors_[op.in3.id].view, tensors_[op.out.id].view,
+                    op.iarg0, op.iarg1);
+                break;
+            case OpKind::GemvMlxAffineBF16:
+                label = detail::append_gemv_mlx_affine_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.in2.id].view,
+                    tensors_[op.in3.id].view, tensors_[op.out.id].view,
+                    op.iarg0, op.iarg1);
+                break;
+            case OpKind::GemvMlxAffineGateUpSwiGLUBF16:
+                label = detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.in2.id].view,
+                    tensors_[op.in3.id].view, tensors_[op.out.id].view,
+                    op.iarg0, op.iarg1);
+                break;
+            case OpKind::GemmMlxAffineBF16:
+                label = detail::append_gemm_mlx_affine_bf16_l0(
+                    ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
+                    tensors_[op.in1.id].view, tensors_[op.in2.id].view,
+                    tensors_[op.in3.id].view, tensors_[op.out.id].view,
+                    op.iarg0, op.iarg1);
                 break;
             case OpKind::ArgmaxBF16:
                 label = detail::append_argmax_bf16_l0(

@@ -228,6 +228,25 @@ public:
     TensorId gemm_int4_bf16(TensorId a, TensorId w_packed, TensorId scales,
                             int group_size = 64, TensorId out = {});
 
+    // --- MLX Affine 4-bit / 8-bit Quantized Ops ---
+    TensorId embedding_lookup_mlx_affine_bf16(TensorId w_packed, TensorId scales,
+                                              TensorId biases, TensorId token_id,
+                                              int bits, int group_size = 64,
+                                              TensorId out = {});
+
+    TensorId gemv_mlx_affine_bf16(TensorId w_packed, TensorId scales, TensorId biases,
+                                  TensorId x, int bits, int group_size = 64,
+                                  TensorId out = {});
+
+    TensorId gemv_mlx_affine_gate_up_swiglu_bf16(TensorId w_packed, TensorId scales,
+                                                 TensorId biases, TensorId x,
+                                                 int bits, int group_size = 64,
+                                                 TensorId out = {});
+
+    TensorId gemm_mlx_affine_bf16(TensorId a, TensorId w_packed, TensorId scales,
+                                  TensorId biases, int bits, int group_size = 64,
+                                  TensorId out = {});
+
     // --- Domain-I Pointwise / Reduction Ops (eligible for Tier-2 & Tier-3 Fusion) ---
     TensorId bias_add_bf16(TensorId x, TensorId bias, TensorId out = {});
     TensorId silu_bf16(TensorId x, TensorId out = {});
@@ -499,6 +518,10 @@ private:
         SdpaDecodeBF16Ctrl,
         FusedGateUpSwiGLUBF16,
         GemmNF4GateUpSwiGLUBF16,
+        EmbeddingLookupMlxAffineBF16,
+        GemvMlxAffineBF16,
+        GemvMlxAffineGateUpSwiGLUBF16,
+        GemmMlxAffineBF16,
         ArgmaxBF16,
         CustomL0Node,
         Tier3FusedCluster,

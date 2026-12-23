@@ -280,6 +280,30 @@ std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
                                      const TensorView& scales, const TensorView& C,
                                      int group_size);
 
+std::string append_embedding_lookup_mlx_affine_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
+    const TensorView& token_ids, const TensorView& out,
+    int bits, int group_size);
+
+std::string append_gemv_mlx_affine_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
+    const TensorView& x, const TensorView& y,
+    int bits, int group_size);
+
+std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
+    const TensorView& x, const TensorView& y,
+    int bits, int group_size);
+
+std::string append_gemm_mlx_affine_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& A, const TensorView& W_packed,
+    const TensorView& scales, const TensorView& biases,
+    const TensorView& C, int bits, int group_size);
+
 std::string append_bias_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                     const TensorView& x, const TensorView& bias,
                                     const TensorView& out);

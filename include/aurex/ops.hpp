@@ -270,4 +270,5 @@ sycl::event launch_doorbell_pingpong(Context& ctx, DoorbellBlock* doorbell,
 #include "aurex/ops_conv_pool.hpp"
 #include "aurex/ops_fp16.hpp"
 #include "aurex/ops_moe_quant.hpp"
+#include "aurex/ops_mlx_quant.hpp"
 #include "aurex/ops_eltwise_ext.hpp"

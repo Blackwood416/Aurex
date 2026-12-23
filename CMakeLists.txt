@@ -97,6 +97,7 @@ add_library(aurex STATIC
     src/kernels/sdpa_bf16.cpp
     src/kernels/quant_int4_nf4.cpp
     src/kernels/quant_nf4_gemm.cpp
+    src/kernels/quant_mlx_affine.cpp
     src/kernels/hybrid_decode_ops.cpp
     src/kernels/hc_moe_decode_ops.cpp
     src/kernels/llm_ext_ops.cpp
@@ -221,6 +222,10 @@ if(AUREX_BUILD_TESTS)
     target_link_libraries(test_moe_quant PRIVATE Aurex::aurex)
     add_test(NAME moe_quant_tests COMMAND test_moe_quant)
 
+    add_executable(test_mlx_quant tests/test_mlx_quant.cpp)
+    target_link_libraries(test_mlx_quant PRIVATE Aurex::aurex)
+    add_test(NAME mlx_quant_tests COMMAND test_mlx_quant)
+
     add_executable(test_tier3_eltwise tests/test_tier3_eltwise.cpp)
     target_link_libraries(test_tier3_eltwise PRIVATE Aurex::aurex)
     add_test(NAME tier3_eltwise_tests COMMAND test_tier3_eltwise)
@@ -232,6 +237,7 @@ if(AUREX_BUILD_TESTS)
     set_tests_properties(aurex_conv_pool_tests PROPERTIES LABELS "gpu;aurex" RESOURCE_LOCK aila_gpu TIMEOUT 300)
     set_tests_properties(aurex_fp16_tests PROPERTIES LABELS "gpu;aurex" RESOURCE_LOCK aila_gpu TIMEOUT 300)
     set_tests_properties(moe_quant_tests PROPERTIES LABELS "gpu;aurex" RESOURCE_LOCK aila_gpu TIMEOUT 300)
+    set_tests_properties(mlx_quant_tests PROPERTIES LABELS "gpu;aurex" RESOURCE_LOCK aila_gpu TIMEOUT 300)
     set_tests_properties(tier3_eltwise_tests PROPERTIES LABELS "gpu;aurex" RESOURCE_LOCK aila_gpu TIMEOUT 300)
 endif()
 
