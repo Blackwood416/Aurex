@@ -1069,7 +1069,10 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_std_ovl_body(
     int N,
     int K) {
     constexpr int kWgThreads = RowsPerWG * KSplit;
-    constexpr int kSlmBytes = kLut256Half2Bytes + (KSplit > 1 ? kWgThreads * StaticRows * 4 : 0);
+    constexpr int kStageBytes = (KSplit > 1 ? kWgThreads * StaticRows * 4 : 0);
+    constexpr int kTileOff = (kLut256Half2Bytes + kStageBytes + 127) & ~127;
+    constexpr int kTileBytes = (RowsPerWG >= 8) ? (RowsPerWG * StaticRows * 2) : 0;
+    constexpr int kSlmBytes = kTileOff + kTileBytes;
     esimd::slm_init<kSlmBytes>();
 
     const int lid = static_cast<int>(it.get_local_linear_id());
@@ -1081,10 +1084,14 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_std_ovl_body(
     }
     esimd::barrier();
 
+    const int row_base = static_cast<int>(it.get_group(0)) * RowsPerWG;
     const int local_row = lid / KSplit;
     const int k_tid = lid % KSplit;
-    const int n = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
+    const int n = row_base + local_row;
     const bool valid_row = (n < N);
+    const bool coalesce = (RowsPerWG >= 8) && ((row_base + RowsPerWG) <= N) &&
+                          ((N & 7) == 0) &&
+                          ((reinterpret_cast<std::uintptr_t>(Y) & 15u) == 0);
     if constexpr (KSplit == 1) {
         if (!valid_row) return;
     }
@@ -1230,6 +1237,27 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_std_ovl_body(
     }
 
     if constexpr (KSplit == 1) {
+        if constexpr (RowsPerWG >= 8) {
+            if (coalesce) {
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    esimd::slm_scalar_store<uint16_t>(
+                        kTileOff + (r * RowsPerWG + local_row) * 2,
+                        sycl::bit_cast<uint16_t>(bf16(sums[r])));
+                }
+                esimd::barrier();
+                if (lid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<uint16_t, RowsPerWG> tile =
+                            esimd::slm_block_load<uint16_t, RowsPerWG>(kTileOff + r * RowsPerWG * 2);
+                        esimd::block_store<uint16_t, RowsPerWG>(
+                            reinterpret_cast<uint16_t*>(Y + static_cast<size_t>(r) * N + row_base), tile);
+                    }
+                }
+                return;
+            }
+        }
 #pragma unroll
         for (int r = 0; r < StaticRows; ++r) {
             Y[static_cast<size_t>(r) * N + n] = bf16(sums[r]);
@@ -1240,6 +1268,35 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_std_ovl_body(
             esimd::slm_scalar_store<float>(kLut256Half2Bytes + (lid * StaticRows + r) * 4, sums[r]);
         }
         esimd::barrier();
+        if constexpr (RowsPerWG >= 8) {
+            if (coalesce) {
+                if (k_tid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        float total = sums[r];
+#pragma unroll
+                        for (int t = 1; t < KSplit; ++t) {
+                            total += esimd::slm_scalar_load<float>(
+                                kLut256Half2Bytes + ((local_row * KSplit + t) * StaticRows + r) * 4);
+                        }
+                        esimd::slm_scalar_store<uint16_t>(
+                            kTileOff + (r * RowsPerWG + local_row) * 2,
+                            sycl::bit_cast<uint16_t>(bf16(total)));
+                    }
+                }
+                esimd::barrier();
+                if (lid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<uint16_t, RowsPerWG> tile =
+                            esimd::slm_block_load<uint16_t, RowsPerWG>(kTileOff + r * RowsPerWG * 2);
+                        esimd::block_store<uint16_t, RowsPerWG>(
+                            reinterpret_cast<uint16_t*>(Y + static_cast<size_t>(r) * N + row_base), tile);
+                    }
+                }
+                return;
+            }
+        }
         if (valid_row && k_tid == 0) {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
@@ -1266,7 +1323,10 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_custom_body(
     int N,
     int K) {
     constexpr int kWgThreads = RowsPerWG * KSplit;
-    constexpr int kSlmBytes = kLut256Half2Bytes + (KSplit > 1 ? kWgThreads * StaticRows * 4 : 0);
+    constexpr int kStageBytes = (KSplit > 1 ? kWgThreads * StaticRows * 4 : 0);
+    constexpr int kTileOff = (kLut256Half2Bytes + kStageBytes + 127) & ~127;
+    constexpr int kTileBytes = (RowsPerWG >= 8) ? (RowsPerWG * StaticRows * 2) : 0;
+    constexpr int kSlmBytes = kTileOff + kTileBytes;
     esimd::slm_init<kSlmBytes>();
 
     const int lid = static_cast<int>(it.get_local_linear_id());
@@ -1278,10 +1338,14 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_custom_body(
     }
     esimd::barrier();
 
+    const int row_base = static_cast<int>(it.get_group(0)) * RowsPerWG;
     const int local_row = lid / KSplit;
     const int k_tid = lid % KSplit;
-    const int n = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
+    const int n = row_base + local_row;
     const bool valid_row = (n < N);
+    const bool coalesce = (RowsPerWG >= 8) && ((row_base + RowsPerWG) <= N) &&
+                          ((N & 7) == 0) &&
+                          ((reinterpret_cast<std::uintptr_t>(Y) & 15u) == 0);
     if constexpr (KSplit == 1) {
         if (!valid_row) return;
     }
@@ -1375,6 +1439,27 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_custom_body(
     }
 
     if constexpr (KSplit == 1) {
+        if constexpr (RowsPerWG >= 8) {
+            if (coalesce) {
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    esimd::slm_scalar_store<uint16_t>(
+                        kTileOff + (r * RowsPerWG + local_row) * 2,
+                        sycl::bit_cast<uint16_t>(bf16(sums[r])));
+                }
+                esimd::barrier();
+                if (lid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<uint16_t, RowsPerWG> tile =
+                            esimd::slm_block_load<uint16_t, RowsPerWG>(kTileOff + r * RowsPerWG * 2);
+                        esimd::block_store<uint16_t, RowsPerWG>(
+                            reinterpret_cast<uint16_t*>(Y + static_cast<size_t>(r) * N + row_base), tile);
+                    }
+                }
+                return;
+            }
+        }
 #pragma unroll
         for (int r = 0; r < StaticRows; ++r) {
             Y[static_cast<size_t>(r) * N + n] = bf16(sums[r]);
@@ -1385,6 +1470,35 @@ SYCL_ESIMD_FUNCTION inline void esimd_nf4_gemv_custom_body(
             esimd::slm_scalar_store<float>(kLut256Half2Bytes + (lid * StaticRows + r) * 4, sums[r]);
         }
         esimd::barrier();
+        if constexpr (RowsPerWG >= 8) {
+            if (coalesce) {
+                if (k_tid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        float total = sums[r];
+#pragma unroll
+                        for (int t = 1; t < KSplit; ++t) {
+                            total += esimd::slm_scalar_load<float>(
+                                kLut256Half2Bytes + ((local_row * KSplit + t) * StaticRows + r) * 4);
+                        }
+                        esimd::slm_scalar_store<uint16_t>(
+                            kTileOff + (r * RowsPerWG + local_row) * 2,
+                            sycl::bit_cast<uint16_t>(bf16(total)));
+                    }
+                }
+                esimd::barrier();
+                if (lid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<uint16_t, RowsPerWG> tile =
+                            esimd::slm_block_load<uint16_t, RowsPerWG>(kTileOff + r * RowsPerWG * 2);
+                        esimd::block_store<uint16_t, RowsPerWG>(
+                            reinterpret_cast<uint16_t*>(Y + static_cast<size_t>(r) * N + row_base), tile);
+                    }
+                }
+                return;
+            }
+        }
         if (valid_row && k_tid == 0) {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
@@ -1941,15 +2055,22 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gemv_body(
     int N,
     int K) {
     constexpr int kWgThreads = RowsPerWG * KSplit;
-    if constexpr (KSplit > 1) {
-        esimd::slm_init<kWgThreads * StaticRows * 4>();
+    constexpr int kStageBytes = (KSplit > 1 ? kWgThreads * StaticRows * 4 : 0);
+    constexpr int kTileOff = (kStageBytes + 127) & ~127;
+    constexpr int kTileBytes = (RowsPerWG >= 8) ? (RowsPerWG * StaticRows * 2) : 0;
+    if constexpr ((kTileOff + kTileBytes) > 0) {
+        esimd::slm_init<kTileOff + kTileBytes>();
     }
 
     const int lid = static_cast<int>(it.get_local_linear_id());
+    const int row_base = static_cast<int>(it.get_group(0)) * RowsPerWG;
     const int local_row = lid / KSplit;
     const int k_tid = lid % KSplit;
-    const int n = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
+    const int n = row_base + local_row;
     const bool valid_row = (n < N);
+    const bool coalesce = (RowsPerWG >= 8) && ((row_base + RowsPerWG) <= N) &&
+                          ((N & 7) == 0) &&
+                          ((reinterpret_cast<std::uintptr_t>(Y) & 15u) == 0);
     if constexpr (KSplit == 1) {
         if (!valid_row) return;
     }
@@ -2041,6 +2162,27 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gemv_body(
     }
 
     if constexpr (KSplit == 1) {
+        if constexpr (RowsPerWG >= 8) {
+            if (coalesce) {
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    esimd::slm_scalar_store<uint16_t>(
+                        kTileOff + (r * RowsPerWG + local_row) * 2,
+                        sycl::bit_cast<uint16_t>(bf16(sums[r])));
+                }
+                esimd::barrier();
+                if (lid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<uint16_t, RowsPerWG> tile =
+                            esimd::slm_block_load<uint16_t, RowsPerWG>(kTileOff + r * RowsPerWG * 2);
+                        esimd::block_store<uint16_t, RowsPerWG>(
+                            reinterpret_cast<uint16_t*>(Y + static_cast<size_t>(r) * N + row_base), tile);
+                    }
+                }
+                return;
+            }
+        }
 #pragma unroll
         for (int r = 0; r < StaticRows; ++r) {
             Y[static_cast<size_t>(r) * N + n] = bf16(sums[r]);
@@ -2051,6 +2193,34 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gemv_body(
             esimd::slm_scalar_store<float>((lid * StaticRows + r) * 4, sums[r]);
         }
         esimd::barrier();
+        if constexpr (RowsPerWG >= 8) {
+            if (coalesce) {
+                if (k_tid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        float total = sums[r];
+#pragma unroll
+                        for (int t = 1; t < KSplit; ++t) {
+                            total += esimd::slm_scalar_load<float>(((local_row * KSplit + t) * StaticRows + r) * 4);
+                        }
+                        esimd::slm_scalar_store<uint16_t>(
+                            kTileOff + (r * RowsPerWG + local_row) * 2,
+                            sycl::bit_cast<uint16_t>(bf16(total)));
+                    }
+                }
+                esimd::barrier();
+                if (lid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<uint16_t, RowsPerWG> tile =
+                            esimd::slm_block_load<uint16_t, RowsPerWG>(kTileOff + r * RowsPerWG * 2);
+                        esimd::block_store<uint16_t, RowsPerWG>(
+                            reinterpret_cast<uint16_t*>(Y + static_cast<size_t>(r) * N + row_base), tile);
+                    }
+                }
+                return;
+            }
+        }
         if (valid_row && k_tid == 0) {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
@@ -2090,15 +2260,22 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gate_up_swiglu_body(
     int ff_dim,
     int K) {
     constexpr int kWgThreads = RowsPerWG * KSplit;
-    if constexpr (KSplit > 1) {
-        esimd::slm_init<kWgThreads * StaticRows * 8>();
+    constexpr int kStageBytes = (KSplit > 1 ? kWgThreads * StaticRows * 8 : 0);
+    constexpr int kTileOff = (kStageBytes + 127) & ~127;
+    constexpr int kTileBytes = (RowsPerWG >= 8) ? (RowsPerWG * StaticRows * 2) : 0;
+    if constexpr ((kTileOff + kTileBytes) > 0) {
+        esimd::slm_init<kTileOff + kTileBytes>();
     }
 
     const int lid = static_cast<int>(it.get_local_linear_id());
+    const int row_base = static_cast<int>(it.get_group(0)) * RowsPerWG;
     const int local_row = lid / KSplit;
     const int k_tid = lid % KSplit;
-    const int row = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
+    const int row = row_base + local_row;
     const bool valid_row = (row < ff_dim);
+    const bool coalesce = (RowsPerWG >= 8) && ((row_base + RowsPerWG) <= ff_dim) &&
+                          ((ff_dim & 7) == 0) &&
+                          ((reinterpret_cast<std::uintptr_t>(Y) & 15u) == 0);
     if constexpr (KSplit == 1) {
         if (!valid_row) return;
     }
@@ -2208,6 +2385,28 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gate_up_swiglu_body(
     }
 
     if constexpr (KSplit == 1) {
+        if constexpr (RowsPerWG >= 8) {
+            if (coalesce) {
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    const float sig = 1.0f / (1.0f + sycl::exp(-gsums[r]));
+                    esimd::slm_scalar_store<uint16_t>(
+                        kTileOff + (r * RowsPerWG + local_row) * 2,
+                        sycl::bit_cast<uint16_t>(bf16((gsums[r] * sig) * usums[r])));
+                }
+                esimd::barrier();
+                if (lid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<uint16_t, RowsPerWG> tile =
+                            esimd::slm_block_load<uint16_t, RowsPerWG>(kTileOff + r * RowsPerWG * 2);
+                        esimd::block_store<uint16_t, RowsPerWG>(
+                            reinterpret_cast<uint16_t*>(Y + static_cast<size_t>(r) * ff_dim + row_base), tile);
+                    }
+                }
+                return;
+            }
+        }
 #pragma unroll
         for (int r = 0; r < StaticRows; ++r) {
             const float sig = 1.0f / (1.0f + sycl::exp(-gsums[r]));
@@ -2220,6 +2419,36 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gate_up_swiglu_body(
             esimd::slm_scalar_store<float>((lid * StaticRows + r) * 8 + 4, usums[r]);
         }
         esimd::barrier();
+        if constexpr (RowsPerWG >= 8) {
+            if (coalesce) {
+                if (k_tid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        float gt = gsums[r], ut = usums[r];
+#pragma unroll
+                        for (int t = 1; t < KSplit; ++t) {
+                            gt += esimd::slm_scalar_load<float>(((local_row * KSplit + t) * StaticRows + r) * 8 + 0);
+                            ut += esimd::slm_scalar_load<float>(((local_row * KSplit + t) * StaticRows + r) * 8 + 4);
+                        }
+                        const float sig = 1.0f / (1.0f + sycl::exp(-gt));
+                        esimd::slm_scalar_store<uint16_t>(
+                            kTileOff + (r * RowsPerWG + local_row) * 2,
+                            sycl::bit_cast<uint16_t>(bf16((gt * sig) * ut)));
+                    }
+                }
+                esimd::barrier();
+                if (lid == 0) {
+#pragma unroll
+                    for (int r = 0; r < StaticRows; ++r) {
+                        esimd_simd<uint16_t, RowsPerWG> tile =
+                            esimd::slm_block_load<uint16_t, RowsPerWG>(kTileOff + r * RowsPerWG * 2);
+                        esimd::block_store<uint16_t, RowsPerWG>(
+                            reinterpret_cast<uint16_t*>(Y + static_cast<size_t>(r) * ff_dim + row_base), tile);
+                    }
+                }
+                return;
+            }
+        }
         if (valid_row && k_tid == 0) {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
