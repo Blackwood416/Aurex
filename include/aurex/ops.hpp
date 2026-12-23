@@ -212,9 +212,18 @@ void gemv_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, cons
                                   const TensorView& x, const TensorView& y,
                                   int group_size = 64, const TensorView* quant_map = nullptr);
 
+// Weight-only symmetric INT4 GEMV (zero SLM LUT, ESIMD fast path for group_size==64, K%256==0, rows in [1,4]).
+// Supports both F32 and compact BF16 scales.
 void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
                     const TensorView& x, const TensorView& y,
                     int group_size = 64);
+
+// Fused Weight-only symmetric INT4 Gate+Up GEMV + SwiGLU (rows = 1..4):
+// W_packed: [2*ff_dim, K/2] U8, scales: [2*ff_dim, K/group_size] F32 or BF16,
+// x: [rows, K] or [K] BF16, y: [rows, ff_dim] or [ff_dim] BF16.
+void gemv_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
+                                   const TensorView& x, const TensorView& y,
+                                   int group_size = 64);
 
 // Weight-only 4-bit GEMM: C[M, N] = A[M, K] @ dequant(W_packed[N, K/2], scales)^T.
 // Uses ESIMD XMX dpasw<8,8> on-the-fly dequantization in SLM staging (zero extra dequant buffer).

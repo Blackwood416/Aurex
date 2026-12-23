@@ -720,6 +720,18 @@ std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(
     const TensorView& x, const TensorView& y,
     int group_size, const TensorView* quant_map);
 
+std::string append_gemv_int4_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
+std::string append_gemv_int4_gate_up_swiglu_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
 std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& full_qkv, const TensorView& q_norm, const TensorView& k_norm,
