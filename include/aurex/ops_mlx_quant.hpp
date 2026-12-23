@@ -3,7 +3,10 @@
 #include "aurex/context.hpp"
 #include "aurex/types.hpp"
 
+#include <level_zero/ze_api.h>
+
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace aurex {
@@ -86,5 +89,163 @@ void gemm_mlx_affine_bf16(Context& ctx,
                           const TensorView& biases,
                           const TensorView& C,
                           int bits, int group_size = 64);
+
+// =========================================================================
+// MLX 4-bit (group_size=64, BF16 scales/biases) Hyper-Connection & MoE Ops
+// =========================================================================
+
+// Compact 48-byte device slot descriptor for a single MLX 4-bit MoE expert
+// (concatenated [gate; up] rows and down projection).
+struct MoeMlx4SlotDesc {
+    const uint32_t* gate_up_weight = nullptr; // [2*I, H/8] u32 (LSB-first 4-bit)
+    const bf16*     gate_up_scales = nullptr; // [2*I, H/64] bf16
+    const bf16*     gate_up_biases = nullptr; // [2*I, H/64] bf16
+    const uint32_t* down_weight    = nullptr; // [H, I/8] u32
+    const bf16*     down_scales    = nullptr; // [H, I/64] bf16
+    const bf16*     down_biases    = nullptr; // [H, I/64] bf16
+};
+static_assert(sizeof(MoeMlx4SlotDesc) == 48, "MoeMlx4SlotDesc must be 48 bytes");
+
+// MLX 4-bit Hyper-Connection down projection + optional BF16 block_inject projection:
+//   w_down_packed : [lowrank, (groups*group_dim)/2] bytes (U32 LSB-first 4-bit)
+//   s_down, b_down: [lowrank, (groups*group_dim)/64] bf16
+//   w_inject      : optional [groups, groups*group_dim] bf16
+// Supports rows = 1..4 with weight reuse.
+void hc_decode_down_inject_mlx4_bf16(
+    Context& ctx,
+    const bf16* N,
+    const void* w_down_packed,
+    const bf16* s_down,
+    const bf16* b_down,
+    const bf16* w_inject,
+    bf16* act,
+    float* inj,
+    int lowrank,
+    int group_dim,
+    int groups,
+    int rows = 1);
+
+// MLX 4-bit Hyper-Connection up projection + sigmoid gate + stream mix reduction:
+//   w_up_packed : [groups*group_dim, lowrank/2] bytes (U32 LSB-first 4-bit)
+//   s_up, b_up  : [groups*group_dim, lowrank/64] bf16
+// Supports rows = 1..4, lowrank in {256, 320}, groups == 4.
+sycl::event hc_decode_up_mix_mlx4_bf16(
+    Context& ctx,
+    const bf16* act,
+    const void* w_up_packed,
+    const bf16* s_up,
+    const bf16* b_up,
+    const bf16* N,
+    bf16* x,
+    int lowrank,
+    int group_dim,
+    int groups,
+    int rows = 1);
+
+// Grouped MLX 4-bit MoE Gate+Up+SwiGLU for active experts (explicit slots).
+sycl::event moe_mlx4_gate_up_swiglu_bf16(
+    Context& ctx,
+    const MoeMlx4SlotDesc* slots,
+    const int* selected,
+    const int* token_ids,
+    const bf16* x,
+    bf16* h,
+    int num_experts,
+    int hidden,
+    int intermediate,
+    const sycl::event* dep_event = nullptr);
+
+// Grouped MLX 4-bit MoE Down projection to F32 rank accumulator (explicit slots).
+sycl::event moe_mlx4_down_to_rank_f32(
+    Context& ctx,
+    const MoeMlx4SlotDesc* slots,
+    const int* selected,
+    const int* ranks,
+    const int* token_ids,
+    const bf16* h,
+    float* down_acc,
+    int num_experts,
+    int top_k,
+    int intermediate,
+    int hidden,
+    const sycl::event* dep_event = nullptr);
+
+// Device-routed MLX 4-bit MoE decode (reads router_ids & layer_slot_map directly,
+// skipping non-resident cold experts with zero host round-trip).
+sycl::event moe_mlx4_gate_up_swiglu_routed_bf16(
+    Context& ctx,
+    const MoeMlx4SlotDesc* resident_slots,
+    const int* layer_slot_map,
+    const int* router_ids,
+    const bf16* x,
+    bf16* h,
+    int num_tokens,
+    int top_k,
+    int hidden,
+    int intermediate);
+
+sycl::event moe_mlx4_down_to_rank_routed_f32(
+    Context& ctx,
+    const MoeMlx4SlotDesc* resident_slots,
+    const int* layer_slot_map,
+    const int* router_ids,
+    const bf16* h,
+    float* down_acc,
+    int num_tokens,
+    int top_k,
+    int intermediate,
+    int hidden);
+
+namespace detail {
+
+std::string append_embedding_lookup_mlx_affine_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
+    const TensorView& token_ids, const TensorView& out,
+    int bits, int group_size = 64);
+
+std::string append_gemv_mlx_affine_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
+    const TensorView& x, const TensorView& y,
+    int bits, int group_size = 64);
+
+std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
+    const TensorView& x, const TensorView& y,
+    int bits, int group_size = 64);
+
+std::string append_gemm_mlx_affine_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& A, const TensorView& W_packed,
+    const TensorView& scales, const TensorView& biases,
+    const TensorView& C, int bits, int group_size = 64);
+
+std::string append_hc_decode_down_inject_mlx4_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* N, const void* w_down_packed, const bf16* s_down, const bf16* b_down,
+    const bf16* w_inject, bf16* act, float* inj,
+    int lowrank, int group_dim, int groups, int rows = 1);
+
+std::string append_hc_decode_up_mix_mlx4_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* act, const void* w_up_packed, const bf16* s_up, const bf16* b_up,
+    const bf16* N, bf16* x,
+    int lowrank, int group_dim, int groups, int rows = 1);
+
+std::string append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeMlx4SlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const bf16* x, bf16* h,
+    int num_tokens, int top_k, int hidden, int intermediate);
+
+std::string append_moe_mlx4_down_to_rank_routed_f32_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeMlx4SlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const bf16* h, float* down_acc,
+    int num_tokens, int top_k, int intermediate, int hidden);
+
+} // namespace detail
 
 } // namespace aurex

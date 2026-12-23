@@ -256,6 +256,322 @@ void run_suite(Context& ctx, int bits, int group_size, int M, int N, int K, cons
     }
 }
 
+void run_hc_mlx4_test(Context& ctx, int rows, int group_dim, int lowrank, const char* tag) {
+    constexpr int kGroups = 4;
+    const int hc_dim = kGroups * group_dim;
+    std::mt19937 rng(20261223u ^ static_cast<uint32_t>(rows * 37 + lowrank * 13));
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    std::vector<bf16> h_N(static_cast<size_t>(rows) * hc_dim);
+    for (auto& v : h_N) v = bf16(dist(rng));
+
+    std::vector<float> w_down_f(static_cast<size_t>(lowrank) * hc_dim);
+    std::vector<float> w_up_f(static_cast<size_t>(hc_dim) * lowrank);
+    std::vector<bf16> w_inj(static_cast<size_t>(kGroups) * hc_dim);
+    for (auto& v : w_down_f) v = dist(rng);
+    for (auto& v : w_up_f) v = dist(rng);
+    for (auto& v : w_inj) v = bf16(dist(rng));
+
+    std::vector<uint32_t> wd_p, wu_p;
+    std::vector<float> sd_f, bd_f, su_f, bu_f;
+    quantize_mlx_affine_host(w_down_f.data(), lowrank, hc_dim, 4, 64, wd_p, sd_f, bd_f);
+    quantize_mlx_affine_host(w_up_f.data(), hc_dim, lowrank, 4, 64, wu_p, su_f, bu_f);
+
+    std::vector<bf16> sd_b(sd_f.size()), bd_b(bd_f.size()), su_b(su_f.size()), bu_b(bu_f.size());
+    for (size_t i = 0; i < sd_f.size(); ++i) { sd_b[i] = bf16(sd_f[i]); bd_b[i] = bf16(bd_f[i]); }
+    for (size_t i = 0; i < su_f.size(); ++i) { su_b[i] = bf16(su_f[i]); bu_b[i] = bf16(bu_f[i]); }
+
+    auto deq_ref = [](const std::vector<uint32_t>& p, const std::vector<bf16>& s,
+                      const std::vector<bf16>& b, int N, int K) {
+        std::vector<float> out(static_cast<size_t>(N) * K);
+        const int ng = K / 64;
+        const int nw = K / 8;
+        for (int n = 0; n < N; ++n) {
+            for (int w = 0; w < nw; ++w) {
+                const uint32_t word = p[static_cast<size_t>(n) * nw + w];
+                const int g = (w * 8) / 64;
+                const float sc = static_cast<float>(s[static_cast<size_t>(n) * ng + g]);
+                const float bi = static_cast<float>(b[static_cast<size_t>(n) * ng + g]);
+                for (int j = 0; j < 8; ++j) {
+                    out[static_cast<size_t>(n) * K + w * 8 + j] =
+                        static_cast<float>((word >> (4 * j)) & 0xFu) * sc + bi;
+                }
+            }
+        }
+        return out;
+    };
+    auto wd_ref = deq_ref(wd_p, sd_b, bd_b, lowrank, hc_dim);
+    auto wu_ref = deq_ref(wu_p, su_b, bu_b, hc_dim, lowrank);
+
+    // CPU reference
+    std::vector<float> act_ref(static_cast<size_t>(rows) * lowrank);
+    std::vector<float> inj_ref(static_cast<size_t>(rows) * kGroups);
+    std::vector<float> x_ref(static_cast<size_t>(rows) * group_dim);
+    for (int r = 0; r < rows; ++r) {
+        for (int i = 0; i < lowrank; ++i) {
+            float acc = 0.0f;
+            for (int k = 0; k < hc_dim; ++k)
+                acc += wd_ref[static_cast<size_t>(i) * hc_dim + k] * static_cast<float>(h_N[static_cast<size_t>(r) * hc_dim + k]);
+            float v = static_cast<float>(bf16(acc)) * 0.25f;
+            act_ref[static_cast<size_t>(r) * lowrank + i] = static_cast<float>(bf16(v / (1.0f + std::exp(-v))));
+        }
+        for (int g = 0; g < kGroups; ++g) {
+            float acc = 0.0f;
+            for (int k = 0; k < hc_dim; ++k)
+                acc += static_cast<float>(w_inj[static_cast<size_t>(g) * hc_dim + k]) * static_cast<float>(h_N[static_cast<size_t>(r) * hc_dim + k]);
+            float v = static_cast<float>(bf16(acc)) * 0.25f;
+            inj_ref[static_cast<size_t>(r) * kGroups + g] = 2.0f / (1.0f + std::exp(-v));
+        }
+        for (int d = 0; d < group_dim; ++d) {
+            float mix = 0.0f;
+            for (int g = 0; g < kGroups; ++g) {
+                const size_t idx = static_cast<size_t>(g) * group_dim + d;
+                float dot = 0.0f;
+                for (int k = 0; k < lowrank; ++k)
+                    dot += wu_ref[idx * lowrank + k] * act_ref[static_cast<size_t>(r) * lowrank + k];
+                float u = static_cast<float>(bf16(dot));
+                float m = static_cast<float>(bf16(1.0f / (1.0f + std::exp(-u))));
+                mix += m * static_cast<float>(h_N[static_cast<size_t>(r) * hc_dim + idx]);
+            }
+            x_ref[static_cast<size_t>(r) * group_dim + d] = mix * 0.25f;
+        }
+    }
+
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+    auto* d_N = static_cast<bf16*>(arena.allocate(h_N.size() * sizeof(bf16), 64));
+    auto* d_wd = arena.allocate(wd_p.size() * sizeof(uint32_t), 64);
+    auto* d_sd = static_cast<bf16*>(arena.allocate(sd_b.size() * sizeof(bf16), 64));
+    auto* d_bd = static_cast<bf16*>(arena.allocate(bd_b.size() * sizeof(bf16), 64));
+    auto* d_wi = static_cast<bf16*>(arena.allocate(w_inj.size() * sizeof(bf16), 64));
+    auto* d_wu = arena.allocate(wu_p.size() * sizeof(uint32_t), 64);
+    auto* d_su = static_cast<bf16*>(arena.allocate(su_b.size() * sizeof(bf16), 64));
+    auto* d_bu = static_cast<bf16*>(arena.allocate(bu_b.size() * sizeof(bf16), 64));
+    auto* d_act = static_cast<bf16*>(arena.allocate(act_ref.size() * sizeof(bf16), 64));
+    auto* d_inj = static_cast<float*>(arena.allocate(inj_ref.size() * sizeof(float), 64));
+    auto* d_x = static_cast<bf16*>(arena.allocate(x_ref.size() * sizeof(bf16), 64));
+
+    ctx.copy_sync(d_N, h_N.data(), h_N.size() * sizeof(bf16));
+    ctx.copy_sync(d_wd, wd_p.data(), wd_p.size() * sizeof(uint32_t));
+    ctx.copy_sync(d_sd, sd_b.data(), sd_b.size() * sizeof(bf16));
+    ctx.copy_sync(d_bd, bd_b.data(), bd_b.size() * sizeof(bf16));
+    ctx.copy_sync(d_wi, w_inj.data(), w_inj.size() * sizeof(bf16));
+    ctx.copy_sync(d_wu, wu_p.data(), wu_p.size() * sizeof(uint32_t));
+    ctx.copy_sync(d_su, su_b.data(), su_b.size() * sizeof(bf16));
+    ctx.copy_sync(d_bu, bu_b.data(), bu_b.size() * sizeof(bf16));
+
+    // Eager SYCL
+    hc_decode_down_inject_mlx4_bf16(ctx, d_N, d_wd, d_sd, d_bd, d_wi, d_act, d_inj, lowrank, group_dim, kGroups, rows);
+    hc_decode_up_mix_mlx4_bf16(ctx, d_act, d_wu, d_su, d_bu, d_N, d_x, lowrank, group_dim, kGroups, rows);
+    ctx.sync_compute();
+
+    std::vector<bf16> got_act(act_ref.size()), got_x(x_ref.size());
+    std::vector<float> got_inj(inj_ref.size());
+    ctx.copy_sync(got_act.data(), d_act, got_act.size() * sizeof(bf16));
+    ctx.copy_sync(got_inj.data(), d_inj, got_inj.size() * sizeof(float));
+    ctx.copy_sync(got_x.data(), d_x, got_x.size() * sizeof(bf16));
+    check_close((std::string(tag) + "_down_eager").c_str(), got_act, act_ref, 3e-2f, 2e-2f);
+    check_close((std::string(tag) + "_up_eager").c_str(), got_x, x_ref, 3e-2f, 2e-2f);
+
+    // Native L0 command list
+    ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+    ze_command_list_handle_t cl = nullptr;
+    if (zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl) != ZE_RESULT_SUCCESS) {
+        std::printf("[FAIL] %s: zeCommandListCreate failed\n", tag);
+        ++g_failures;
+        return;
+    }
+    detail::append_hc_decode_down_inject_mlx4_bf16_l0(ctx, cl, d_N, d_wd, d_sd, d_bd, d_wi, d_act, d_inj, lowrank, group_dim, kGroups, rows);
+    zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
+    detail::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, cl, d_act, d_wu, d_su, d_bu, d_N, d_x, lowrank, group_dim, kGroups, rows);
+    zeCommandListClose(cl);
+    zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
+    ctx.sync_compute();
+    zeCommandListDestroy(cl);
+
+    ctx.copy_sync(got_act.data(), d_act, got_act.size() * sizeof(bf16));
+    ctx.copy_sync(got_x.data(), d_x, got_x.size() * sizeof(bf16));
+    check_close((std::string(tag) + "_down_l0").c_str(), got_act, act_ref, 3e-2f, 2e-2f);
+    check_close((std::string(tag) + "_up_l0").c_str(), got_x, x_ref, 3e-2f, 2e-2f);
+}
+
+void run_moe_mlx4_test(Context& ctx, int num_tokens, int top_k, int hidden, int intermediate, const char* tag) {
+    constexpr int kNumResSlots = 4;
+    constexpr int kNumTotalExperts = 16;
+    std::mt19937 rng(9876543u ^ static_cast<uint32_t>(hidden + num_tokens * 19));
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+
+    std::vector<bf16> h_x(static_cast<size_t>(num_tokens) * hidden);
+    for (auto& v : h_x) v = bf16(dist(rng));
+
+    DeviceArena arena(ctx, 128 * 1024 * 1024);
+    std::vector<MoeMlx4SlotDesc> h_slots(kNumResSlots);
+    std::vector<std::vector<float>> gu_refs(kNumResSlots), dn_refs(kNumResSlots);
+
+    auto deq_ref = [](const std::vector<uint32_t>& p, const std::vector<bf16>& s,
+                      const std::vector<bf16>& b, int N, int K) {
+        std::vector<float> out(static_cast<size_t>(N) * K);
+        const int ng = K / 64, nw = K / 8;
+        for (int n = 0; n < N; ++n)
+            for (int w = 0; w < nw; ++w) {
+                const uint32_t word = p[static_cast<size_t>(n) * nw + w];
+                const int g = (w * 8) / 64;
+                const float sc = static_cast<float>(s[static_cast<size_t>(n) * ng + g]);
+                const float bi = static_cast<float>(b[static_cast<size_t>(n) * ng + g]);
+                for (int j = 0; j < 8; ++j)
+                    out[static_cast<size_t>(n) * K + w * 8 + j] =
+                        static_cast<float>((word >> (4 * j)) & 0xFu) * sc + bi;
+            }
+        return out;
+    };
+
+    for (int s = 0; s < kNumResSlots; ++s) {
+        std::vector<float> gu_f(static_cast<size_t>(2 * intermediate) * hidden);
+        std::vector<float> dn_f(static_cast<size_t>(hidden) * intermediate);
+        for (auto& v : gu_f) v = dist(rng);
+        for (auto& v : dn_f) v = dist(rng);
+        std::vector<uint32_t> gup, dnp;
+        std::vector<float> gus, gub, dns, dnb;
+        quantize_mlx_affine_host(gu_f.data(), 2 * intermediate, hidden, 4, 64, gup, gus, gub);
+        quantize_mlx_affine_host(dn_f.data(), hidden, intermediate, 4, 64, dnp, dns, dnb);
+        std::vector<bf16> gus_b(gus.size()), gub_b(gub.size()), dns_b(dns.size()), dnb_b(dnb.size());
+        for (size_t i = 0; i < gus.size(); ++i) { gus_b[i] = bf16(gus[i]); gub_b[i] = bf16(gub[i]); }
+        for (size_t i = 0; i < dns.size(); ++i) { dns_b[i] = bf16(dns[i]); dnb_b[i] = bf16(dnb[i]); }
+        gu_refs[s] = deq_ref(gup, gus_b, gub_b, 2 * intermediate, hidden);
+        dn_refs[s] = deq_ref(dnp, dns_b, dnb_b, hidden, intermediate);
+
+        auto* d_guw = static_cast<uint32_t*>(arena.allocate(gup.size() * sizeof(uint32_t), 64));
+        auto* d_gus = static_cast<bf16*>(arena.allocate(gus_b.size() * sizeof(bf16), 64));
+        auto* d_gub = static_cast<bf16*>(arena.allocate(gub_b.size() * sizeof(bf16), 64));
+        auto* d_dnw = static_cast<uint32_t*>(arena.allocate(dnp.size() * sizeof(uint32_t), 64));
+        auto* d_dns = static_cast<bf16*>(arena.allocate(dns_b.size() * sizeof(bf16), 64));
+        auto* d_dnb = static_cast<bf16*>(arena.allocate(dnb_b.size() * sizeof(bf16), 64));
+        ctx.copy_sync(d_guw, gup.data(), gup.size() * sizeof(uint32_t));
+        ctx.copy_sync(d_gus, gus_b.data(), gus_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_gub, gub_b.data(), gub_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_dnw, dnp.data(), dnp.size() * sizeof(uint32_t));
+        ctx.copy_sync(d_dns, dns_b.data(), dns_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_dnb, dnb_b.data(), dnb_b.size() * sizeof(bf16));
+        h_slots[s] = MoeMlx4SlotDesc{d_guw, d_gus, d_gub, d_dnw, d_dns, d_dnb};
+    }
+
+    // Slot map: experts 1, 4, 7, 11 resident; others cold (-1)
+    std::vector<int> h_slot_map(kNumTotalExperts, -1);
+    h_slot_map[1] = 0; h_slot_map[4] = 1; h_slot_map[7] = 2; h_slot_map[11] = 3;
+    std::vector<int> h_router_ids(static_cast<size_t>(num_tokens) * top_k);
+    for (int i = 0; i < num_tokens * top_k; ++i) {
+        static constexpr int pattern[8] = {1, 2, 4, 5, 7, 9, 11, 13};
+        h_router_ids[i] = pattern[i % 8];
+    }
+
+    // Reference
+    const int total_slots = num_tokens * top_k;
+    std::vector<float> h_ref(static_cast<size_t>(total_slots) * intermediate, 0.0f);
+    std::vector<float> down_ref(static_cast<size_t>(total_slots) * hidden, -7.25f);
+    for (int idx = 0; idx < total_slots; ++idx) {
+        const int slot = h_slot_map[h_router_ids[idx]];
+        if (slot < 0) continue;
+        const int tok = idx / top_k;
+        for (int r = 0; r < intermediate; ++r) {
+            float g = 0.0f, u = 0.0f;
+            for (int k = 0; k < hidden; ++k) {
+                const float xv = static_cast<float>(h_x[static_cast<size_t>(tok) * hidden + k]);
+                g += gu_refs[slot][static_cast<size_t>(r) * hidden + k] * xv;
+                u += gu_refs[slot][static_cast<size_t>(r + intermediate) * hidden + k] * xv;
+            }
+            const float sw = (g / (1.0f + std::exp(-g))) * u;
+            h_ref[static_cast<size_t>(idx) * intermediate + r] = static_cast<float>(bf16(sw));
+        }
+        for (int o = 0; o < hidden; ++o) {
+            float acc = 0.0f;
+            for (int r = 0; r < intermediate; ++r) {
+                acc += dn_refs[slot][static_cast<size_t>(o) * intermediate + r] *
+                       h_ref[static_cast<size_t>(idx) * intermediate + r];
+            }
+            down_ref[static_cast<size_t>(idx) * hidden + o] = acc;
+        }
+    }
+
+    auto* d_slots = static_cast<MoeMlx4SlotDesc*>(arena.allocate(h_slots.size() * sizeof(MoeMlx4SlotDesc), 64));
+    auto* d_map = static_cast<int*>(arena.allocate(h_slot_map.size() * sizeof(int), 64));
+    auto* d_rids = static_cast<int*>(arena.allocate(h_router_ids.size() * sizeof(int), 64));
+    auto* d_x = static_cast<bf16*>(arena.allocate(h_x.size() * sizeof(bf16), 64));
+    auto* d_h = static_cast<bf16*>(arena.allocate(h_ref.size() * sizeof(bf16), 64));
+    auto* d_down = static_cast<float*>(arena.allocate(down_ref.size() * sizeof(float), 64));
+    ctx.copy_sync(d_slots, h_slots.data(), h_slots.size() * sizeof(MoeMlx4SlotDesc));
+    ctx.copy_sync(d_map, h_slot_map.data(), h_slot_map.size() * sizeof(int));
+    ctx.copy_sync(d_rids, h_router_ids.data(), h_router_ids.size() * sizeof(int));
+    ctx.copy_sync(d_x, h_x.data(), h_x.size() * sizeof(bf16));
+
+    // Sentinel fill to verify cold experts are untouched!
+    std::vector<float> init_down(down_ref.size(), -7.25f);
+    ctx.copy_sync(d_down, init_down.data(), init_down.size() * sizeof(float));
+
+    // Routed L0 test
+    ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+    ze_command_list_handle_t cl = nullptr;
+    zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
+    detail::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(ctx, cl, d_slots, d_map, d_rids, d_x, d_h, num_tokens, top_k, hidden, intermediate);
+    zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
+    detail::append_moe_mlx4_down_to_rank_routed_f32_l0(ctx, cl, d_slots, d_map, d_rids, d_h, d_down, num_tokens, top_k, intermediate, hidden);
+    zeCommandListClose(cl);
+    zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
+    ctx.sync_compute();
+    zeCommandListDestroy(cl);
+
+    std::vector<float> got_down(down_ref.size());
+    ctx.copy_sync(got_down.data(), d_down, got_down.size() * sizeof(float));
+    float max_diff = 0.0f;
+    int bad = 0;
+    for (size_t i = 0; i < down_ref.size(); ++i) {
+        const float d = std::fabs(got_down[i] - down_ref[i]);
+        if (d > max_diff) max_diff = d;
+        if (d > 4e-2f + 2e-2f * std::fabs(down_ref[i])) ++bad;
+    }
+    if (bad == 0) {
+        std::printf("[PASS] %s_routed_l0 (max_diff=%.5f)\n", tag, max_diff);
+    } else {
+        std::printf("[FAIL] %s_routed_l0 (bad=%d max_diff=%.5f)\n", tag, bad, max_diff);
+        ++g_failures;
+    }
+
+    // Explicit slots eager test (only resident slots)
+    std::vector<int> h_sel, h_toks, h_ranks;
+    for (int idx = 0; idx < total_slots; ++idx) {
+        const int sl = h_slot_map[h_router_ids[idx]];
+        if (sl >= 0) {
+            h_sel.push_back(sl);
+            h_toks.push_back(idx / top_k);
+            h_ranks.push_back(idx % top_k);
+        }
+    }
+    auto* d_sel = static_cast<int*>(arena.allocate(h_sel.size() * sizeof(int), 64));
+    auto* d_toks = static_cast<int*>(arena.allocate(h_toks.size() * sizeof(int), 64));
+    auto* d_ranks = static_cast<int*>(arena.allocate(h_ranks.size() * sizeof(int), 64));
+    ctx.copy_sync(d_sel, h_sel.data(), h_sel.size() * sizeof(int));
+    ctx.copy_sync(d_toks, h_toks.data(), h_toks.size() * sizeof(int));
+    ctx.copy_sync(d_ranks, h_ranks.data(), h_ranks.size() * sizeof(int));
+    ctx.copy_sync(d_down, init_down.data(), init_down.size() * sizeof(float));
+
+    auto ev = moe_mlx4_gate_up_swiglu_bf16(ctx, d_slots, d_sel, d_toks, d_x, d_h,
+                                           static_cast<int>(h_sel.size()), hidden, intermediate);
+    moe_mlx4_down_to_rank_f32(ctx, d_slots, d_sel, d_ranks, d_toks, d_h, d_down,
+                              static_cast<int>(h_sel.size()), top_k, intermediate, hidden, &ev);
+    ctx.sync_compute();
+    ctx.copy_sync(got_down.data(), d_down, got_down.size() * sizeof(float));
+    max_diff = 0.0f; bad = 0;
+    for (size_t i = 0; i < down_ref.size(); ++i) {
+        const float d = std::fabs(got_down[i] - down_ref[i]);
+        if (d > max_diff) max_diff = d;
+        if (d > 4e-2f + 2e-2f * std::fabs(down_ref[i])) ++bad;
+    }
+    if (bad == 0) {
+        std::printf("[PASS] %s_explicit_eager (max_diff=%.5f)\n", tag, max_diff);
+    } else {
+        std::printf("[FAIL] %s_explicit_eager (bad=%d max_diff=%.5f)\n", tag, bad, max_diff);
+        ++g_failures;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -285,6 +601,14 @@ int main() {
     run_suite<false>(ctx, 8, 64, 16, 128, 256, "mlx8_f32_m16_128x256");
     run_suite<true>(ctx, 4, 32, 1, 128, 192, "mlx4_bf16_gs32_fb");
     run_suite<true>(ctx, 8, 128, 2, 128, 256, "mlx8_bf16_gs128_fb");
+
+    // Qwen4-35B-A3B & Qwen3.8-Flash-Next MLX 4-bit HC & MoE tests (eager + native L0)
+    run_hc_mlx4_test(ctx, 1, 2048, 256, "hc_mlx4_35b_r1");
+    run_hc_mlx4_test(ctx, 2, 2048, 256, "hc_mlx4_35b_r2");
+    run_hc_mlx4_test(ctx, 1, 2560, 320, "hc_mlx4_38_r1");
+    run_moe_mlx4_test(ctx, 1, 8, 2048, 512, "moe_mlx4_35b_t1");
+    run_moe_mlx4_test(ctx, 2, 8, 2048, 512, "moe_mlx4_35b_t2");
+    run_moe_mlx4_test(ctx, 1, 8, 2560, 640, "moe_mlx4_38_t1");
 
     std::printf("\n=== Kernel Diagnostics (Spill & Private Mem Gate) ===\n");
     ctx.dump_kernel_diagnostics();
