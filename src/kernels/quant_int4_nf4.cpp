@@ -3056,6 +3056,9 @@ void gemm_int4_bf16(Context& ctx, const TensorView& A,
     int N = 0, K = 0, M = 0;
     validate_4bit_weights(W_packed, scales, group_size, nullptr, true, false, "gemm_int4_bf16", N, K);
     validate_4bit_gemm_io(A, C, N, K, "gemm_int4_bf16", M);
+    if (detail::try_esimd_int4_gemm_bf16(ctx, A, W_packed, scales, C, group_size)) {
+        return;
+    }
     const bool fast_ptr_aligned =
         ((reinterpret_cast<uintptr_t>(A.data) & 63u) == 0) &&
         ((reinterpret_cast<uintptr_t>(W_packed.data) & 15u) == 0) &&
@@ -3334,6 +3337,10 @@ std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
     int N = 0, K = 0, M = 0;
     validate_4bit_weights(W_packed, scales, group_size, nullptr, true, false, "append_gemm_int4_bf16_l0", N, K);
     validate_4bit_gemm_io(A, C, N, K, "append_gemm_int4_bf16_l0", M);
+    std::string label;
+    if (detail::try_append_esimd_int4_gemm_bf16_l0(ctx, cmd_list, A, W_packed, scales, C, group_size, label)) {
+        return label;
+    }
     if (scales.dtype == DType::BF16) {
         return append_gemm_4bit_nomap_impl<QuantKind::INT4Sym, true>(ctx, cmd_list, A, W_packed, scales, C, group_size);
     }

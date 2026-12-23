@@ -241,9 +241,20 @@ void gemm_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
                                   const TensorView& W_packed, const TensorView& absmax,
                                   const TensorView& Out, int group_size = 64);
 
+// Weight-only symmetric-INT4 GEMM: C[M, N] = A[M, K] @ dequant(W_packed[N, K/2], scales)^T.
+// Uses split-barrier ESIMD XMX 128x256 / 128x128 / 64x128 kernels for group_size==64, K%64==0 (any M),
+// falling back to legacy paths for unaligned pointers or other group sizes.
 void gemm_int4_bf16(Context& ctx, const TensorView& A,
                     const TensorView& W_packed, const TensorView& scales,
                     const TensorView& C, int group_size = 64);
+
+// Fused symmetric-INT4 Gate+Up+SwiGLU ESIMD XMX GEMM:
+// Out[M, ff_dim] = SiLU(A[M, K] @ dequant(W_gate)^T) * (A[M, K] @ dequant(W_up)^T)
+// Requires group_size == 64, K % 64 == 0, ff_dim % 128 == 0, 64B-aligned A, 32B-aligned W_packed and Out.
+// Supports both F32 and BF16 scales.
+void gemm_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
+                                   const TensorView& W_packed, const TensorView& scales,
+                                   const TensorView& Out, int group_size = 64);
 
 // --- Domain-I f32 & bf16 Base Operators ---
 void rmsnorm_f32(Context& ctx, const TensorView& x, const TensorView& weight,
