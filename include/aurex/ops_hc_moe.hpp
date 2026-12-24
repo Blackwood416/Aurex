@@ -714,6 +714,20 @@ std::string append_gemv_nf4_bf16_l0(
     const TensorView& x, const TensorView& y,
     int group_size, const TensorView* quant_map);
 
+// Single-pass ESIMD 16x128 NF4 GEMM for M in [5..16], group_size==64, K%128==0, N%8==0.
+// Returns true if appended to cmd_list; false if caller should fall back to 4-row GEMV chunks.
+bool append_gemm_nf4_16x128_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& absmax,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
+bool append_gemm_nf4_gate_up_swiglu_16x128_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& absmax,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
 std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& absmax,

@@ -1467,6 +1467,40 @@ void dispatch_4bit_swiglu_gemm_eager(sycl::queue& q,
     }
 }
 
+template <bool ScaleBf16, bool FusedSwiglu>
+static bool append_nf4_16x128_l0_impl(Context& ctx,
+                                      ze_command_list_handle_t cmd_list,
+                                      const uint8_t* w_packed,
+                                      const void* scales,
+                                      const bf16* a,
+                                      bf16* c,
+                                      int M,
+                                      int N,
+                                      int K) {
+    const char* key = FusedSwiglu
+        ? (ScaleBf16 ? "nf4_gemm_16x128_sw_bf16" : "nf4_gemm_16x128_sw_f32")
+        : (ScaleBf16 ? "nf4_gemm_16x128_bf16" : "nf4_gemm_16x128_f32");
+    using KernelT = Esimd4BitGemm16x128Kernel<QuantKind::NF4, ScaleBf16, FusedSwiglu>;
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 7).ze_kernel;
+    if (zeKernelSetArgumentValue(zk, 0, sizeof(a), &a) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 1, sizeof(w_packed), &w_packed) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 2, sizeof(scales), &scales) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 3, sizeof(c), &c) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 4, sizeof(M), &M) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 5, sizeof(N), &N) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 6, sizeof(K), &K) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_nf4_16x128_l0_impl: zeKernelSetArgumentValue failed");
+    }
+    if (zeKernelSetGroupSize(zk, 16, 1, 1) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_nf4_16x128_l0_impl: zeKernelSetGroupSize failed");
+    }
+    ze_group_count_t d{static_cast<uint32_t>((N + 127) / 128), 1, 1};
+    if (zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_nf4_16x128_l0_impl: zeCommandListAppendLaunchKernel failed");
+    }
+    return true;
+}
+
 template <typename KernelT>
 std::string append_gemm_9arg_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const char* key,
@@ -1727,6 +1761,70 @@ void gemm_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
 }
 
 namespace detail {
+
+bool append_gemm_nf4_16x128_l0(Context& ctx,
+                               ze_command_list_handle_t cmd_list,
+                               const TensorView& W_packed,
+                               const TensorView& absmax,
+                               const TensorView& x,
+                               const TensorView& y,
+                               int group_size) {
+    if (!cmd_list || group_size != 64 || !W_packed.valid() || !absmax.valid() || !x.valid() || !y.valid()) return false;
+    if (x.ndim != 2 || y.ndim != 2 || W_packed.ndim != 2) return false;
+    const int M = static_cast<int>(x.shape[0]);
+    const int K = static_cast<int>(x.shape[1]);
+    const int N = static_cast<int>(W_packed.shape[0]);
+    if (M < 5 || M > 16 || (K & 127) != 0 || (N & 7) != 0 || N <= 0 || K <= 0) return false;
+    if (static_cast<int>(W_packed.shape[1]) * 2 != K) return false;
+    const auto* wp = W_packed.ptr<uint8_t>();
+    const auto* xp = x.ptr<bf16>();
+    auto* yp = y.ptr<bf16>();
+    if (((reinterpret_cast<uintptr_t>(wp) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(xp) & 31u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(yp) & 15u) != 0)) {
+        return false;
+    }
+    if (absmax.dtype == DType::BF16) {
+        return append_nf4_16x128_l0_impl<true, false>(ctx, cmd_list, wp, absmax.data, xp, yp, M, N, K);
+    }
+    if (absmax.dtype == DType::F32) {
+        return append_nf4_16x128_l0_impl<false, false>(ctx, cmd_list, wp, absmax.data, xp, yp, M, N, K);
+    }
+    return false;
+}
+
+bool append_gemm_nf4_gate_up_swiglu_16x128_l0(Context& ctx,
+                                              ze_command_list_handle_t cmd_list,
+                                              const TensorView& W_packed,
+                                              const TensorView& absmax,
+                                              const TensorView& x,
+                                              const TensorView& y,
+                                              int group_size) {
+    if (!cmd_list || group_size != 64 || !W_packed.valid() || !absmax.valid() || !x.valid() || !y.valid()) return false;
+    if (x.ndim != 2 || y.ndim != 2 || W_packed.ndim != 2) return false;
+    const int M = static_cast<int>(x.shape[0]);
+    const int K = static_cast<int>(x.shape[1]);
+    const int two_ff = static_cast<int>(W_packed.shape[0]);
+    if ((two_ff & 1) != 0) return false;
+    const int ff_dim = two_ff / 2;
+    if (M < 5 || M > 16 || (K & 127) != 0 || (ff_dim & 7) != 0 || ff_dim <= 0 || K <= 0) return false;
+    if (static_cast<int>(W_packed.shape[1]) * 2 != K) return false;
+    const auto* wp = W_packed.ptr<uint8_t>();
+    const auto* xp = x.ptr<bf16>();
+    auto* yp = y.ptr<bf16>();
+    if (((reinterpret_cast<uintptr_t>(wp) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(xp) & 31u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(yp) & 15u) != 0)) {
+        return false;
+    }
+    if (absmax.dtype == DType::BF16) {
+        return append_nf4_16x128_l0_impl<true, true>(ctx, cmd_list, wp, absmax.data, xp, yp, M, ff_dim, K);
+    }
+    if (absmax.dtype == DType::F32) {
+        return append_nf4_16x128_l0_impl<false, true>(ctx, cmd_list, wp, absmax.data, xp, yp, M, ff_dim, K);
+    }
+    return false;
+}
 
 bool try_esimd_nf4_gemm_bf16(Context& ctx, const TensorView& A,
                              const TensorView& W_packed, const TensorView& absmax,
