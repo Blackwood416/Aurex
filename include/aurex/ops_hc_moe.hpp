@@ -769,6 +769,15 @@ bool append_swiglu_rows_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& gu, const TensorView& out);
 
+// C1m-2: Dual-output single-launch BK=256 (128B W burst) INT4Sym GEMM sharing input A.
+// Runs [M, K] x W0[N0, K]^T -> C0 and [M, K] x W1[N1, K]^T -> C1 in ONE dispatch
+// (e.g. qkv 36 WGs + attn_gate 32 WGs = 68 WGs filling A770's 64 active slots -> 1.74x faster).
+bool append_gemm_int4_dual_16x256_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W0, const TensorView& S0, const TensorView& C0,
+    const TensorView& W1, const TensorView& S1, const TensorView& C1,
+    const TensorView& x, int group_size);
+
 std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& absmax,
