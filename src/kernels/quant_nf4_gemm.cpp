@@ -1196,22 +1196,17 @@ struct Esimd4BitGemm16x128Kernel {
 //   - Applies scale s[n,g] once per group of 64 (4 dpas slices) instead of 64x.
 //   - Bench (M=16, 52L Muse-30B): 99.2 -> 75.8 ms (1.31x; mlp_down 1.47x).
 // =========================================================================
-template <bool ScaleBf16, bool FusedSwiglu>
-struct EsimdInt4SymGemm16x128FactoredKernel {
-    const bf16* A;
-    const uint8_t* W;
-    const void* S;
-    bf16* C;
-    int M;
-    int N; // output width (ff_dim when FusedSwiglu=true)
-    int K;
-
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        return sycl::ext::oneapi::experimental::properties{
-            sycl::ext::intel::experimental::grf_size<256>};
-    }
-
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+template <bool ScaleBf16, bool FusedSwiglu, int SplitK>
+SYCL_ESIMD_FUNCTION void run_int4sym_16x128_factored(
+    sycl::nd_item<1> it,
+    const bf16* A,
+    const uint8_t* W,
+    const void* S,
+    bf16* C,
+    int M,
+    int N,
+    int K,
+    float* Part) {
         static constexpr int kBN = 128;
         static constexpr int kBK = 128;
         static constexpr int kNGroups = 2; // BK / 64
@@ -1221,11 +1216,18 @@ struct EsimdInt4SymGemm16x128FactoredKernel {
         static constexpr int kSlmBytes = kASlmBytes + kNGroups * 16 * 4;
         esimd::slm_init<kSlmBytes>();
 
+        const int gid = static_cast<int>(it.get_group(0));
         const int lid = static_cast<int>(it.get_local_linear_id());
-        const int col0 = static_cast<int>(it.get_group(0)) * kBN + lid * 8;
+        const int grid_n = (N + kBN - 1) / kBN;
+        const int sk = (SplitK > 1) ? (gid / grid_n) : 0;
+        const int gn = (SplitK > 1) ? (gid % grid_n) : gid;
+        const int col0 = gn * kBN + lid * 8;
         const size_t half_k = static_cast<size_t>(K >> 1);
         const size_t num_groups = static_cast<size_t>(K >> 6);
         const int nk = K >> 7;
+        const int k_per = (SplitK > 1) ? ((nk + SplitK - 1) / SplitK) : nk;
+        const int kt_beg = sk * k_per;
+        const int kt_end = (kt_beg + k_per < nk) ? (kt_beg + k_per) : nk;
 
         // DG2/Xe-HPG workaround: bypass L1 on A loads to prevent stale L0 v1 barrier reads.
         // Xe2/BMG (Issue #1) may re-evaluate cached vs uncached L1 hint for props_a.
@@ -1322,7 +1324,7 @@ struct EsimdInt4SymGemm16x128FactoredKernel {
         esimd_simd<uint8_t, 64> wb[8], wu[8];
         esimd_simd<float, 8> sg[kNGroups], su[kNGroups];
 
-        for (int kt = 0; kt < nk; ++kt) {
+        for (int kt = kt_beg; kt < kt_end; ++kt) {
             load_a_slm(kt);
             load_w(col0, kt, wb, sg);
             if constexpr (FusedSwiglu) {
@@ -1357,20 +1359,95 @@ struct EsimdInt4SymGemm16x128FactoredKernel {
         }
 
         if (col0 >= N) return;
-        if constexpr (FusedSwiglu) {
-            g0 = (g0 / (1.0f + esimd::exp(-g0))) * u0;
-            g1 = (g1 / (1.0f + esimd::exp(-g1))) * u1;
-        }
+        if constexpr (SplitK == 1) {
+            if constexpr (FusedSwiglu) {
+                g0 = (g0 / (1.0f + esimd::exp(-g0))) * u0;
+                g1 = (g1 / (1.0f + esimd::exp(-g1))) * u1;
+            }
 #pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            if (m < M) esimd::block_store<bf16, 8>(C + static_cast<size_t>(m) * N + col0, esimd::convert<bf16>(g0.template select<8, 1>(m * 8).read()));
-            if (8 + m < M) esimd::block_store<bf16, 8>(C + static_cast<size_t>(8 + m) * N + col0, esimd::convert<bf16>(g1.template select<8, 1>(m * 8).read()));
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) esimd::block_store<bf16, 8>(C + static_cast<size_t>(m) * N + col0, esimd::convert<bf16>(g0.template select<8, 1>(m * 8).read()));
+                if (8 + m < M) esimd::block_store<bf16, 8>(C + static_cast<size_t>(8 + m) * N + col0, esimd::convert<bf16>(g1.template select<8, 1>(m * 8).read()));
+            }
+        } else {
+            float* dst = Part + static_cast<size_t>(sk) * static_cast<size_t>(M) * static_cast<size_t>(N);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < M) esimd::block_store<float, 8>(dst + static_cast<size_t>(m) * N + col0, g0.template select<8, 1>(m * 8).read());
+                if (8 + m < M) esimd::block_store<float, 8>(dst + static_cast<size_t>(8 + m) * N + col0, g1.template select<8, 1>(m * 8).read());
+            }
+        }
+}
+
+// Keep SplitK=1 kernel strictly 7-arg so Level Zero numKernelArgs matches L0 emitters
+// across all compiler dead-argument-elimination choices.
+template <bool ScaleBf16, bool FusedSwiglu>
+struct EsimdInt4SymGemm16x128FactoredKernel {
+    const bf16* A;
+    const uint8_t* W;
+    const void* S;
+    bf16* C;
+    int M;
+    int N; // output width (ff_dim when FusedSwiglu=true)
+    int K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        run_int4sym_16x128_factored<ScaleBf16, FusedSwiglu, 1>(it, A, W, S, C, M, N, K, nullptr);
+    }
+};
+
+template <bool ScaleBf16, int SplitK>
+struct EsimdInt4SymGemm16x128FactoredSplitKKernel {
+    const bf16* A;
+    const uint8_t* W;
+    const void* S;
+    bf16* C;
+    int M;
+    int N;
+    int K;
+    float* Part; // size: SplitK * M * N floats
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        run_int4sym_16x128_factored<ScaleBf16, false, SplitK>(it, A, W, S, C, M, N, K, Part);
+    }
+};
+
+template <int SplitK>
+struct Int4SymSplitKReduceVec8Kernel {
+    const float* Part;
+    bf16* C;
+    int total;
+    void operator()(sycl::id<1> idx) const {
+        const int i = static_cast<int>(idx[0]) * 8;
+        if (i + 8 <= total) {
+            sycl::vec<float, 8> acc = *reinterpret_cast<const sycl::vec<float, 8>*>(Part + i);
+#pragma unroll
+            for (int k = 1; k < SplitK; ++k) {
+                const auto v = *reinterpret_cast<const sycl::vec<float, 8>*>(
+                    Part + static_cast<size_t>(k) * static_cast<size_t>(total) + i);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[e] += v[e];
+            }
+            sycl::vec<bf16, 8> ov;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) ov[e] = bf16(acc[e]);
+            *reinterpret_cast<sycl::vec<bf16, 8>*>(C + i) = ov;
         }
     }
 };
 
 template <QuantKind Kind, bool ScaleBf16>
-void dispatch_4bit_gemm_eager(sycl::queue& q,
+void dispatch_4bit_gemm_eager(Context& ctx,
                               const uint8_t* w_packed,
                               const void* scales,
                               const bf16* a,
@@ -1378,16 +1455,29 @@ void dispatch_4bit_gemm_eager(sycl::queue& q,
                               int M,
                               int N,
                               int K) {
+    auto& q = ctx.sycl_queue();
     const bool c_aligned64 = (reinterpret_cast<uintptr_t>(c) & 63u) == 0;
     const bool c_aligned16 = (reinterpret_cast<uintptr_t>(c) & 15u) == 0;
     if ((M >= 5 && M <= 16) && ((K & 127) == 0) && ((N & 7) == 0) &&
         ((reinterpret_cast<uintptr_t>(w_packed) & 63u) == 0) &&
         ((reinterpret_cast<uintptr_t>(a) & 31u) == 0) && c_aligned16) {
-        const int wgs = (N + 127) / 128;
-        auto ndr = sycl::nd_range<1>(static_cast<size_t>(wgs) * 16u, 16u);
+        const int grid_n = (N + 127) / 128;
         if constexpr (Kind == QuantKind::INT4Sym) {
-            q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, false>{a, w_packed, scales, c, M, N, K});
+            // SplitK=4 fills A770's 32 Xe-cores on narrow-N, large-K shapes (attn_gate, qkv, mlp_down)
+            // while avoiding reduction overhead on small-K projections (o_proj K=4096).
+            const bool use_sk4 = (K >= 6144) && (grid_n <= 64) && ((K >> 7) >= 16);
+            if (use_sk4) {
+                const int tot = M * N;
+                auto* part = static_cast<float*>(ctx.scratch_buffer(static_cast<size_t>(4) * static_cast<size_t>(tot) * sizeof(float)));
+                auto ndr = sycl::nd_range<1>(static_cast<size_t>(grid_n * 4) * 16u, 16u);
+                q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredSplitKKernel<ScaleBf16, 4>{a, w_packed, scales, c, M, N, K, part});
+                q.parallel_for(sycl::range<1>(static_cast<size_t>((tot + 7) / 8)), Int4SymSplitKReduceVec8Kernel<4>{part, c, tot});
+            } else {
+                auto ndr = sycl::nd_range<1>(static_cast<size_t>(grid_n) * 16u, 16u);
+                q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, false>{a, w_packed, scales, c, M, N, K});
+            }
         } else {
+            auto ndr = sycl::nd_range<1>(static_cast<size_t>(grid_n) * 16u, 16u);
             q.parallel_for(ndr, Esimd4BitGemm16x128Kernel<Kind, ScaleBf16, false>{a, w_packed, scales, c, M, N, K});
         }
         return;
@@ -1937,13 +2027,12 @@ bool try_esimd_nf4_gemm_bf16(Context& ctx, const TensorView& A,
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(W_packed.shape[0]);
-    auto& q = ctx.sycl_queue();
     if (absmax.dtype == DType::BF16) {
         dispatch_4bit_gemm_eager<QuantKind::NF4, true>(
-            q, W_packed.ptr<uint8_t>(), absmax.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
+            ctx, W_packed.ptr<uint8_t>(), absmax.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
     } else {
         dispatch_4bit_gemm_eager<QuantKind::NF4, false>(
-            q, W_packed.ptr<uint8_t>(), absmax.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
+            ctx, W_packed.ptr<uint8_t>(), absmax.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
     }
     return true;
 }
@@ -1991,13 +2080,12 @@ bool try_esimd_int4_gemm_bf16(Context& ctx, const TensorView& A,
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(W_packed.shape[0]);
-    auto& q = ctx.sycl_queue();
     if (scales.dtype == DType::BF16) {
         dispatch_4bit_gemm_eager<QuantKind::INT4Sym, true>(
-            q, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
+            ctx, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
     } else {
         dispatch_4bit_gemm_eager<QuantKind::INT4Sym, false>(
-            q, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
+            ctx, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
     }
     return true;
 }
