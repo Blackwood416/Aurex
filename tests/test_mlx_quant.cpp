@@ -703,7 +703,136 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
     }
 }
 
-} // namespace
+    void test_gemv_r7_r8_one(Context& ctx, int bits, int M, int N, int K, const char* tag) {
+        std::mt19937 rng(1234 + bits * 97 + M * 13 + N * 5 + K);
+        std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+        std::vector<float> w_f32(static_cast<size_t>(N) * K);
+        for (auto& v : w_f32) v = dist(rng);
+        std::vector<uint32_t> packed;
+        std::vector<float> scales_f32, biases_f32;
+        quantize_mlx_affine_host(w_f32.data(), N, K, bits, 64, packed, scales_f32, biases_f32);
+        std::vector<bf16> scales_b(scales_f32.size()), biases_b(biases_f32.size());
+        std::vector<float> scales_e(scales_f32.size()), biases_e(biases_f32.size());
+        for (size_t i = 0; i < scales_f32.size(); ++i) {
+            scales_b[i] = bf16(scales_f32[i]); biases_b[i] = bf16(biases_f32[i]);
+            scales_e[i] = static_cast<float>(scales_b[i]); biases_e[i] = static_cast<float>(biases_b[i]);
+        }
+        auto w_ref = ref_dequant_mlx(packed, scales_e, biases_e, N, K, bits, 64);
+        std::vector<bf16> x_h(static_cast<size_t>(M) * K);
+        std::vector<float> x_e(x_h.size());
+        for (size_t i = 0; i < x_h.size(); ++i) { x_h[i] = bf16(dist(rng)); x_e[i] = static_cast<float>(x_h[i]); }
+        std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                const float* xr = x_e.data() + static_cast<size_t>(m) * K;
+                const float* wr = w_ref.data() + static_cast<size_t>(n) * K;
+                for (int k = 0; k < K; ++k) acc += xr[k] * wr[k];
+                y_ref[static_cast<size_t>(m) * N + n] = acc;
+            }
+        }
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
+        const int ng = K / 64;
+        DeviceArena arena(ctx, 96 * 1024 * 1024);
+        auto* d_w = arena.allocate(packed.size() * sizeof(uint32_t), 64);
+        auto* d_s = arena.allocate(scales_b.size() * sizeof(bf16), 64);
+        auto* d_b = arena.allocate(biases_b.size() * sizeof(bf16), 64);
+        auto* d_x = arena.allocate(x_h.size() * sizeof(bf16), 64);
+        auto* d_y = arena.allocate(static_cast<size_t>(M) * N * sizeof(bf16), 64);
+        ctx.copy_sync(d_w, packed.data(), packed.size() * sizeof(uint32_t));
+        ctx.copy_sync(d_s, scales_b.data(), scales_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_b, biases_b.data(), biases_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_x, x_h.data(), x_h.size() * sizeof(bf16));
+        auto vw = TensorView::make_2d(d_w, N, packed_cols, DType::U32);
+        auto vs = TensorView::make_2d(d_s, N, ng, DType::BF16);
+        auto vb = TensorView::make_2d(d_b, N, ng, DType::BF16);
+        auto vx = TensorView::make_2d(d_x, M, K, DType::BF16);
+        auto vy = TensorView::make_2d(d_y, M, N, DType::BF16);
+
+        gemv_mlx_affine_bf16(ctx, vw, vs, vb, vx, vy, bits, 64);
+        ctx.sync_compute();
+        std::vector<bf16> got_y(static_cast<size_t>(M) * N);
+        ctx.copy_sync(got_y.data(), d_y, got_y.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_eager").c_str(), got_y, y_ref, 5e-2f, 2e-2f);
+
+        DeviceArena g_arena(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, g_arena);
+        gb.gemv_mlx_affine_bf16(gb.bind_external(vw), gb.bind_external(vs),
+                                gb.bind_external(vb), gb.bind_external(vx),
+                                bits, 64, gb.bind_external(vy));
+        auto exec = gb.compile(false, false);
+        exec.replay(true);
+        ctx.copy_sync(got_y.data(), d_y, got_y.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_l0").c_str(), got_y, y_ref, 5e-2f, 2e-2f);
+    }
+
+    void test_gate_up_swiglu_r8_one(Context& ctx, int bits, int ff_dim, int K, const char* tag) {
+        constexpr int M = 8;
+        const int N2 = ff_dim * 2;
+        std::mt19937 rng(4321 + bits * 131 + ff_dim + K);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        std::vector<float> w_f32(static_cast<size_t>(N2) * K);
+        for (auto& v : w_f32) v = dist(rng);
+        std::vector<uint32_t> packed;
+        std::vector<float> scales_f32, biases_f32;
+        quantize_mlx_affine_host(w_f32.data(), N2, K, bits, 64, packed, scales_f32, biases_f32);
+        std::vector<bf16> scales_b(scales_f32.size()), biases_b(biases_f32.size());
+        std::vector<float> scales_e(scales_f32.size()), biases_e(biases_f32.size());
+        for (size_t i = 0; i < scales_f32.size(); ++i) {
+            scales_b[i] = bf16(scales_f32[i]); biases_b[i] = bf16(biases_f32[i]);
+            scales_e[i] = static_cast<float>(scales_b[i]); biases_e[i] = static_cast<float>(biases_b[i]);
+        }
+        auto w_ref = ref_dequant_mlx(packed, scales_e, biases_e, N2, K, bits, 64);
+        std::vector<bf16> x_h(static_cast<size_t>(M) * K);
+        std::vector<float> x_e(x_h.size());
+        for (size_t i = 0; i < x_h.size(); ++i) { x_h[i] = bf16(dist(rng)); x_e[i] = static_cast<float>(x_h[i]); }
+        std::vector<float> sw_ref(static_cast<size_t>(M) * ff_dim, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            const float* xr = x_e.data() + static_cast<size_t>(m) * K;
+            for (int f = 0; f < ff_dim; ++f) {
+                float g = 0.0f, u = 0.0f;
+                const float* gr = w_ref.data() + static_cast<size_t>(f) * K;
+                const float* ur = w_ref.data() + static_cast<size_t>(f + ff_dim) * K;
+                for (int k = 0; k < K; ++k) { g += xr[k] * gr[k]; u += xr[k] * ur[k]; }
+                sw_ref[static_cast<size_t>(m) * ff_dim + f] = (g / (1.0f + std::exp(-g))) * u;
+            }
+        }
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
+        const int ng = K / 64;
+        DeviceArena arena(ctx, 128 * 1024 * 1024);
+        auto* d_w = arena.allocate(packed.size() * sizeof(uint32_t), 64);
+        auto* d_s = arena.allocate(scales_b.size() * sizeof(bf16), 64);
+        auto* d_b = arena.allocate(biases_b.size() * sizeof(bf16), 64);
+        auto* d_x = arena.allocate(x_h.size() * sizeof(bf16), 64);
+        auto* d_y = arena.allocate(static_cast<size_t>(M) * ff_dim * sizeof(bf16), 64);
+        ctx.copy_sync(d_w, packed.data(), packed.size() * sizeof(uint32_t));
+        ctx.copy_sync(d_s, scales_b.data(), scales_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_b, biases_b.data(), biases_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_x, x_h.data(), x_h.size() * sizeof(bf16));
+        auto vw = TensorView::make_2d(d_w, N2, packed_cols, DType::U32);
+        auto vs = TensorView::make_2d(d_s, N2, ng, DType::BF16);
+        auto vb = TensorView::make_2d(d_b, N2, ng, DType::BF16);
+        auto vx = TensorView::make_2d(d_x, M, K, DType::BF16);
+        auto vy = TensorView::make_2d(d_y, M, ff_dim, DType::BF16);
+
+        gemv_mlx_affine_gate_up_swiglu_bf16(ctx, vw, vs, vb, vx, vy, bits, 64);
+        ctx.sync_compute();
+        std::vector<bf16> got(static_cast<size_t>(M) * ff_dim);
+        ctx.copy_sync(got.data(), d_y, got.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_eager").c_str(), got, sw_ref, 5e-2f, 3e-2f);
+
+        DeviceArena g_arena(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, g_arena);
+        gb.gemv_mlx_affine_gate_up_swiglu_bf16(gb.bind_external(vw), gb.bind_external(vs),
+                                               gb.bind_external(vb), gb.bind_external(vx),
+                                               bits, 64, gb.bind_external(vy));
+        auto exec = gb.compile(false, false);
+        exec.replay(true);
+        ctx.copy_sync(got.data(), d_y, got.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_l0").c_str(), got, sw_ref, 5e-2f, 3e-2f);
+    }
+
+    } // namespace
 
 int main() {
     Context ctx;
@@ -779,6 +908,19 @@ int main() {
     run_grouped_mlx4_prefill_test(ctx, 256, 128, "grouped_mlx4_256x128");
     run_grouped_mlx4_prefill_test(ctx, 512, 256, "grouped_mlx4_512x256");
     run_suite<true>(ctx, 4, 64, 512, 256, 512, "mlx4_bf16_m512_256x512_smallgrid");
+
+    // DFlash2 single-pass 7-row (LM Head / Selector) and 8-row (Backbone / GateUpSwiGLU) tests
+    std::printf("\n=== Single-Pass 7-Row / 8-Row MLX Affine GEMV & SwiGLU Tests ===\n");
+    for (int bits : {2, 3, 4, 5, 6, 8}) {
+        const std::string p = "mlx" + std::to_string(bits);
+        test_gemv_r7_r8_one(ctx, bits, 7, 8192, 2048, (p + "_r7_lmhead_8192x2048").c_str());
+        test_gemv_r7_r8_one(ctx, bits, 7, 256, 2048, (p + "_r7_sel_256x2048").c_str());
+        test_gemv_r7_r8_one(ctx, bits, 8, 2048, 2048, (p + "_r8_q_2048x2048").c_str());
+        test_gemv_r7_r8_one(ctx, bits, 8, 256, 2048, (p + "_r8_kv_256x2048").c_str());
+        test_gemv_r7_r8_one(ctx, bits, 8, 2048, 6144, (p + "_r8_dn_2048x6144").c_str());
+        test_gemv_r7_r8_one(ctx, bits, 8, 2048, 10240, (p + "_r8_fc_2048x10240").c_str());
+        test_gate_up_swiglu_r8_one(ctx, bits, 6144, 2048, (p + "_r8_gu_6144x2048").c_str());
+    }
 
     std::printf("\n=== Kernel Diagnostics (Spill & Private Mem Gate) ===\n");
     ctx.dump_kernel_diagnostics();

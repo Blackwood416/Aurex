@@ -815,8 +815,17 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
     }
 }
 
+struct MlxEmptyGrfBase {};
+struct MlxGrf256Base {
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+
 template <int RowsPerWG, int KSplit, int StaticRows, bool ParamBf16>
-struct EsimdMlx4GateUpSwigluKernel {
+struct EsimdMlx4GateUpSwigluKernel
+    : std::conditional_t<(StaticRows >= 7), MlxGrf256Base, MlxEmptyGrfBase> {
     const uint8_t* W_packed;
     const void* scales;
     const void* biases;
@@ -824,6 +833,10 @@ struct EsimdMlx4GateUpSwigluKernel {
     bf16* Y;
     int ff_dim;
     int K;
+
+    EsimdMlx4GateUpSwigluKernel(const uint8_t* wp, const void* sp, const void* bp,
+                                const bf16* xp, bf16* yp, int ff, int k)
+        : W_packed(wp), scales(sp), biases(bp), X(xp), Y(yp), ff_dim(ff), K(k) {}
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd_mlx4_gate_up_swiglu_body<RowsPerWG, KSplit, StaticRows, ParamBf16>(
@@ -983,7 +996,8 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx8_gate_up_swiglu_body(
 }
 
 template <int RowsPerWG, int KSplit, int StaticRows, bool ParamBf16>
-struct EsimdMlx8GateUpSwigluKernel {
+struct EsimdMlx8GateUpSwigluKernel
+    : std::conditional_t<(StaticRows >= 7), MlxGrf256Base, MlxEmptyGrfBase> {
     const uint8_t* W_packed;
     const void* scales;
     const void* biases;
@@ -991,6 +1005,10 @@ struct EsimdMlx8GateUpSwigluKernel {
     bf16* Y;
     int ff_dim;
     int K;
+
+    EsimdMlx8GateUpSwigluKernel(const uint8_t* wp, const void* sp, const void* bp,
+                                const bf16* xp, bf16* yp, int ff, int k)
+        : W_packed(wp), scales(sp), biases(bp), X(xp), Y(yp), ff_dim(ff), K(k) {}
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd_mlx8_gate_up_swiglu_body<RowsPerWG, KSplit, StaticRows, ParamBf16>(
@@ -1518,7 +1536,8 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx_bit_gate_up_swiglu_body(
 }
 
 template <int Bits, int RowsPerWG, int KSplit, int StaticRows, bool ParamBf16>
-struct EsimdMlxBitGateUpSwigluKernel {
+struct EsimdMlxBitGateUpSwigluKernel
+    : std::conditional_t<(StaticRows >= 7), MlxGrf256Base, MlxEmptyGrfBase> {
     const uint8_t* W_packed;
     const void* scales;
     const void* biases;
@@ -1526,6 +1545,10 @@ struct EsimdMlxBitGateUpSwigluKernel {
     bf16* Y;
     int ff_dim;
     int K;
+
+    EsimdMlxBitGateUpSwigluKernel(const uint8_t* wp, const void* sp, const void* bp,
+                                  const bf16* xp, bf16* yp, int ff, int k)
+        : W_packed(wp), scales(sp), biases(bp), X(xp), Y(yp), ff_dim(ff), K(k) {}
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd_mlx_bit_gate_up_swiglu_body<Bits, RowsPerWG, KSplit, StaticRows, ParamBf16>(
@@ -2388,7 +2411,8 @@ inline bool esimd_mlx_gemv_eligible(const TensorView& W_packed,
                                     const TensorView& biases,
                                     const TensorView& x,
                                     int bits, int group_size, int N, int K, int rows) {
-    if (group_size != 64 || N <= 0 || K <= 0 || (K & 255) != 0 || rows < 1 || rows > 4) {
+    const bool row_ok = (rows >= 1 && rows <= 4) || rows == 7 || rows == 8;
+    if (group_size != 64 || N <= 0 || K <= 0 || (K & 255) != 0 || !row_ok) {
         return false;
     }
     const size_t row_bytes = mlx_row_bytes(K, bits);
@@ -2471,6 +2495,12 @@ void dispatch_esimd_mlx4_gemv_eager(sycl::queue& q, const uint8_t* wp, const voi
         } else {
             launch_esimd_mlx4_gemv_eager<64, 1, 128, 2, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
         }
+    } else if constexpr (StaticRows >= 7) {
+        if (N <= 2048 && K >= 4096 && (K >> 8) >= 2) {
+            launch_esimd_mlx4_gemv_eager<32, 2, 128, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+        } else {
+            launch_esimd_mlx4_gemv_eager<64, 1, 128, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+        }
     } else {
         launch_esimd_mlx4_gemv_eager<64, 1, 128, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
     }
@@ -2499,6 +2529,12 @@ void dispatch_esimd_mlx8_gemv_eager(sycl::queue& q, const uint8_t* wp, const voi
         } else {
             launch_esimd_mlx8_gemv_eager<64, 1, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
         }
+    } else if constexpr (StaticRows >= 7) {
+        if (N <= 2048 && K >= 4096 && total_blks >= 2) {
+            launch_esimd_mlx8_gemv_eager<32, 2, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+        } else {
+            launch_esimd_mlx8_gemv_eager<64, 1, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+        }
     } else {
         if (K >= 4096 && total_blks >= 2) {
             launch_esimd_mlx8_gemv_eager<32, 2, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
@@ -2511,39 +2547,53 @@ void dispatch_esimd_mlx8_gemv_eager(sycl::queue& q, const uint8_t* wp, const voi
 template <int StaticRows, bool ParamBf16>
 void dispatch_esimd_mlx4_gate_up_eager(sycl::queue& q, const uint8_t* wp, const void* sp,
                                        const void* bp, const bf16* xp, bf16* yp, int ff_dim, int K) {
-    const int total_blks = K >> 8;
-    if (ff_dim <= 1024 && total_blks >= 4) {
-        const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
-        q.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
-            EsimdMlx4GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
-    } else {
+    if constexpr (StaticRows >= 7) {
         const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
         q.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
             EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+    } else {
+        const int total_blks = K >> 8;
+        if (ff_dim <= 1024 && total_blks >= 4) {
+            const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                EsimdMlx4GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+        } else {
+            const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
+                EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+        }
     }
 }
 
 template <int StaticRows, bool ParamBf16>
 void dispatch_esimd_mlx8_gate_up_eager(sycl::queue& q, const uint8_t* wp, const void* sp,
                                        const void* bp, const bf16* xp, bf16* yp, int ff_dim, int K) {
-    const int total_blks = K >> 8;
-    if (ff_dim <= 1024 && total_blks >= 4) {
-        const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
-        q.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
-            EsimdMlx8GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
-    } else if (K >= 2048 && total_blks >= 2 && StaticRows == 1) {
-        const size_t wgs = static_cast<size_t>((ff_dim + 31) / 32);
-        q.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
-            EsimdMlx8GateUpSwigluKernel<32, 2, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
-    } else {
+    if constexpr (StaticRows >= 7) {
         const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
         q.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
             EsimdMlx8GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+    } else {
+        const int total_blks = K >> 8;
+        if (ff_dim <= 1024 && total_blks >= 4) {
+            const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                EsimdMlx8GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+        } else if (K >= 2048 && total_blks >= 2 && StaticRows == 1) {
+            const size_t wgs = static_cast<size_t>((ff_dim + 31) / 32);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
+                EsimdMlx8GateUpSwigluKernel<32, 2, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+        } else {
+            const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
+                EsimdMlx8GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+        }
     }
 }
 
@@ -2570,6 +2620,12 @@ void dispatch_esimd_mlx_bit_gemv_eager(sycl::queue& q, const uint8_t* wp, const 
         } else {
             launch_esimd_mlx_bit_gemv_eager<Bits, 64, 1, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
         }
+    } else if constexpr (StaticRows >= 7) {
+        if (N <= 2048 && K >= 4096 && total_blks >= 2) {
+            launch_esimd_mlx_bit_gemv_eager<Bits, 32, 2, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+        } else {
+            launch_esimd_mlx_bit_gemv_eager<Bits, 64, 1, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+        }
     } else {
         if (K >= 4096 && total_blks >= 2) {
             launch_esimd_mlx_bit_gemv_eager<Bits, 32, 2, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
@@ -2582,22 +2638,29 @@ void dispatch_esimd_mlx_bit_gemv_eager(sycl::queue& q, const uint8_t* wp, const 
 template <int Bits, int StaticRows, bool ParamBf16>
 void dispatch_esimd_mlx_bit_gate_up_eager(sycl::queue& q, const uint8_t* wp, const void* sp,
                                           const void* bp, const bf16* xp, bf16* yp, int ff_dim, int K) {
-    const int total_blks = K >> 8;
-    if (ff_dim <= 1024 && total_blks >= 4) {
-        const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
-        q.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
-            EsimdMlxBitGateUpSwigluKernel<Bits, 8, 4, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
-    } else if (K >= 2048 && total_blks >= 2 && StaticRows == 1) {
-        const size_t wgs = static_cast<size_t>((ff_dim + 31) / 32);
-        q.parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
-            EsimdMlxBitGateUpSwigluKernel<Bits, 32, 2, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
-    } else {
+    if constexpr (StaticRows >= 7) {
         const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
         q.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
             EsimdMlxBitGateUpSwigluKernel<Bits, 64, 1, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+    } else {
+        const int total_blks = K >> 8;
+        if (ff_dim <= 1024 && total_blks >= 4) {
+            const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
+                EsimdMlxBitGateUpSwigluKernel<Bits, 8, 4, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+        } else if (K >= 2048 && total_blks >= 2 && StaticRows == 1) {
+            const size_t wgs = static_cast<size_t>((ff_dim + 31) / 32);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
+                EsimdMlxBitGateUpSwigluKernel<Bits, 32, 2, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+        } else {
+            const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
+            q.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
+                EsimdMlxBitGateUpSwigluKernel<Bits, 64, 1, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+        }
     }
 }
 
@@ -2676,6 +2739,11 @@ std::string dispatch_esimd_mlx4_gemv_l0(Context& ctx, ze_command_list_handle_t c
             return launch_esimd_mlx4_gemv_l0<64, 1, 256, 2, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
         }
         return launch_esimd_mlx4_gemv_l0<64, 1, 128, 2, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+    } else if constexpr (StaticRows >= 7) {
+        if (N <= 2048 && K >= 4096 && (K >> 8) >= 2) {
+            return launch_esimd_mlx4_gemv_l0<32, 2, 128, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+        }
+        return launch_esimd_mlx4_gemv_l0<64, 1, 128, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
     } else {
         return launch_esimd_mlx4_gemv_l0<64, 1, 128, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
     }
@@ -2706,6 +2774,11 @@ std::string dispatch_esimd_mlx8_gemv_l0(Context& ctx, ze_command_list_handle_t c
             return launch_esimd_mlx8_gemv_l0<32, 2, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
         }
         return launch_esimd_mlx8_gemv_l0<64, 1, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+    } else if constexpr (StaticRows >= 7) {
+        if (N <= 2048 && K >= 4096 && total_blks >= 2) {
+            return launch_esimd_mlx8_gemv_l0<32, 2, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+        }
+        return launch_esimd_mlx8_gemv_l0<64, 1, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
     } else {
         if (K >= 4096 && total_blks >= 2) {
             return launch_esimd_mlx8_gemv_l0<32, 2, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
@@ -2719,14 +2792,20 @@ std::string dispatch_esimd_mlx4_gate_up_l0(Context& ctx, ze_command_list_handle_
                                            const uint8_t* wp, const void* sp, const void* bp,
                                            const bf16* xp, bf16* yp, int ff_dim, int K) {
     const std::string suf = "_r" + std::to_string(StaticRows) + (ParamBf16 ? "_bf16" : "_f32");
-    if (ff_dim <= 1024 && (K >> 8) >= 4) {
+    if constexpr (StaticRows >= 7) {
         return append_esimd_mlx_7arg_l0<
-            EsimdMlx4GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>, 8, 4>(
-            ctx, cmd_list, "esimd_mlx4_gu_8k4" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+            EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>, 64, 1>(
+            ctx, cmd_list, "esimd_mlx4_gu_64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+    } else {
+        if (ff_dim <= 1024 && (K >> 8) >= 4) {
+            return append_esimd_mlx_7arg_l0<
+                EsimdMlx4GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>, 8, 4>(
+                ctx, cmd_list, "esimd_mlx4_gu_8k4" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+        }
+        return append_esimd_mlx_7arg_l0<
+            EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>, 64, 1>(
+            ctx, cmd_list, "esimd_mlx4_gu_64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
     }
-    return append_esimd_mlx_7arg_l0<
-        EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>, 64, 1>(
-        ctx, cmd_list, "esimd_mlx4_gu_64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
 }
 
 template <int StaticRows, bool ParamBf16>
@@ -2734,19 +2813,25 @@ std::string dispatch_esimd_mlx8_gate_up_l0(Context& ctx, ze_command_list_handle_
                                            const uint8_t* wp, const void* sp, const void* bp,
                                            const bf16* xp, bf16* yp, int ff_dim, int K) {
     const std::string suf = "_r" + std::to_string(StaticRows) + (ParamBf16 ? "_bf16" : "_f32");
-    if (ff_dim <= 1024 && (K >> 8) >= 4) {
+    if constexpr (StaticRows >= 7) {
         return append_esimd_mlx_7arg_l0<
-            EsimdMlx8GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>, 8, 4>(
-            ctx, cmd_list, "esimd_mlx8_gu_8k4" + suf, wp, sp, bp, xp, yp, ff_dim, K);
-    }
-    if (K >= 2048 && (K >> 8) >= 2 && StaticRows == 1) {
+            EsimdMlx8GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>, 64, 1>(
+            ctx, cmd_list, "esimd_mlx8_gu_64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+    } else {
+        if (ff_dim <= 1024 && (K >> 8) >= 4) {
+            return append_esimd_mlx_7arg_l0<
+                EsimdMlx8GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>, 8, 4>(
+                ctx, cmd_list, "esimd_mlx8_gu_8k4" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+        }
+        if (K >= 2048 && (K >> 8) >= 2 && StaticRows == 1) {
+            return append_esimd_mlx_7arg_l0<
+                EsimdMlx8GateUpSwigluKernel<32, 2, StaticRows, ParamBf16>, 32, 2>(
+                ctx, cmd_list, "esimd_mlx8_gu_32k2" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+        }
         return append_esimd_mlx_7arg_l0<
-            EsimdMlx8GateUpSwigluKernel<32, 2, StaticRows, ParamBf16>, 32, 2>(
-            ctx, cmd_list, "esimd_mlx8_gu_32k2" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+            EsimdMlx8GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>, 64, 1>(
+            ctx, cmd_list, "esimd_mlx8_gu_64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
     }
-    return append_esimd_mlx_7arg_l0<
-        EsimdMlx8GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>, 64, 1>(
-        ctx, cmd_list, "esimd_mlx8_gu_64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
 }
 
 template <int Bits, int RowsPerWG, int KSplit, int StaticRows, bool ParamBf16>
@@ -2774,6 +2859,11 @@ std::string dispatch_esimd_mlx_bit_gemv_l0(Context& ctx, ze_command_list_handle_
             return launch_esimd_mlx_bit_gemv_l0<Bits, 32, 2, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
         }
         return launch_esimd_mlx_bit_gemv_l0<Bits, 64, 1, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+    } else if constexpr (StaticRows >= 7) {
+        if (N <= 2048 && K >= 4096 && total_blks >= 2) {
+            return launch_esimd_mlx_bit_gemv_l0<Bits, 32, 2, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+        }
+        return launch_esimd_mlx_bit_gemv_l0<Bits, 64, 1, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
     } else {
         if (K >= 4096 && total_blks >= 2) {
             return launch_esimd_mlx_bit_gemv_l0<Bits, 32, 2, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
@@ -2788,19 +2878,25 @@ std::string dispatch_esimd_mlx_bit_gate_up_l0(Context& ctx, ze_command_list_hand
                                               const bf16* xp, bf16* yp, int ff_dim, int K) {
     const std::string pre = "esimd_mlx" + std::to_string(Bits) + "_gu_";
     const std::string suf = "_r" + std::to_string(StaticRows) + (ParamBf16 ? "_bf16" : "_f32");
-    if (ff_dim <= 1024 && (K >> 8) >= 4) {
+    if constexpr (StaticRows >= 7) {
         return append_esimd_mlx_7arg_l0<
-            EsimdMlxBitGateUpSwigluKernel<Bits, 8, 4, StaticRows, ParamBf16>, 8, 4>(
-            ctx, cmd_list, pre + "8k4" + suf, wp, sp, bp, xp, yp, ff_dim, K);
-    }
-    if (K >= 2048 && (K >> 8) >= 2 && StaticRows == 1) {
+            EsimdMlxBitGateUpSwigluKernel<Bits, 64, 1, StaticRows, ParamBf16>, 64, 1>(
+            ctx, cmd_list, pre + "64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+    } else {
+        if (ff_dim <= 1024 && (K >> 8) >= 4) {
+            return append_esimd_mlx_7arg_l0<
+                EsimdMlxBitGateUpSwigluKernel<Bits, 8, 4, StaticRows, ParamBf16>, 8, 4>(
+                ctx, cmd_list, pre + "8k4" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+        }
+        if (K >= 2048 && (K >> 8) >= 2 && StaticRows == 1) {
+            return append_esimd_mlx_7arg_l0<
+                EsimdMlxBitGateUpSwigluKernel<Bits, 32, 2, StaticRows, ParamBf16>, 32, 2>(
+                ctx, cmd_list, pre + "32k2" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+        }
         return append_esimd_mlx_7arg_l0<
-            EsimdMlxBitGateUpSwigluKernel<Bits, 32, 2, StaticRows, ParamBf16>, 32, 2>(
-            ctx, cmd_list, pre + "32k2" + suf, wp, sp, bp, xp, yp, ff_dim, K);
+            EsimdMlxBitGateUpSwigluKernel<Bits, 64, 1, StaticRows, ParamBf16>, 64, 1>(
+            ctx, cmd_list, pre + "64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
     }
-    return append_esimd_mlx_7arg_l0<
-        EsimdMlxBitGateUpSwigluKernel<Bits, 64, 1, StaticRows, ParamBf16>, 64, 1>(
-        ctx, cmd_list, pre + "64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
 }
 
 template <int Bits, bool ParamBf16>
@@ -3104,6 +3200,8 @@ void gemv_mlx_affine_bf16(Context& ctx,
                         case 2: dispatch_esimd_mlx4_gemv_eager<2, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                         case 3: dispatch_esimd_mlx4_gemv_eager<3, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                         case 4: dispatch_esimd_mlx4_gemv_eager<4, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                        case 7: dispatch_esimd_mlx4_gemv_eager<7, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                        case 8: dispatch_esimd_mlx4_gemv_eager<8, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                     }
                 } else if constexpr (kB == 8) {
                     switch (rows) {
@@ -3111,6 +3209,8 @@ void gemv_mlx_affine_bf16(Context& ctx,
                         case 2: dispatch_esimd_mlx8_gemv_eager<2, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                         case 3: dispatch_esimd_mlx8_gemv_eager<3, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                         case 4: dispatch_esimd_mlx8_gemv_eager<4, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                        case 7: dispatch_esimd_mlx8_gemv_eager<7, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                        case 8: dispatch_esimd_mlx8_gemv_eager<8, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                     }
                 } else {
                     switch (rows) {
@@ -3118,6 +3218,8 @@ void gemv_mlx_affine_bf16(Context& ctx,
                         case 2: dispatch_esimd_mlx_bit_gemv_eager<kB, 2, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                         case 3: dispatch_esimd_mlx_bit_gemv_eager<kB, 3, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                         case 4: dispatch_esimd_mlx_bit_gemv_eager<kB, 4, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                        case 7: dispatch_esimd_mlx_bit_gemv_eager<kB, 7, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                        case 8: dispatch_esimd_mlx_bit_gemv_eager<kB, 8, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
                     }
                 }
             });
@@ -3179,6 +3281,8 @@ void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
                         case 2: dispatch_esimd_mlx4_gate_up_eager<2, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                         case 3: dispatch_esimd_mlx4_gate_up_eager<3, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                         case 4: dispatch_esimd_mlx4_gate_up_eager<4, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                        case 7: dispatch_esimd_mlx4_gate_up_eager<7, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                        case 8: dispatch_esimd_mlx4_gate_up_eager<8, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                     }
                 } else if constexpr (kB == 8) {
                     switch (rows) {
@@ -3186,6 +3290,8 @@ void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
                         case 2: dispatch_esimd_mlx8_gate_up_eager<2, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                         case 3: dispatch_esimd_mlx8_gate_up_eager<3, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                         case 4: dispatch_esimd_mlx8_gate_up_eager<4, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                        case 7: dispatch_esimd_mlx8_gate_up_eager<7, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                        case 8: dispatch_esimd_mlx8_gate_up_eager<8, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                     }
                 } else {
                     switch (rows) {
@@ -3193,6 +3299,8 @@ void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
                         case 2: dispatch_esimd_mlx_bit_gate_up_eager<kB, 2, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                         case 3: dispatch_esimd_mlx_bit_gate_up_eager<kB, 3, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                         case 4: dispatch_esimd_mlx_bit_gate_up_eager<kB, 4, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                        case 7: dispatch_esimd_mlx_bit_gate_up_eager<kB, 7, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                        case 8: dispatch_esimd_mlx_bit_gate_up_eager<kB, 8, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
                     }
                 }
             });
@@ -3372,6 +3480,8 @@ std::string append_gemv_mlx_affine_bf16_l0(
                         case 2: return dispatch_esimd_mlx4_gemv_l0<2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                         case 3: return dispatch_esimd_mlx4_gemv_l0<3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                         case 4: return dispatch_esimd_mlx4_gemv_l0<4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                        case 7: return dispatch_esimd_mlx4_gemv_l0<7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                        case 8: return dispatch_esimd_mlx4_gemv_l0<8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                     }
                 } else if constexpr (kB == 8) {
                     switch (rows) {
@@ -3379,6 +3489,8 @@ std::string append_gemv_mlx_affine_bf16_l0(
                         case 2: return dispatch_esimd_mlx8_gemv_l0<2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                         case 3: return dispatch_esimd_mlx8_gemv_l0<3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                         case 4: return dispatch_esimd_mlx8_gemv_l0<4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                        case 7: return dispatch_esimd_mlx8_gemv_l0<7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                        case 8: return dispatch_esimd_mlx8_gemv_l0<8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                     }
                 } else {
                     switch (rows) {
@@ -3386,6 +3498,8 @@ std::string append_gemv_mlx_affine_bf16_l0(
                         case 2: return dispatch_esimd_mlx_bit_gemv_l0<kB, 2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                         case 3: return dispatch_esimd_mlx_bit_gemv_l0<kB, 3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                         case 4: return dispatch_esimd_mlx_bit_gemv_l0<kB, 4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                        case 7: return dispatch_esimd_mlx_bit_gemv_l0<kB, 7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                        case 8: return dispatch_esimd_mlx_bit_gemv_l0<kB, 8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
                     }
                 }
                 return "";
@@ -3428,6 +3542,8 @@ std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                         case 2: return dispatch_esimd_mlx4_gate_up_l0<2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                         case 3: return dispatch_esimd_mlx4_gate_up_l0<3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                         case 4: return dispatch_esimd_mlx4_gate_up_l0<4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                        case 7: return dispatch_esimd_mlx4_gate_up_l0<7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                        case 8: return dispatch_esimd_mlx4_gate_up_l0<8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                     }
                 } else if constexpr (kB == 8) {
                     switch (rows) {
@@ -3435,6 +3551,8 @@ std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                         case 2: return dispatch_esimd_mlx8_gate_up_l0<2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                         case 3: return dispatch_esimd_mlx8_gate_up_l0<3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                         case 4: return dispatch_esimd_mlx8_gate_up_l0<4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                        case 7: return dispatch_esimd_mlx8_gate_up_l0<7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                        case 8: return dispatch_esimd_mlx8_gate_up_l0<8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                     }
                 } else {
                     switch (rows) {
@@ -3442,6 +3560,8 @@ std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
                         case 2: return dispatch_esimd_mlx_bit_gate_up_l0<kB, 2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                         case 3: return dispatch_esimd_mlx_bit_gate_up_l0<kB, 3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                         case 4: return dispatch_esimd_mlx_bit_gate_up_l0<kB, 4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                        case 7: return dispatch_esimd_mlx_bit_gate_up_l0<kB, 7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                        case 8: return dispatch_esimd_mlx_bit_gate_up_l0<kB, 8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
                     }
                 }
                 return "";

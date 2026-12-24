@@ -58,7 +58,7 @@ void embedding_lookup_mlx_affine_bf16(Context& ctx,
 // Weight-only MLX affine GEMV:
 //   Y[rows, N] = X[rows, K] @ dequant(W_packed, scales, biases)^T
 // Supports 1D x[K]/y[N] (rows=1) or 2D X[rows, K]/Y[rows, N] (ESIMD fast path for
-// rows in [1, 4], group_size == 64, K % 256 == 0).
+// rows in {1, 2, 3, 4, 7, 8}, group_size == 64, K % 256 == 0).
 void gemv_mlx_affine_bf16(Context& ctx,
                           const TensorView& W_packed,
                           const TensorView& scales,
@@ -67,7 +67,7 @@ void gemv_mlx_affine_bf16(Context& ctx,
                           const TensorView& y,
                           int bits, int group_size = 64);
 
-// Fused MLX affine Gate+Up GEMV + SwiGLU (rows = 1..4):
+// Fused MLX affine Gate+Up GEMV + SwiGLU (rows in {1, 2, 3, 4, 7, 8}):
 //   W_packed: [2*ff_dim, K_packed], scales/biases: [2*ff_dim, K/group_size]
 //   x: [rows, K] or [K] BF16, y: [rows, ff_dim] or [ff_dim] BF16
 void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
