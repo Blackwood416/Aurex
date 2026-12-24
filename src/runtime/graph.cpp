@@ -726,8 +726,12 @@ TensorId GraphBuilder::embedding_lookup_mlx_affine_bf16(TensorId w_packed, Tenso
     ensure_not_compiled("embedding_lookup_mlx_affine_bf16");
     const TensorView vw = tensors_.at(w_packed.id).view;
     const TensorView vt = tensors_.at(token_id.id).view;
-    const int64_t K = (vw.dtype == DType::U32) ? (vw.shape[1] * (32 / bits))
-                                               : (vw.shape[1] * (8 / bits));
+    const int64_t total_bits = (vw.dtype == DType::U32) ? (vw.shape[1] * 32)
+                                                        : (vw.shape[1] * 8);
+    if (bits <= 0 || (total_bits % bits) != 0) {
+        throw AurexException("embedding_lookup_mlx_affine_bf16 invalid packed bit width");
+    }
+    const int64_t K = total_bits / bits;
     out = ensure_out_2d(out, vt.numel(), K, DType::BF16);
     OpNode node;
     node.kind = OpKind::EmbeddingLookupMlxAffineBF16;

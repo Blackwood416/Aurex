@@ -54,15 +54,21 @@ std::vector<float> ref_dequant_mlx(const std::vector<uint32_t>& packed,
                                    const std::vector<float>& scales,
                                    const std::vector<float>& biases,
                                    int N, int K, int bits, int group_size) {
-    const int pack_factor = 32 / bits;
     const uint32_t mask = (1u << bits) - 1u;
-    const int packed_cols = K / pack_factor;
+    const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
     const int num_groups = K / group_size;
     std::vector<float> out(static_cast<size_t>(N) * K);
     for (int n = 0; n < N; ++n) {
+        const uint32_t* p_row = packed.data() + static_cast<size_t>(n) * packed_cols;
         for (int k = 0; k < K; ++k) {
-            const uint32_t word = packed[static_cast<size_t>(n) * packed_cols + (k / pack_factor)];
-            const uint32_t q = (word >> ((k % pack_factor) * bits)) & mask;
+            const size_t bit_pos = static_cast<size_t>(k) * static_cast<size_t>(bits);
+            const size_t w_idx = bit_pos >> 5;
+            const uint32_t b_off = static_cast<uint32_t>(bit_pos & 31u);
+            uint32_t raw = p_row[w_idx] >> b_off;
+            if (b_off + static_cast<uint32_t>(bits) > 32u) {
+                raw |= (p_row[w_idx + 1] << (32u - b_off));
+            }
+            const uint32_t q = raw & mask;
             const size_t gi = static_cast<size_t>(n) * num_groups + (k / group_size);
             out[static_cast<size_t>(n) * K + k] = static_cast<float>(q) * scales[gi] + biases[gi];
         }
@@ -100,7 +106,7 @@ void run_suite(Context& ctx, int bits, int group_size, int M, int N, int K, cons
         x_eff[i] = static_cast<float>(x_h[i]);
     }
 
-    const int packed_cols = K / (32 / bits);
+    const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
     const int num_groups = K / group_size;
 
     DeviceArena arena(ctx, 64 * 1024 * 1024);
@@ -596,7 +602,43 @@ int main() {
     run_suite<true>(ctx, 8, 64, 19, 1024, 1024, "mlx8_bf16_m19_unaligned");
     run_suite<true>(ctx, 8, 64, 128, 3584, 1024, "mlx8_bf16_m128_3584x1024");
 
+    // 2-bit BF16 params
+    run_suite<true>(ctx, 2, 64, 1, 1024, 1024, "mlx2_bf16_m1_1024x1024");
+    run_suite<true>(ctx, 2, 64, 2, 2048, 1024, "mlx2_bf16_m2_2048x1024");
+    run_suite<true>(ctx, 2, 64, 17, 1024, 1024, "mlx2_bf16_m17_unaligned");
+    run_suite<true>(ctx, 2, 64, 128, 3584, 1024, "mlx2_bf16_m128_3584x1024");
+
+    // 3-bit BF16 params (native Qwen3-0.6B / Qwen3.5-0.8B 3-bit shapes)
+    run_suite<true>(ctx, 3, 64, 1, 1024, 1024, "mlx3_bf16_m1_1024x1024");
+    run_suite<true>(ctx, 3, 64, 1, 6144, 1024, "mlx3_bf16_m1_6144x1024");
+    run_suite<true>(ctx, 3, 64, 1, 1024, 3072, "mlx3_bf16_m1_1024x3072");
+    run_suite<true>(ctx, 3, 64, 1, 1024, 3584, "mlx3_bf16_m1_1024x3584");
+    run_suite<true>(ctx, 3, 64, 3, 2048, 1024, "mlx3_bf16_m3_2048x1024");
+    run_suite<true>(ctx, 3, 64, 13, 1024, 1024, "mlx3_bf16_m13_unaligned");
+    run_suite<true>(ctx, 3, 64, 128, 3584, 1024, "mlx3_bf16_m128_3584x1024");
+    run_suite<true>(ctx, 3, 64, 71, 1024, 3072, "mlx3_bf16_m71_1024x3072");
+
+    // 5-bit BF16 params
+    run_suite<true>(ctx, 5, 64, 1, 1024, 1024, "mlx5_bf16_m1_1024x1024");
+    run_suite<true>(ctx, 5, 64, 4, 1024, 3072, "mlx5_bf16_m4_1024x3072");
+    run_suite<true>(ctx, 5, 64, 19, 1024, 1024, "mlx5_bf16_m19_unaligned");
+    run_suite<true>(ctx, 5, 64, 128, 3584, 1024, "mlx5_bf16_m128_3584x1024");
+
+    // 6-bit BF16 params (native Qwen3-0.6B / Qwen3.5-0.8B 6-bit shapes)
+    run_suite<true>(ctx, 6, 64, 1, 1024, 1024, "mlx6_bf16_m1_1024x1024");
+    run_suite<true>(ctx, 6, 64, 1, 6144, 1024, "mlx6_bf16_m1_6144x1024");
+    run_suite<true>(ctx, 6, 64, 1, 1024, 3072, "mlx6_bf16_m1_1024x3072");
+    run_suite<true>(ctx, 6, 64, 1, 1024, 3584, "mlx6_bf16_m1_1024x3584");
+    run_suite<true>(ctx, 6, 64, 2, 2048, 1024, "mlx6_bf16_m2_2048x1024");
+    run_suite<true>(ctx, 6, 64, 15, 1024, 1024, "mlx6_bf16_m15_unaligned");
+    run_suite<true>(ctx, 6, 64, 128, 3584, 1024, "mlx6_bf16_m128_3584x1024");
+    run_suite<true>(ctx, 6, 64, 71, 1024, 3072, "mlx6_bf16_m71_1024x3072");
+
     // F32 params + group_size=32/128 fallback paths
+    run_suite<false>(ctx, 3, 64, 1, 256, 512, "mlx3_f32_m1_256x512");
+    run_suite<false>(ctx, 6, 64, 16, 128, 256, "mlx6_f32_m16_128x256");
+    run_suite<true>(ctx, 3, 32, 1, 128, 192, "mlx3_bf16_gs32_fb");
+    run_suite<true>(ctx, 5, 128, 2, 128, 256, "mlx5_bf16_gs128_fb");
     run_suite<false>(ctx, 4, 64, 1, 256, 512, "mlx4_f32_m1_256x512");
     run_suite<false>(ctx, 8, 64, 16, 128, 256, "mlx8_f32_m16_128x256");
     run_suite<true>(ctx, 4, 32, 1, 128, 192, "mlx4_bf16_gs32_fb");

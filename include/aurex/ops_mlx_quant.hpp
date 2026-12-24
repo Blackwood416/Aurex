@@ -11,16 +11,16 @@
 
 namespace aurex {
 
-// --- MLX Affine 4-bit / 8-bit Weight-Only Quantization Operators ---
+// --- MLX Affine 2/3/4/5/6/8-bit Weight-Only Quantization Operators ---
 //
-// Exact semantics matching MLX affine quantization & InferRef (mlx-affine-uint4/v1,
-// mlx-affine-uint8/v1):
-//   - W_packed: [N, K / (32 / bits)] as DType::U32 (native safetensors layout) or
+// Exact semantics matching MLX affine quantization & InferRef (mlx-affine-uint{2,3,4,5,6,8}/v1):
+//   - W_packed: [N, K * bits / 32] as DType::U32 (native safetensors layout) or
 //               [N, K * bits / 8] as DType::U8.
-//               Codes are unsigned LSB-first inside each little-endian uint32 word:
-//                 bits == 4 -> low nibble (b & 0xF) is even index (2*i),
-//                              high nibble (b >> 4) is odd index (2*i+1), range [0, 15].
-//                 bits == 8 -> byte[i] is unsigned code q[i], range [0, 255].
+//               Codes are unsigned LSB-first inside the contiguous little-endian bit stream:
+//                 bits in {2, 4, 8} -> 32/bits independent slots per uint32 word.
+//                 bits in {3, 5, 6} -> contiguous little-endian LSB-first bit stream across words
+//                   (3 bytes -> eight 3-bit codes, 5 bytes -> eight 5-bit codes,
+//                    3 bytes -> four 6-bit codes).
 //   - scales, biases: [N, K / group_size], both DType::BF16 or both DType::F32.
 //   - Dequantization: w = float32(q) * float32(scale) + float32(bias).
 //   - Accumulation: FP32 accumulation, single round-to-nearest-even to BF16 output.
