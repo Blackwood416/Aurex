@@ -1184,6 +1184,187 @@ struct Esimd4BitGemm16x128Kernel {
     }
 };
 
+// =========================================================================
+// Scale-factored magic-bias INT4Sym 16x128 dpas kernel (C1e-gemm v3)
+//   Math: w = (nib - 8) * s = ((128 + nib) - 136) * s
+//     sum_{k in g} A[m,k] * w[n,k]
+//       = s[n,g] * (sum_{k in g} A[m,k] * bf16(0x4300 | nib) - 136 * sumA[m,g])
+//   - bf16(0x4300 | nib) is exact integer 128..143 (zero float convs in dequant).
+//   - Transposes 8x8 packed uint8 bytes BEFORE widening to uint16/bf16.
+//   - Applies scale s[n,g] once per group of 64 (4 dpas slices) instead of 64x.
+//   - Bench (M=16, 52L Muse-30B): 99.2 -> 75.8 ms (1.31x; mlp_down 1.47x).
+// =========================================================================
+template <bool ScaleBf16, bool FusedSwiglu>
+struct EsimdInt4SymGemm16x128FactoredKernel {
+    const bf16* A;
+    const uint8_t* W;
+    const void* S;
+    bf16* C;
+    int M;
+    int N; // output width (ff_dim when FusedSwiglu=true)
+    int K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        static constexpr int kBN = 128;
+        static constexpr int kBK = 128;
+        static constexpr int kNGroups = 2; // BK / 64
+        static constexpr int kKSlices = 8; // BK / 16
+        static constexpr int kASlmBytes = 16 * kBK * 2;          // 4096 B
+        static constexpr int kSumOff = kASlmBytes;               // float sumA[2][16] = 128 B
+        static constexpr int kSlmBytes = kASlmBytes + kNGroups * 16 * 4;
+        esimd::slm_init<kSlmBytes>();
+
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        const int col0 = static_cast<int>(it.get_group(0)) * kBN + lid * 8;
+        const size_t half_k = static_cast<size_t>(K >> 1);
+        const size_t num_groups = static_cast<size_t>(K >> 6);
+        const int nk = K >> 7;
+
+        constexpr esimd::properties props_a{
+            esimd::alignment<32>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_w64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+
+        const uint32_t r_off = static_cast<uint32_t>(lid < 8 ? lid * 32 : 256 + (lid - 8) * 32);
+
+        auto load_a_slm = [&](int kt) SYCL_ESIMD_FUNCTION {
+            const size_t k_base = static_cast<size_t>(kt) << 7;
+            if (lid < M) {
+                auto ab = esimd::block_load<bf16, kBK>(A + static_cast<size_t>(lid) * K + k_base, props_a);
+#pragma unroll
+                for (int g = 0; g < kNGroups; ++g) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int ks_l = 0; ks_l < 4; ++ks_l) {
+                        const int ks = g * 4 + ks_l;
+                        auto sl = ab.template select<16, 1>(ks * 16).read();
+                        esimd::slm_block_store<bf16, 16>(ks * 512u + r_off, sl);
+                        s += esimd::reduce<float>(esimd::convert<float>(sl), std::plus<>{});
+                    }
+                    esimd::slm_scalar_store<float>(kSumOff + (g * 16 + lid) * 4u, s * -136.0f);
+                }
+            } else {
+                esimd_simd<bf16, 16> z(bf16(0.0f));
+#pragma unroll
+                for (int ks = 0; ks < kKSlices; ++ks) {
+                    esimd::slm_block_store<bf16, 16>(ks * 512u + r_off, z);
+                }
+#pragma unroll
+                for (int g = 0; g < kNGroups; ++g) {
+                    esimd::slm_scalar_store<float>(kSumOff + (g * 16 + lid) * 4u, 0.0f);
+                }
+            }
+        };
+
+        auto unpack_sb_fast = [&](esimd_simd<uint8_t, 64> wb[8], int ks) SYCL_ESIMD_FUNCTION -> esimd_simd<bf16, 128> {
+            const int bo = ks * 8;
+            esimd_simd<uint8_t, 64> raw;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                raw.template select<8, 1>(c * 8) = wb[c].template select<8, 1>(bo);
+                raw.template select<8, 1>(32 + c * 8) = wb[c + 4].template select<8, 1>(bo);
+            }
+            esimd_simd<uint8_t, 64> tr;
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+                tr.template select<8, 1>(kp * 8) = raw.template select<8, 8>(kp).read();
+            }
+            esimd_simd<uint16_t, 128> sb16;
+            sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+            sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            return sb16.template bit_cast_view<bf16>().read();
+        };
+
+        auto load_w = [&](int row_base, int kt, esimd_simd<uint8_t, 64> wb[8],
+                          esimd_simd<float, 8> sc[kNGroups]) SYCL_ESIMD_FUNCTION {
+            const size_t bo = static_cast<size_t>(kt) << 6;
+            const size_t g0 = static_cast<size_t>(kt) << 1;
+            const int rmax = FusedSwiglu ? (2 * N - 1) : (N - 1);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int gc = (row_base + c <= rmax) ? (row_base + c) : rmax;
+                auto u = esimd::block_load<uint32_t, 16>(
+                    reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(gc) * half_k + bo), props_w64);
+                wb[c] = u.template bit_cast_view<uint8_t>().read();
+                const size_t sr = static_cast<size_t>(gc) * num_groups + g0;
+#pragma unroll
+                for (int g = 0; g < kNGroups; ++g) {
+                    sc[g][c] = load_scale_scalar<ScaleBf16>(S, sr + g);
+                }
+            }
+        };
+
+        auto fold_group = [&](esimd_simd<float, 64>& tot0, esimd_simd<float, 64>& tot1,
+                              esimd_simd<float, 64>& acc0, esimd_simd<float, 64>& acc1,
+                              const esimd_simd<float, 8>& s8,
+                              const esimd_simd<float, 8>& sum0, const esimd_simd<float, 8>& sum1) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                tot0.template select<8, 1>(m * 8) += (acc0.template select<8, 1>(m * 8).read() + sum0[m]) * s8;
+                tot1.template select<8, 1>(m * 8) += (acc1.template select<8, 1>(m * 8).read() + sum1[m]) * s8;
+            }
+        };
+
+        esimd_simd<float, 64> g0(0.0f), g1(0.0f), u0(0.0f), u1(0.0f);
+        esimd_simd<uint8_t, 64> wb[8], wu[8];
+        esimd_simd<float, 8> sg[kNGroups], su[kNGroups];
+
+        for (int kt = 0; kt < nk; ++kt) {
+            load_a_slm(kt);
+            load_w(col0, kt, wb, sg);
+            if constexpr (FusedSwiglu) {
+                load_w(N + col0, kt, wu, su);
+            }
+            esimd::barrier();
+#pragma unroll
+            for (int g = 0; g < kNGroups; ++g) {
+                esimd_simd<float, 8> sum0 = esimd::slm_block_load<float, 8>(kSumOff + g * 64u);
+                esimd_simd<float, 8> sum1 = esimd::slm_block_load<float, 8>(kSumOff + g * 64u + 32u);
+                esimd_simd<float, 64> gg0(0.0f), gg1(0.0f), gu0(0.0f), gu1(0.0f);
+#pragma unroll
+                for (int ks_l = 0; ks_l < 4; ++ks_l) {
+                    const int ks = g * 4 + ks_l;
+                    auto sa0 = esimd::slm_block_load<bf16, 128>(ks * 512u);
+                    auto sa1 = esimd::slm_block_load<bf16, 128>(ks * 512u + 256u);
+                    auto sb_g = unpack_sb_fast(wb, ks);
+                    gg0 = esimd::xmx::dpas<8, 8, float>(gg0, sb_g, sa0);
+                    gg1 = esimd::xmx::dpas<8, 8, float>(gg1, sb_g, sa1);
+                    if constexpr (FusedSwiglu) {
+                        auto sb_u = unpack_sb_fast(wu, ks);
+                        gu0 = esimd::xmx::dpas<8, 8, float>(gu0, sb_u, sa0);
+                        gu1 = esimd::xmx::dpas<8, 8, float>(gu1, sb_u, sa1);
+                    }
+                }
+                fold_group(g0, g1, gg0, gg1, sg[g], sum0, sum1);
+                if constexpr (FusedSwiglu) {
+                    fold_group(u0, u1, gu0, gu1, su[g], sum0, sum1);
+                }
+            }
+            esimd::barrier();
+        }
+
+        if (col0 >= N) return;
+        if constexpr (FusedSwiglu) {
+            g0 = (g0 / (1.0f + esimd::exp(-g0))) * u0;
+            g1 = (g1 / (1.0f + esimd::exp(-g1))) * u1;
+        }
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) esimd::block_store<bf16, 8>(C + static_cast<size_t>(m) * N + col0, esimd::convert<bf16>(g0.template select<8, 1>(m * 8).read()));
+            if (8 + m < M) esimd::block_store<bf16, 8>(C + static_cast<size_t>(8 + m) * N + col0, esimd::convert<bf16>(g1.template select<8, 1>(m * 8).read()));
+        }
+    }
+};
+
 template <QuantKind Kind, bool ScaleBf16>
 void dispatch_4bit_gemm_eager(sycl::queue& q,
                               const uint8_t* w_packed,
@@ -1200,7 +1381,11 @@ void dispatch_4bit_gemm_eager(sycl::queue& q,
         ((reinterpret_cast<uintptr_t>(a) & 31u) == 0) && c_aligned16) {
         const int wgs = (N + 127) / 128;
         auto ndr = sycl::nd_range<1>(static_cast<size_t>(wgs) * 16u, 16u);
-        q.parallel_for(ndr, Esimd4BitGemm16x128Kernel<Kind, ScaleBf16, false>{a, w_packed, scales, c, M, N, K});
+        if constexpr (Kind == QuantKind::INT4Sym) {
+            q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, false>{a, w_packed, scales, c, M, N, K});
+        } else {
+            q.parallel_for(ndr, Esimd4BitGemm16x128Kernel<Kind, ScaleBf16, false>{a, w_packed, scales, c, M, N, K});
+        }
         return;
     }
 
@@ -1262,7 +1447,11 @@ void dispatch_4bit_swiglu_gemm_eager(sycl::queue& q,
         ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
         const int wgs = (ff_dim + 127) / 128;
         auto ndr = sycl::nd_range<1>(static_cast<size_t>(wgs) * 16u, 16u);
-        q.parallel_for(ndr, Esimd4BitGemm16x128Kernel<Kind, ScaleBf16, true>{a, w_packed, scales, out, M, ff_dim, K});
+        if constexpr (Kind == QuantKind::INT4Sym) {
+            q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, true>{a, w_packed, scales, out, M, ff_dim, K});
+        } else {
+            q.parallel_for(ndr, Esimd4BitGemm16x128Kernel<Kind, ScaleBf16, true>{a, w_packed, scales, out, M, ff_dim, K});
+        }
         return;
     }
     const int grid_m = (M + 127) / 128;
