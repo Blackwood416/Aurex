@@ -934,7 +934,7 @@ constexpr size_t kSampleWgKeysOff  = 33280;                   // 128 * 64 * 4 = 
 constexpr size_t kSampleRowScratch = 66048;                   // 256B-aligned per row
 
 SYCL_ESIMD_FUNCTION inline uint16_t bf16_raw_to_ord16_scalar(uint16_t raw, bool& valid) {
-    valid = ((raw & 0x7FFFu) <= 0x7F80u) && (raw != 0xFF80u);
+    valid = (raw & 0x7FFFu) < 0x7F80u;
     uint16_t bits = (raw == 0x8000u) ? 0x0000u : raw;
     return (bits & 0x8000u) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits ^ 0x8000u);
 }
@@ -943,7 +943,7 @@ SYCL_ESIMD_FUNCTION inline void bf16_raw_to_ord16_v32(
     esimd_simd<uint16_t, 32> raw,
     esimd_simd<uint16_t, 32>& ord_out,
     esimd::simd_mask<32>& valid_out) {
-    valid_out = ((raw & uint16_t(0x7FFFu)) <= uint16_t(0x7F80u)) & (raw != uint16_t(0xFF80u));
+    valid_out = (raw & uint16_t(0x7FFFu)) < uint16_t(0x7F80u);
     raw.merge(uint16_t(0u), raw == uint16_t(0x8000u));
     ord_out = esimd::merge(
         esimd_simd<uint16_t, 32>(~raw),
@@ -1357,13 +1357,14 @@ struct EsimdSampleTopKMergeKernel {
             if (round == 0) {
                 if (acc == 0u) {
                     if (tid == 0) {
-                        if (d_result) d_result[row] = 0;
+                        // Signal invalid/all-nonfinite logits with -1 instead of token 0.
+                        if (d_result) d_result[row] = -1;
                         if (out_topk_ids && out_topk_probs) {
                             int32_t* o_ids = out_topk_ids + static_cast<size_t>(row) * top_k;
                             float* o_probs = out_topk_probs + static_cast<size_t>(row) * top_k;
                             for (int i = 0; i < top_k; ++i) {
-                                o_ids[i] = (i == 0) ? 0 : -1;
-                                o_probs[i] = (i == 0) ? 1.0f : 0.0f;
+                                o_ids[i] = -1;
+                                o_probs[i] = 0.0f;
                             }
                         }
                     }
@@ -1467,7 +1468,7 @@ struct EsimdSampleTopKMergeKernel {
             insert_sorted(v, id);
         }
 
-        int32_t result = (count > 0) ? esimd::slm_scalar_load<int32_t>(kIdsOff) : 0;
+        int32_t result = (count > 0) ? esimd::slm_scalar_load<int32_t>(kIdsOff) : -1;
         if (count > 0) {
             const float max_val = esimd::slm_scalar_load<float>(kLogitsOff);
             float sum = 0.0f;
@@ -1540,8 +1541,8 @@ struct EsimdSampleTopKMergeKernel {
             int32_t* o_ids = out_topk_ids + static_cast<size_t>(row) * top_k;
             float* o_probs = out_topk_probs + static_cast<size_t>(row) * top_k;
             for (int i = 0; i < top_k; ++i) {
-                o_ids[i] = (i == 0) ? 0 : -1;
-                o_probs[i] = (i == 0) ? 1.0f : 0.0f;
+                o_ids[i] = -1;
+                o_probs[i] = 0.0f;
             }
         }
 
