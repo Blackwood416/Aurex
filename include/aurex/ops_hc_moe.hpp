@@ -763,6 +763,12 @@ bool append_gemm_int4_gate_up_swiglu_16x128_l0(
     const TensorView& x, const TensorView& y,
     int group_size);
 
+// Vectorized BF16 SwiGLU over rows: GU [M, 2*FF] -> Out [M, FF].
+// Requires M >= 1, FF % 16 == 0, 16-byte aligned pointers.
+bool append_swiglu_rows_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& gu, const TensorView& out);
+
 std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& absmax,
