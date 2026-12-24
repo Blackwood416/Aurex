@@ -315,6 +315,11 @@ int main() {
         test_gemm_2d(ctx, arena, "NT Tail 7x13x19 (odd small)",     7,  13,  19, true, EpilogueKind::None, 0.75f);
         test_gemm_2d(ctx, arena, "NT Tail 65x67x35 (odd med)",     65,  67,  35, true, EpilogueKind::None, 1.0f);
         test_gemm_2d(ctx, arena, "NT Tail 137x193x97 (odd large)",137, 193,  97, true, EpilogueKind::None, -0.5f);
+        test_gemm_2d(ctx, arena, "NT NarrowN4 512x4x1024 (HC)",   512,   4,1024, true, EpilogueKind::None, 1.0f);
+        test_gemm_2d(ctx, arena, "NT NarrowN1 512x1x2048 (ShG)",  512,   1,2048, true, EpilogueKind::None, 1.0f);
+        test_gemm_2d(ctx, arena, "NT NarrowN3 77x3x256 + BiSiLU",  77,   3, 256, true, EpilogueKind::BiasSiLU, 0.5f);
+        test_gemm_2d(ctx, arena, "NT NarrowN4 129x4x512 + BiRes", 129,   4, 512, true, EpilogueKind::BiasResidualAdd, 0.75f);
+        test_gemm_2d(ctx, arena, "NT SmallGrid 512x256x256 (Rtr)",512, 256, 256, true, EpilogueKind::None, 1.0f);
 
         // 2. GEMM NT Full 10 Epilogues + Alpha (Aligned CAB4 + DB128 + N64 + Odd Tail)
         std::printf("\n--- [2] GEMM BF16 NT: All 10 Epilogues + Alpha ---\n");

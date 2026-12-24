@@ -196,6 +196,40 @@ sycl::event moe_mlx4_down_to_rank_routed_f32(
     int intermediate,
     int hidden);
 
+// Online-dequant MLX 4-bit (group_size=64, BF16 scales/biases) Grouped SwiGLU GEMM:
+//   For each expert e in [0, num_experts), rows [offsets[e], offsets[e+1]):
+//     Out[row, i] = bf16(silu(dot(A[row], gate_w[e, i])) * dot(A[row], up_w[e, i]))
+//   Reads directly from device array of MoeMlx4SlotDesc (zero BF16 weight dequant buffer).
+//   Requires I % 64 == 0, K % 64 == 0.
+sycl::event grouped_swiglu_gemm_mlx4_bf16(
+    Context& ctx,
+    const bf16* A,
+    const MoeMlx4SlotDesc* slots,
+    const int32_t* offsets,
+    bf16* Out,
+    int num_experts,
+    int total_tokens,
+    int I,
+    int K,
+    const sycl::event* dep_event = nullptr);
+
+// Online-dequant MLX 4-bit (group_size=64, BF16 scales/biases) Grouped Down GEMM (BF16 x MLX4 -> F32):
+//   For each expert e in [0, num_experts), rows [offsets[e], offsets[e+1]):
+//     Out[row, n] = dot(A[row], down_w[e, n])   (FP32 output)
+//   Reads directly from device array of MoeMlx4SlotDesc (zero BF16 weight dequant buffer).
+//   Requires N % 128 == 0, K % 64 == 0.
+sycl::event grouped_gemm_mlx4_down_f32(
+    Context& ctx,
+    const bf16* A,
+    const MoeMlx4SlotDesc* slots,
+    const int32_t* offsets,
+    float* Out,
+    int num_experts,
+    int total_tokens,
+    int N,
+    int K,
+    const sycl::event* dep_event = nullptr);
+
 namespace detail {
 
 std::string append_embedding_lookup_mlx_affine_bf16_l0(

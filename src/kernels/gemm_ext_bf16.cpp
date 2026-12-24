@@ -2344,6 +2344,139 @@ struct GemmExtTailKernel {
     }
 };
 
+// --- 2D GEMM NT Narrow-N Streaming Functor (1 <= N <= 4, K % 128 == 0) ---
+// Replaces under-occupied 64x64 Tail (e.g. 8 WGs for M=512, N=4, K=8192 -> 257 us)
+// with a 2-row x 16-KSplit (256 WGs) Domain-I 256B-streaming kernel (~22 us, >10x faster).
+struct GemmExtNarrowN4NtKernel {
+    static constexpr int kRowsPerWg = 2;
+    static constexpr int kKSplit = 16;
+    static constexpr int kWg = kRowsPerWg * kKSplit; // 32
+    static constexpr int kSlmBytes = kRowsPerWg * 4 * kKSplit * 4; // 512 B
+
+    const bf16* A; const bf16* B; bf16* C;
+    const bf16* bias; const bf16* residual;
+    int M; int N; int K; float alpha; int epi_kind;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        const int local_row = lid >> 4; // 0..1
+        const int k_tid = lid & 15;     // 0..15
+        const int row = static_cast<int>(it.get_group(0)) * kRowsPerWg + local_row;
+        const bool valid_row = (row < M);
+
+        const int total_blks = K >> 7; // 128 bf16 = 256 B per block
+        const int b_per_t = (total_blks + kKSplit - 1) / kKSplit;
+        const int b_start = k_tid * b_per_t;
+        const int b_end = std::min(total_blks, b_start + b_per_t);
+
+        constexpr esimd::properties props_a16{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        constexpr esimd::properties props_b16{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+        esimd_simd<float, 32> acc0(0.0f), acc1(0.0f), acc2(0.0f), acc3(0.0f);
+
+        if (valid_row && b_start < b_end) {
+            const bf16* a_row = A + static_cast<size_t>(row) * K;
+            const bf16* b_row0 = B;
+            const bf16* b_row1 = (N > 1) ? (B + static_cast<size_t>(K)) : B;
+            const bf16* b_row2 = (N > 2) ? (B + static_cast<size_t>(2) * K) : B;
+            const bf16* b_row3 = (N > 3) ? (B + static_cast<size_t>(3) * K) : B;
+
+            auto load_128 = [](const bf16* p, auto props) SYCL_ESIMD_FUNCTION -> esimd_simd<bf16, 128> {
+                auto u = esimd::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(p), props);
+                return u.template bit_cast_view<bf16>().read();
+            };
+
+            auto dot128 = [](esimd_simd<float, 32>& acc,
+                             const esimd_simd<float, 32>& af0, const esimd_simd<float, 32>& af1,
+                             const esimd_simd<float, 32>& af2, const esimd_simd<float, 32>& af3,
+                             esimd_simd<bf16, 128>& bv) SYCL_ESIMD_FUNCTION {
+                acc += af0 * esimd::convert<float>(bv.template select<32, 1>(0).read());
+                acc += af1 * esimd::convert<float>(bv.template select<32, 1>(32).read());
+                acc += af2 * esimd::convert<float>(bv.template select<32, 1>(64).read());
+                acc += af3 * esimd::convert<float>(bv.template select<32, 1>(96).read());
+            };
+
+            for (int b = b_start; b < b_end; ++b) {
+                const int k_off = b << 7;
+                esimd_simd<bf16, 128> av = load_128(a_row + k_off, props_a16);
+                const esimd_simd<float, 32> af0 = esimd::convert<float>(av.template select<32, 1>(0).read());
+                const esimd_simd<float, 32> af1 = esimd::convert<float>(av.template select<32, 1>(32).read());
+                const esimd_simd<float, 32> af2 = esimd::convert<float>(av.template select<32, 1>(64).read());
+                const esimd_simd<float, 32> af3 = esimd::convert<float>(av.template select<32, 1>(96).read());
+                {
+                    esimd_simd<bf16, 128> bv = load_128(b_row0 + k_off, props_b16);
+                    dot128(acc0, af0, af1, af2, af3, bv);
+                }
+                if (N > 1) {
+                    esimd_simd<bf16, 128> bv = load_128(b_row1 + k_off, props_b16);
+                    dot128(acc1, af0, af1, af2, af3, bv);
+                }
+                if (N > 2) {
+                    esimd_simd<bf16, 128> bv = load_128(b_row2 + k_off, props_b16);
+                    dot128(acc2, af0, af1, af2, af3, bv);
+                }
+                if (N > 3) {
+                    esimd_simd<bf16, 128> bv = load_128(b_row3 + k_off, props_b16);
+                    dot128(acc3, af0, af1, af2, af3, bv);
+                }
+            }
+        }
+
+        auto reduce32 = [](esimd_simd<float, 32>& v) SYCL_ESIMD_FUNCTION -> float {
+            esimd_simd<float, 16> s16 = v.template select<16, 1>(0).read() + v.template select<16, 1>(16).read();
+            esimd_simd<float, 8> s8 = s16.template select<8, 1>(0).read() + s16.template select<8, 1>(8).read();
+            esimd_simd<float, 4> s4 = s8.template select<4, 1>(0).read() + s8.template select<4, 1>(4).read();
+            return (float(s4[0]) + float(s4[1])) + (float(s4[2]) + float(s4[3]));
+        };
+
+        const uint32_t slm_row_base = static_cast<uint32_t>(local_row * 64 * 4);
+        esimd::slm_scalar_store<float>(slm_row_base + static_cast<uint32_t>((0 * kKSplit + k_tid) * 4), reduce32(acc0));
+        if (N > 1) esimd::slm_scalar_store<float>(slm_row_base + static_cast<uint32_t>((1 * kKSplit + k_tid) * 4), reduce32(acc1));
+        if (N > 2) esimd::slm_scalar_store<float>(slm_row_base + static_cast<uint32_t>((2 * kKSplit + k_tid) * 4), reduce32(acc2));
+        if (N > 3) esimd::slm_scalar_store<float>(slm_row_base + static_cast<uint32_t>((3 * kKSplit + k_tid) * 4), reduce32(acc3));
+        esimd::barrier();
+
+        if (valid_row && k_tid < N) {
+            esimd_simd<float, 16> p16 = esimd::slm_block_load<float, 16>(
+                slm_row_base + static_cast<uint32_t>(k_tid * kKSplit * 4));
+            esimd_simd<float, 8> p8 = p16.template select<8, 1>(0).read() + p16.template select<8, 1>(8).read();
+            esimd_simd<float, 4> p4 = p8.template select<4, 1>(0).read() + p8.template select<4, 1>(4).read();
+            float val = ((float(p4[0]) + float(p4[1])) + (float(p4[2]) + float(p4[3]))) * alpha;
+
+            const auto ek = static_cast<EpilogueKind>(epi_kind);
+            if (ek == EpilogueKind::Bias || ek == EpilogueKind::BiasSiLU ||
+                ek == EpilogueKind::BiasGELU || ek == EpilogueKind::BiasReLU ||
+                ek == EpilogueKind::BiasResidualAdd) {
+                val += static_cast<float>(bias[k_tid]);
+            }
+            if (ek == EpilogueKind::SiLU || ek == EpilogueKind::BiasSiLU) {
+                val = val / (1.0f + esimd::exp(-val));
+            } else if (ek == EpilogueKind::GELU || ek == EpilogueKind::BiasGELU) {
+                constexpr float kNeg2Sqrt2OverPi = -1.5957691216057308f;
+                float nz = kNeg2Sqrt2OverPi * (val + 0.044715f * val * val * val);
+                if (nz < -20.0f) nz = -20.0f;
+                if (nz > 20.0f) nz = 20.0f;
+                val = val / (1.0f + esimd::exp(nz));
+            } else if (ek == EpilogueKind::ReLU || ek == EpilogueKind::BiasReLU) {
+                if (val < 0.0f) val = 0.0f;
+            }
+            const size_t c_idx = static_cast<size_t>(row) * N + k_tid;
+            if (ek == EpilogueKind::ResidualAdd || ek == EpilogueKind::BiasResidualAdd) {
+                val += static_cast<float>(residual[c_idx]);
+            }
+            C[c_idx] = bf16(val);
+        }
+    }
+};
+
 // --- Batched GEMM (BMM) Functors (NT & NN x 128x256 CAB4 / 128x128 DB32K / 64x64 BK64 / Tail) ---
 template <bool IsNT, bool StreamB = false>
 struct BmmBf16Cab4_128x256 {
@@ -2535,15 +2668,21 @@ BmmDims validate_and_parse_bmm(const TensorView& A, const TensorView& B, const T
 //   1 = 128x256 CAB4 StreamB (48KB GRF256, LM-Head M==128, N>=8192, NT only)
 //   2 = 128x128 DB32K unguarded (32KB GRF256)
 //   3 = 128x128 DB32K M-guarded (32KB GRF256, odd M > 64)
-//   4 =  64x64  BK64 DB32K M-guarded (32KB GRF256, narrow M <= 64)
+//   4 =  64x64  BK64 DB32K M-guarded (32KB GRF256, narrow M <= 64 or small-grid)
 //   5 =  64x64  Tail (16KB, arbitrary odd M/N/K)
+//   6 = Narrow-N streaming (NT, 1 <= N <= 4, K % 128 == 0)
 inline int select_gemm_ext_mode(int64_t M, int64_t N, int64_t K, bool is_nt) noexcept {
+    if (is_nt && N >= 1 && N <= 4 && K >= 128 && (K % 128 == 0)) return 6;
     if (M <= 64 && (N % 64 == 0) && (K % 64 == 0)) return 4;
     if (is_nt && (M == 128) && (N >= 8192) && (N % 256 == 0) && (K % 64 == 0)) return 1;
     // Narrow-M 128x<4096: 128x128 (1x B reads) beats 128x256 (10 WGs) & 64x64 (2x B reads).
     if ((M == 128) && (N < 4096) && (N % 128 == 0) && (K % 32 == 0)) return 2;
     if ((M > 64 && M <= 192) && (M % 128 != 0) && (N % 64 == 0) && (K % 64 == 0) && (((M + 127) / 128) * (N / 128) < 32)) return 4;
-    if ((M >= 128) && (M % 128 == 0) && (N % 256 == 0) && (K % 64 == 0)) return 0;
+    // Avoid severe under-occupancy (< 16 WGs on 128x128, e.g. M=512, N=256 -> 4/8 WGs) when 64x64 fills the GPU.
+    if ((M >= 128) && (M % 64 == 0) && (N % 64 == 0) && (K % 64 == 0) &&
+        ((M / 128) * (N / 128) < 16) && ((M / 64) * (N / 64) >= 32)) return 4;
+    if ((M >= 128) && (M % 128 == 0) && (N % 256 == 0) && (K % 64 == 0) &&
+        ((M / 128) * (N / 256) >= 32)) return 0;
     if ((M % 128 == 0) && (N % 128 == 0) && (K % 32 == 0)) return 2;
     if ((M > 64) && (N % 128 == 0) && (K % 32 == 0)) return 3;
     return 5;
@@ -2716,6 +2855,20 @@ void launch_gemm_ext_eager(Context& ctx, const TensorView& A, const TensorView& 
                 ctx.sycl_queue().parallel_for(ndr, GemmExt64x64BiasRes<IsNT>{a_ptr, b_ptr, c_ptr, bi_ptr, rs_ptr, M, N, K, grid_n, alpha}); break;
         }
         return;
+    }
+    if constexpr (IsNT) {
+        if (mode == 6 &&
+            ((reinterpret_cast<uintptr_t>(a_ptr) & 15u) == 0) &&
+            ((reinterpret_cast<uintptr_t>(b_ptr) & 15u) == 0)) {
+            const size_t wgs = static_cast<size_t>((M + GemmExtNarrowN4NtKernel::kRowsPerWg - 1) /
+                                                   GemmExtNarrowN4NtKernel::kRowsPerWg);
+            auto ndr = sycl::nd_range<1>(
+                sycl::range<1>(wgs * GemmExtNarrowN4NtKernel::kWg),
+                sycl::range<1>(GemmExtNarrowN4NtKernel::kWg));
+            ctx.sycl_queue().parallel_for(
+                ndr, GemmExtNarrowN4NtKernel{a_ptr, b_ptr, c_ptr, bi_ptr, rs_ptr, M, N, K, alpha, static_cast<int>(epi)});
+            return;
+        }
     }
     const int grid_m = (M + 63) / 64;
     const int grid_n = (N + 63) / 64;
@@ -2909,6 +3062,22 @@ std::string append_gemm_ext_l0_impl(Context& ctx, ze_command_list_handle_t cmd_l
         }
         launch_ze_1d(cmd_list, zk, wgs, kWG_, "gemm_ext_64");
         return key;
+    }
+
+    if constexpr (IsNT) {
+        if (mode == 6 &&
+            ((reinterpret_cast<uintptr_t>(a_ptr) & 15u) == 0) &&
+            ((reinterpret_cast<uintptr_t>(b_ptr) & 15u) == 0)) {
+            const uint32_t wgs = static_cast<uint32_t>(
+                (M + GemmExtNarrowN4NtKernel::kRowsPerWg - 1) / GemmExtNarrowN4NtKernel::kRowsPerWg);
+            const std::string key = "gemm_nt_narrow_n4";
+            const int epi_int = static_cast<int>(epi);
+            ze_kernel_handle_t zk =
+                ctx.kernel_registry().get_or_load<GemmExtNarrowN4NtKernel>(ctx, key, 10).ze_kernel;
+            set_ze_args(zk, "narrow_n4", a_ptr, b_ptr, c_ptr, bi_ptr, rs_ptr, M, N, K, alpha, epi_int);
+            launch_ze_1d(cmd_list, zk, wgs, GemmExtNarrowN4NtKernel::kWg, "gemm_ext_narrow_n4");
+            return key;
+        }
     }
 
     const int grid_m = (M + 63) / 64;

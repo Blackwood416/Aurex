@@ -4171,11 +4171,11 @@ struct EsimdRouterSoftmaxTopK256Kernel {
 using EsimdRouterSoftmaxTopK512Kernel = EsimdRouterSoftmaxTopKKernel<512>;
 
 // ESIMD Ordered Accumulate across top_k ranks (GPU down_acc + optional CPU pinned rows + fused shared expert).
-// 16 threads/WG, each thread handles 16 contiguous hidden elements (64B coalesced load/store).
+// 8 threads/WG (16 WGs for hidden=2048 -> 2x Xe-core fanout), each thread handles 16 contiguous hidden elements.
 // Uses L1::uncached + L2::uncached on host-written weights/rank_to_row/cpu_values so monolithic
 // doorbell L0 command lists always observe coherent host writes without stale GPU L1/L2 lines.
 struct EsimdMoeOrderedAccumulateKernel {
-    static constexpr int kWg = 16;
+    static constexpr int kWg = 8;
     static constexpr int kSlmWOff = 0;   // 16 * 4 = 64 B
     static constexpr int kSlmROff = 64;  // 16 * 4 = 64 B
     static constexpr int kSlmBytes = 128;
@@ -4202,13 +4202,25 @@ struct EsimdMoeOrderedAccumulateKernel {
             esimd::cache_hint_L2<esimd::cache_hint::uncached>};
 
         const int lid = static_cast<int>(it.get_local_linear_id());
-        if (lid < top_k && lid < 16) {
-            const float wk = esimd::block_load<float, 1>(weights + lid, props_host_uc4)[0];
-            esimd::slm_scalar_store<float>(static_cast<uint32_t>(kSlmWOff + lid * 4), wk);
-            const int rk = (rank_to_row != nullptr && cpu_values != nullptr)
-                ? esimd::block_load<int, 1>(rank_to_row + lid, props_host_uc4)[0]
-                : -1;
-            esimd::slm_scalar_store<int>(static_cast<uint32_t>(kSlmROff + lid * 4), rk);
+        const bool has_cpu = (rank_to_row != nullptr && cpu_values != nullptr);
+        if (top_k == 8) {
+            if (lid == 0) {
+                esimd_simd<float, 8> w8 = esimd::block_load<float, 8>(weights, props_host_uc4);
+                esimd::slm_block_store<float, 8>(kSlmWOff, w8);
+                esimd_simd<int, 8> r8 = has_cpu
+                    ? esimd::block_load<int, 8>(rank_to_row, props_host_uc4)
+                    : esimd_simd<int, 8>(-1);
+                esimd::slm_block_store<int, 8>(kSlmROff, r8);
+            }
+        } else {
+            for (int k = lid; k < top_k && k < 16; k += kWg) {
+                const float wk = esimd::block_load<float, 1>(weights + k, props_host_uc4)[0];
+                esimd::slm_scalar_store<float>(static_cast<uint32_t>(kSlmWOff + k * 4), wk);
+                const int rk = has_cpu
+                    ? esimd::block_load<int, 1>(rank_to_row + k, props_host_uc4)[0]
+                    : -1;
+                esimd::slm_scalar_store<int>(static_cast<uint32_t>(kSlmROff + k * 4), rk);
+            }
         }
         esimd::barrier();
 
@@ -4216,21 +4228,49 @@ struct EsimdMoeOrderedAccumulateKernel {
         if (base >= hidden) return;
 
         esimd_simd<float, 16> total(0.0f);
-        for (int k = 0; k < top_k; ++k) {
-            const float w_exp = (k < 16)
-                ? esimd::slm_scalar_load<float>(static_cast<uint32_t>(kSlmWOff + k * 4))
-                : esimd::block_load<float, 1>(weights + k, props_host_uc4)[0];
-            const int cpu_row = (k < 16)
-                ? esimd::slm_scalar_load<int>(static_cast<uint32_t>(kSlmROff + k * 4))
-                : ((rank_to_row != nullptr && cpu_values != nullptr)
-                       ? esimd::block_load<int, 1>(rank_to_row + k, props_host_uc4)[0]
-                       : -1);
-            esimd_simd<float, 16> v = (cpu_row >= 0)
-                ? esimd::block_load<float, 16>(
-                      cpu_values + static_cast<size_t>(cpu_row) * hidden + base, props_host_uc16)
-                : esimd::block_load<float, 16>(
-                      down_acc + static_cast<size_t>(k) * hidden + base);
-            total += v * w_exp;
+        if (top_k == 8) {
+            const esimd_simd<float, 8> w8 = esimd::slm_block_load<float, 8>(kSlmWOff);
+            const esimd_simd<int, 8> r8 = esimd::slm_block_load<int, 8>(kSlmROff);
+            auto load_k = [&](int k) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 16> {
+                const int cpu_row = r8[k];
+                return (cpu_row >= 0)
+                    ? esimd::block_load<float, 16>(
+                          cpu_values + static_cast<size_t>(cpu_row) * hidden + base, props_host_uc16)
+                    : esimd::block_load<float, 16>(
+                          down_acc + static_cast<size_t>(k) * hidden + base);
+            };
+            // Issue 4 loads in flight at a time while preserving exact left-to-right accumulation order.
+            const esimd_simd<float, 16> v0 = load_k(0);
+            const esimd_simd<float, 16> v1 = load_k(1);
+            const esimd_simd<float, 16> v2 = load_k(2);
+            const esimd_simd<float, 16> v3 = load_k(3);
+            total += v0 * float(w8[0]);
+            total += v1 * float(w8[1]);
+            total += v2 * float(w8[2]);
+            total += v3 * float(w8[3]);
+            const esimd_simd<float, 16> v4 = load_k(4);
+            const esimd_simd<float, 16> v5 = load_k(5);
+            const esimd_simd<float, 16> v6 = load_k(6);
+            const esimd_simd<float, 16> v7 = load_k(7);
+            total += v4 * float(w8[4]);
+            total += v5 * float(w8[5]);
+            total += v6 * float(w8[6]);
+            total += v7 * float(w8[7]);
+        } else {
+            for (int k = 0; k < top_k; ++k) {
+                const float w_exp = (k < 16)
+                    ? esimd::slm_scalar_load<float>(static_cast<uint32_t>(kSlmWOff + k * 4))
+                    : esimd::block_load<float, 1>(weights + k, props_host_uc4)[0];
+                const int cpu_row = (k < 16)
+                    ? esimd::slm_scalar_load<int>(static_cast<uint32_t>(kSlmROff + k * 4))
+                    : (has_cpu ? esimd::block_load<int, 1>(rank_to_row + k, props_host_uc4)[0] : -1);
+                esimd_simd<float, 16> v = (cpu_row >= 0)
+                    ? esimd::block_load<float, 16>(
+                          cpu_values + static_cast<size_t>(cpu_row) * hidden + base, props_host_uc16)
+                    : esimd::block_load<float, 16>(
+                          down_acc + static_cast<size_t>(k) * hidden + base);
+                total += v * w_exp;
+            }
         }
 
         esimd_simd<bf16, 16> routed = esimd::convert<bf16>(total);
