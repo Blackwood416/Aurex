@@ -739,12 +739,22 @@ bool append_gemm_nf4_gate_up_swiglu_16x128_l0(
     const TensorView& x, const TensorView& y,
     int group_size);
 
-// Single-pass ESIMD scale-factored INT4Sym 16x128 dpas GEMM for M in [5..16],
+// Single-pass ESIMD scale-factored INT4Sym 16x128 dpas GEMM for M in [2..16],
 // group_size==64, K%128==0, N%8==0. Returns true if appended to cmd_list.
 bool append_gemm_int4_16x128_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& scales,
     const TensorView& x, const TensorView& y,
+    int group_size);
+
+// SplitK=4 variant for narrow-N, large-K shapes (attn_gate, qkv, mlp_down) using
+// caller-owned device scratch (`>= 4 * M * N * sizeof(float)` bytes).
+// Falls back to SplitK=1 when K < 6144 or grid_n > 64 or scratch is insufficient.
+bool append_gemm_int4_16x128_splitk_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y,
+    float* part_scratch, size_t part_scratch_bytes,
     int group_size);
 
 bool append_gemm_int4_gate_up_swiglu_16x128_l0(
