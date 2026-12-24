@@ -1020,6 +1020,170 @@ struct Esimd4BitGemm64x128UnguardedKernel {
     }
 };
 
+// =========================================================================
+// 4. Cooperative-SLM 16x128 BK=128 4-bit XMX dpas GEMM (+ Fused SwiGLU)
+//    - Designed for DFlash-2 verify (M=5..16), small-batch decode, and lm_head.
+//    - Loads A[16,128] once into 4 KB SLM shared across 16 threads (128 cols/WG).
+//    - Streams W with 64B (K=128) L1::streaming, L2::uncached loads.
+//    - Uses magic-bias INT4Sym dequant (bf16(0x4300|nib) - 136.0f, exact!).
+// =========================================================================
+template <QuantKind Kind, bool ScaleBf16, bool FusedSwiglu>
+struct Esimd4BitGemm16x128Kernel {
+    const bf16* A;
+    const uint8_t* W;
+    const void* S;
+    bf16* C;
+    int M;
+    int N; // output width (ff_dim when FusedSwiglu=true)
+    int K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        static constexpr int kBN = 128;
+        static constexpr int kWg = 16;      // 16 threads x 8 cols = 128 cols/WG
+        static constexpr int kBK = 128;
+        static constexpr int kKSlices = 8;  // 8 x K=16 slices
+        static constexpr int kASlmBytes = 16 * kBK * 2; // 4096 B
+        esimd::slm_init<kASlmBytes>();
+
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        const int col0 = static_cast<int>(it.get_group(0)) * kBN + lid * 8;
+        const size_t half_k = static_cast<size_t>(K >> 1);
+        const size_t num_groups = static_cast<size_t>(K >> 6);
+        const int nk = K >> 7; // number of K=128 tiles
+
+        constexpr esimd::properties props_a{
+            esimd::alignment<32>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_w64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+
+        auto load_a_slm = [&](int kt) SYCL_ESIMD_FUNCTION {
+            const size_t k_base = static_cast<size_t>(kt) << 7;
+            const uint32_t r_off = static_cast<uint32_t>(lid < 8 ? lid * 32 : 256 + (lid - 8) * 32);
+            if (lid < M) {
+                auto ab = esimd::block_load<bf16, kBK>(A + static_cast<size_t>(lid) * K + k_base, props_a);
+#pragma unroll
+                for (int ks = 0; ks < kKSlices; ++ks) {
+                    esimd::slm_block_store<bf16, 16>(ks * 512u + r_off, ab.template select<16, 1>(ks * 16).read());
+                }
+            } else {
+                esimd_simd<bf16, 16> z(bf16(0.0f));
+#pragma unroll
+                for (int ks = 0; ks < kKSlices; ++ks) {
+                    esimd::slm_block_store<bf16, 16>(ks * 512u + r_off, z);
+                }
+            }
+        };
+
+        auto deq_32 = [&](esimd_simd<uint8_t, 32> r, float s0, float s1, float s2, float s3) SYCL_ESIMD_FUNCTION {
+            esimd_simd<float, 32> sv;
+            sv.template select<8, 1>(0) = s0;
+            sv.template select<8, 1>(8) = s1;
+            sv.template select<8, 1>(16) = s2;
+            sv.template select<8, 1>(24) = s3;
+            esimd_simd<bf16, 32> be, bo;
+            if constexpr (Kind == QuantKind::INT4Sym) {
+                esimd_simd<uint16_t, 32> b_hi = (esimd::convert<uint16_t>(r >> uint8_t(4)) | uint16_t(0x4300));
+                esimd_simd<uint16_t, 32> b_lo = (esimd::convert<uint16_t>(r & uint8_t(0xF)) | uint16_t(0x4300));
+                esimd_simd<bf16, 32> bh = b_hi.template bit_cast_view<bf16>();
+                esimd_simd<bf16, 32> bl = b_lo.template bit_cast_view<bf16>();
+                be = esimd::convert<bf16>((esimd::convert<float>(bh) - 136.0f) * sv);
+                bo = esimd::convert<bf16>((esimd::convert<float>(bl) - 136.0f) * sv);
+            } else {
+                auto he = decode_std_nf4_h32(r >> uint8_t(4));
+                auto ho = decode_std_nf4_h32(r & uint8_t(0xF));
+                be = esimd::convert<bf16>(esimd::convert<float>(he) * sv);
+                bo = esimd::convert<bf16>(esimd::convert<float>(ho) * sv);
+            }
+            esimd_simd<uint16_t, 32> ue = be.template bit_cast_view<uint16_t>();
+            esimd_simd<uint16_t, 32> uo = bo.template bit_cast_view<uint16_t>();
+            return esimd::convert<uint32_t>(ue) | (esimd::convert<uint32_t>(uo) << 16);
+        };
+
+        auto deq_sb = [&](esimd_simd<uint8_t, 64> wb[8], const float sc0[8], const float sc1[8], int ks) SYCL_ESIMD_FUNCTION -> esimd_simd<bf16, 128> {
+            const int bo = ks * 8;
+            esimd_simd<uint8_t, 32> rlo, rhi;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                rlo.template select<8, 1>(c * 8) = wb[c].template select<8, 1>(bo);
+                rhi.template select<8, 1>(c * 8) = wb[c + 4].template select<8, 1>(bo);
+            }
+            const float* sc = (ks < 4) ? sc0 : sc1;
+            auto plo = deq_32(rlo, sc[0], sc[1], sc[2], sc[3]);
+            auto phi = deq_32(rhi, sc[4], sc[5], sc[6], sc[7]);
+            esimd_simd<uint32_t, 64> sb;
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+                sb.template select<4, 1>(kp * 8 + 0) = plo.template select<4, 8>(kp).read();
+                sb.template select<4, 1>(kp * 8 + 4) = phi.template select<4, 8>(kp).read();
+            }
+            return sb.template bit_cast_view<bf16>().read();
+        };
+
+        auto load_w = [&](int row_base, int kt, esimd_simd<uint8_t, 64> wb[8], float sc0[8], float sc1[8]) SYCL_ESIMD_FUNCTION {
+            const size_t bo = static_cast<size_t>(kt) << 6;
+            const size_t g0 = static_cast<size_t>(kt) << 1;
+            const int rmax = FusedSwiglu ? (2 * N - 1) : (N - 1);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int gc = (row_base + c <= rmax) ? (row_base + c) : rmax;
+                auto u = esimd::block_load<uint32_t, 16>(
+                    reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(gc) * half_k + bo), props_w64);
+                wb[c] = u.template bit_cast_view<uint8_t>().read();
+                const size_t sr = static_cast<size_t>(gc) * num_groups;
+                sc0[c] = load_scale_scalar<ScaleBf16>(S, sr + g0);
+                sc1[c] = load_scale_scalar<ScaleBf16>(S, sr + g0 + 1);
+            }
+        };
+
+        esimd_simd<float, 64> g0(0.0f), g1(0.0f), u0(0.0f), u1(0.0f);
+        esimd_simd<uint8_t, 64> wb_cur[8], wu_cur[8];
+        float sg0[8], sg1[8], su0[8], su1[8];
+
+        for (int kt = 0; kt < nk; ++kt) {
+            load_a_slm(kt);
+            load_w(col0, kt, wb_cur, sg0, sg1);
+            if constexpr (FusedSwiglu) {
+                load_w(N + col0, kt, wu_cur, su0, su1);
+            }
+            esimd::barrier();
+#pragma unroll
+            for (int ks = 0; ks < kKSlices; ++ks) {
+                auto sa0 = esimd::slm_block_load<bf16, 128>(ks * 512u);
+                auto sa1 = esimd::slm_block_load<bf16, 128>(ks * 512u + 256u);
+                auto sb_g = deq_sb(wb_cur, sg0, sg1, ks);
+                g0 = esimd::xmx::dpas<8, 8, float>(g0, sb_g, sa0);
+                g1 = esimd::xmx::dpas<8, 8, float>(g1, sb_g, sa1);
+                if constexpr (FusedSwiglu) {
+                    auto sb_u = deq_sb(wu_cur, su0, su1, ks);
+                    u0 = esimd::xmx::dpas<8, 8, float>(u0, sb_u, sa0);
+                    u1 = esimd::xmx::dpas<8, 8, float>(u1, sb_u, sa1);
+                }
+            }
+            esimd::barrier();
+        }
+
+        if (col0 >= N) return;
+        if constexpr (FusedSwiglu) {
+            g0 = (g0 / (1.0f + esimd::exp(-g0))) * u0;
+            g1 = (g1 / (1.0f + esimd::exp(-g1))) * u1;
+        }
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) esimd::block_store<bf16, 8>(C + static_cast<size_t>(m) * N + col0, esimd::convert<bf16>(g0.template select<8, 1>(m * 8).read()));
+            if (8 + m < M) esimd::block_store<bf16, 8>(C + static_cast<size_t>(8 + m) * N + col0, esimd::convert<bf16>(g1.template select<8, 1>(m * 8).read()));
+        }
+    }
+};
+
 template <QuantKind Kind, bool ScaleBf16>
 void dispatch_4bit_gemm_eager(sycl::queue& q,
                               const uint8_t* w_packed,
@@ -1031,6 +1195,14 @@ void dispatch_4bit_gemm_eager(sycl::queue& q,
                               int K) {
     const bool c_aligned64 = (reinterpret_cast<uintptr_t>(c) & 63u) == 0;
     const bool c_aligned16 = (reinterpret_cast<uintptr_t>(c) & 15u) == 0;
+    if ((M >= 5 && M <= 16) && ((K & 127) == 0) && ((N & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_packed) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(a) & 31u) == 0) && c_aligned16) {
+        const int wgs = (N + 127) / 128;
+        auto ndr = sycl::nd_range<1>(static_cast<size_t>(wgs) * 16u, 16u);
+        q.parallel_for(ndr, Esimd4BitGemm16x128Kernel<Kind, ScaleBf16, false>{a, w_packed, scales, c, M, N, K});
+        return;
+    }
 
     if (M <= 64) {
         const int grid_m = (M + 63) / 64;
@@ -1084,6 +1256,15 @@ void dispatch_4bit_swiglu_gemm_eager(sycl::queue& q,
                                      int M,
                                      int ff_dim,
                                      int K) {
+    if ((M >= 5 && M <= 16) && ((K & 127) == 0) && ((ff_dim & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(w_packed) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(a) & 31u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
+        const int wgs = (ff_dim + 127) / 128;
+        auto ndr = sycl::nd_range<1>(static_cast<size_t>(wgs) * 16u, 16u);
+        q.parallel_for(ndr, Esimd4BitGemm16x128Kernel<Kind, ScaleBf16, true>{a, w_packed, scales, out, M, ff_dim, K});
+        return;
+    }
     const int grid_m = (M + 127) / 128;
     const int grid_n = ff_dim / 128;
     const int swz = choose_swizzle(grid_m, grid_n);
