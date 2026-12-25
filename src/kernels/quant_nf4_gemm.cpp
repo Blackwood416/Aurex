@@ -1907,6 +1907,28 @@ void dispatch_4bit_gemm_eager(Context& ctx,
         return;
     }
 
+    if constexpr (Kind == QuantKind::INT4Sym) {
+        // C5-1: Split off tiny M % 128 tails onto the 16x256/64x128 kernels instead of
+        // wasting a full 128-row 128x256 wave (mlp_down_262: 2.69->2.19ms, mlp_down_170: 1.82->1.58ms).
+        if (M > 128 && (M % 128) != 0 && ((K & 255) == 0) && (K >= 256) && ((N & 7) == 0) &&
+            ((reinterpret_cast<uintptr_t>(w_packed) & 63u) == 0) &&
+            ((reinterpret_cast<uintptr_t>(a) & 31u) == 0) &&
+            ((reinterpret_cast<uintptr_t>(scales) & 15u) == 0) && c_aligned16) {
+            const int m_full = (M / 128) * 128;
+            const int m_tail = M - m_full;
+            const bool split_tail = (m_tail <= 16 && N >= 6656) || (m_tail <= 48 && K >= 16384);
+            if (split_tail) {
+                dispatch_4bit_gemm_eager<Kind, ScaleBf16>(ctx, w_packed, scales, a, c, m_full, N, K);
+                dispatch_4bit_gemm_eager<Kind, ScaleBf16>(
+                    ctx, w_packed, scales,
+                    a + static_cast<size_t>(m_full) * static_cast<size_t>(K),
+                    c + static_cast<size_t>(m_full) * static_cast<size_t>(N),
+                    m_tail, N, K);
+                return;
+            }
+        }
+    }
+
     if (M >= 192 && (N % 256 == 0) && c_aligned64) {
         const int grid_m = (M + 127) / 128;
         const int grid_n = N / 256;
@@ -1960,6 +1982,28 @@ void dispatch_4bit_swiglu_gemm_eager(sycl::queue& q,
         }
         return;
     }
+    if constexpr (Kind == QuantKind::INT4Sym) {
+        // C5-1: Split off tiny M % 128 <= 16 tails onto 16x128 fused SwiGLU instead of
+        // wasting a full 128-row wave (mlp_gu_262: 3.67->3.07ms).
+        if (M > 128 && (M % 128) != 0 && ((K & 127) == 0) && ((ff_dim & 7) == 0) &&
+            (ff_dim >= 4096) &&
+            ((reinterpret_cast<uintptr_t>(w_packed) & 63u) == 0) &&
+            ((reinterpret_cast<uintptr_t>(a) & 31u) == 0) &&
+            ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
+            const int m_full = (M / 128) * 128;
+            const int m_tail = M - m_full;
+            if (m_tail <= 16) {
+                dispatch_4bit_swiglu_gemm_eager<Kind, ScaleBf16>(q, w_packed, scales, a, out, m_full, ff_dim, K);
+                dispatch_4bit_swiglu_gemm_eager<Kind, ScaleBf16>(
+                    q, w_packed, scales,
+                    a + static_cast<size_t>(m_full) * static_cast<size_t>(K),
+                    out + static_cast<size_t>(m_full) * static_cast<size_t>(ff_dim),
+                    m_tail, ff_dim, K);
+                return;
+            }
+        }
+    }
+
     const int grid_m = (M + 127) / 128;
     const int grid_n = ff_dim / 128;
     const int swz = choose_swizzle(grid_m, grid_n);
