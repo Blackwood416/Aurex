@@ -1338,6 +1338,61 @@ struct EsimdQuantizeBf16ToNf464Kernel {
     }
 };
 
+// ESIMD symmetric INT4 block-64 GPU quantizer (nib = clamp(rnde(v/scale), -8, 7) + 8; high = even, low = odd).
+template <bool Bf16Scale>
+struct EsimdQuantizeBf16ToInt4Sym64Kernel {
+    static constexpr int kWg = 16;
+
+    const bf16* src;
+    uint8_t* packed_out;
+    void* scale_out;
+    int rows;
+    int cols;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const size_t blk = static_cast<size_t>(it.get_global_linear_id());
+        const size_t total_blks = static_cast<size_t>(rows) * static_cast<size_t>(cols >> 6);
+        if (blk >= total_blks) return;
+
+        esimd_simd<bf16, 64> raw = esimd::block_load<bf16, 64>(src + (blk << 6));
+        esimd_simd<float, 32> v0 = esimd::convert<float>(raw.template select<32, 1>(0).read());
+        esimd_simd<float, 32> v1 = esimd::convert<float>(raw.template select<32, 1>(32).read());
+
+        esimd_simd<float, 32> am = esimd::max<float>(esimd::abs(v0), esimd::abs(v1));
+        esimd_simd<float, 16> m16 = esimd::max<float>(am.template select<16, 1>(0).read(), am.template select<16, 1>(16).read());
+        esimd_simd<float, 8>  m8  = esimd::max<float>(m16.template select<8, 1>(0).read(), m16.template select<8, 1>(8).read());
+        esimd_simd<float, 4>  m4  = esimd::max<float>(m8.template select<4, 1>(0).read(), m8.template select<4, 1>(4).read());
+        esimd_simd<float, 2>  m2  = esimd::max<float>(m4.template select<2, 1>(0).read(), m4.template select<2, 1>(2).read());
+        float amax = (m2[0] > m2[1]) ? m2[0] : m2[1];
+
+        const float sc_raw = amax * (1.0f / 7.0f);
+        float eff_sc = sc_raw;
+        if constexpr (Bf16Scale) {
+            bf16 sc_b = bf16(sc_raw);
+            static_cast<bf16*>(scale_out)[blk] = sc_b;
+            eff_sc = static_cast<float>(sc_b);
+        } else {
+            static_cast<float*>(scale_out)[blk] = sc_raw;
+        }
+        const float inv = (eff_sc > 0.0f) ? (1.0f / eff_sc) : 0.0f;
+
+        auto quant32 = [&](esimd_simd<float, 32> vf) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, 32> {
+            auto qf = esimd::convert<int32_t>(esimd::rnde<float>(vf * inv));
+            qf = esimd::max<int32_t>(esimd::min<int32_t>(qf, int32_t(7)), int32_t(-8));
+            return esimd::convert<uint8_t>(qf + int32_t(8));
+        };
+
+        esimd_simd<uint8_t, 32> q0 = quant32(v0);
+        esimd_simd<uint8_t, 32> q1 = quant32(v1);
+        esimd_simd<uint8_t, 32> packed;
+        packed.template select<16, 1>(0) =
+            (q0.template select<16, 2>(0).read() << uint8_t(4)) | q0.template select<16, 2>(1).read();
+        packed.template select<16, 1>(16) =
+            (q1.template select<16, 2>(0).read() << uint8_t(4)) | q1.template select<16, 2>(1).read();
+        esimd::block_store<uint8_t, 32>(packed_out + (blk << 5), packed);
+    }
+};
+
 // ESIMD HC residual injection add: H[r, g*D + d] = bf16(H[...] + inj[r, g] * y[r, d])
 template <bool Bf16Inj>
 struct EsimdHcInjectAddKernel {
@@ -5116,6 +5171,27 @@ void quantize_bf16_to_nf4_64(
     } else {
         ctx.sycl_queue().parallel_for(
             ndr, EsimdQuantizeBf16ToNf464Kernel<false>{src, packed_out, absmax_out, rows, cols});
+    }
+}
+
+void quantize_bf16_to_int4_sym_64(
+    Context& ctx, const bf16* src, uint8_t* packed_out, void* scale_out,
+    DType scale_dtype, int rows, int cols) {
+    if (rows <= 0 || cols <= 0) return;
+    if (!src || !packed_out || !scale_out || (cols & 63) != 0 ||
+        (scale_dtype != DType::BF16 && scale_dtype != DType::F32)) {
+        throw AurexException("quantize_bf16_to_int4_sym_64: invalid args");
+    }
+    constexpr int kWg = EsimdQuantizeBf16ToInt4Sym64Kernel<true>::kWg;
+    const size_t total_blks = static_cast<size_t>(rows) * static_cast<size_t>(cols >> 6);
+    const size_t wgs = (total_blks + kWg - 1) / kWg;
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg));
+    if (scale_dtype == DType::BF16) {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdQuantizeBf16ToInt4Sym64Kernel<true>{src, packed_out, scale_out, rows, cols});
+    } else {
+        ctx.sycl_queue().parallel_for(
+            ndr, EsimdQuantizeBf16ToInt4Sym64Kernel<false>{src, packed_out, scale_out, rows, cols});
     }
 }
 

@@ -193,6 +193,17 @@ void quantize_bf16_to_nf4_64(
     int rows,
     int cols);
 
+// Quantize row-major BF16 [rows, cols] (cols % 64 == 0) into symmetric INT4 (q in [-8,7], stored as q+8)
+// packed [rows, cols/2] U8 (high nibble = even index, low nibble = odd index) + scale [rows, cols/64] (BF16 or F32).
+void quantize_bf16_to_int4_sym_64(
+    Context& ctx,
+    const bf16* src,
+    uint8_t* packed_out,
+    void* scale_out,
+    DType scale_dtype,
+    int rows,
+    int cols);
+
 // --- 2. Nested256 NF4 Grouped MoE Decode Ops (ESIMD) ---
 
 // Grouped NF4 (blocksize=64, nested_blocksize=256) Gate+Up+SwiGLU for active experts.
