@@ -182,7 +182,86 @@ void test_a2_sdpa_prefill(Context& ctx) {
         }
         check_true(errs == 0, "sdpa_prefill_bf16 0 errors");
     }
-    std::printf("  [PASS] Test A2 (Prefill Causal & Bidi + GQA D=64/128/256: 0 errors)\n");
+
+    // ESIMD XMX dpas<8, GTile> D=128 GQA + sliding-window ring + fused sigmoid(gate) tests.
+    struct ExtCfg { int Sq, Skv, kv_stride, start_pos, Hq, Hkv, sw; bool causal, has_gate; const char* name; };
+    const ExtCfg ext_cfgs[] = {
+        {64, 192, 192, 128, 32, 2,  0, true,  true,  "GQA16 full+gate"},
+        {64, 256,  96, 192, 32, 2, 80, true,  true,  "GQA16 sw_ring+gate"},
+        {32,  96,  96,  64, 16, 4,  0, true,  false, "GQA4 full no-gate"},
+    };
+    for (const auto& c : ext_cfgs) {
+        arena.reset();
+        const int D = 128;
+        std::vector<bf16> hQ(c.Sq * c.Hq * D), hG(hQ.size()), hK(c.Hkv * c.kv_stride * D),
+                          hV(c.Hkv * c.kv_stride * D), hO(hQ.size());
+        fill_bf16(hQ, 501 + c.start_pos);
+        fill_bf16(hG, 601 + c.sw);
+        fill_bf16(hK, 701 + c.kv_stride);
+        fill_bf16(hV, 801 + c.Hq);
+        auto dQ = TensorView::make_2d(arena.allocate(hQ.size() * 2, 64), c.Sq, c.Hq * D, DType::BF16);
+        auto dG = TensorView::make_2d(arena.allocate(hG.size() * 2, 64), c.Sq, c.Hq * D, DType::BF16);
+        auto dK = TensorView::make_3d(arena.allocate(hK.size() * 2, 64), c.Hkv, c.kv_stride, D, DType::BF16);
+        auto dV = TensorView::make_3d(arena.allocate(hV.size() * 2, 64), c.Hkv, c.kv_stride, D, DType::BF16);
+        auto dO = TensorView::make_2d(arena.allocate(hO.size() * 2, 64), c.Sq, c.Hq * D, DType::BF16);
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dG.data, hG.data(), dG.nbytes());
+        ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+
+        sdpa_prefill_bf16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, c.Sq, c.Skv,
+                          c.causal, c.start_pos, c.kv_stride, 0.0f,
+                          c.sw, c.has_gate ? &dG : nullptr);
+        ctx.sync_compute();
+        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+
+        const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+        int errs = 0;
+        double max_err = 0.0;
+        for (int q = 0; q < c.Sq; ++q) {
+            const int q_abs = c.start_pos + q;
+            const int t_begin = (c.sw > 0) ? std::max(0, q_abs - c.sw + 1) : 0;
+            const int t_end = c.causal ? std::min(c.Skv, q_abs + 1) : c.Skv;
+            const int n_tok = std::max(0, t_end - t_begin);
+            for (int h = 0; h < c.Hq; ++h) {
+                const int kvh = h / (c.Hq / c.Hkv);
+                std::vector<double> sc(n_tok);
+                double mx = -1e30;
+                for (int i = 0; i < n_tok; ++i) {
+                    const int slot = (c.sw > 0) ? ((t_begin + i) % c.kv_stride) : (t_begin + i);
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(static_cast<float>(hQ[(q * c.Hq + h) * D + d])) *
+                               static_cast<double>(static_cast<float>(hK[(kvh * c.kv_stride + slot) * D + d]));
+                    }
+                    sc[i] = dot * scale;
+                    mx = std::max(mx, sc[i]);
+                }
+                double denom = 0.0;
+                for (int i = 0; i < n_tok; ++i) { sc[i] = std::exp(sc[i] - mx); denom += sc[i]; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int i = 0; i < n_tok; ++i) {
+                        const int slot = (c.sw > 0) ? ((t_begin + i) % c.kv_stride) : (t_begin + i);
+                        acc += (sc[i] / denom) * static_cast<double>(static_cast<float>(hV[(kvh * c.kv_stride + slot) * D + d]));
+                    }
+                    float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                    if (c.has_gate) {
+                        const float gv = static_cast<float>(hG[(q * c.Hq + h) * D + d]);
+                        const float sig = 1.0f / (1.0f + std::exp(-gv));
+                        ref = static_cast<float>(bf16(ref * sig));
+                    }
+                    const float got = static_cast<float>(hO[(q * c.Hq + h) * D + d]);
+                    const double err = std::abs(got - ref);
+                    max_err = std::max(max_err, err);
+                    if (!(err <= 3e-2 + 3e-2 * std::abs(ref)) || std::isnan(got)) ++errs;
+                }
+            }
+        }
+        std::printf("  [Check] %s errs=%d max_err=%.4e\n", c.name, errs, max_err);
+        check_true(errs == 0, (std::string("esimd sdpa_prefill ") + c.name + " 0 errors").c_str());
+    }
+    std::printf("  [PASS] Test A2 (Prefill Causal & Bidi + GQA D=64/128/256 + ESIMD D128 sw/gate: 0 errors)\n");
 }
 
 // --- Test A3: bf16 RMSNorm / FusedAddRMSNorm / RoPE / GEMV ---

@@ -81,7 +81,9 @@ void sdpa_prefill_bf16(Context& ctx, const TensorView& Q,
                        int num_heads, int num_kv_heads,
                        int seq_len_q, int seq_len_kv,
                        bool causal = true, int start_pos = 0,
-                       int kv_stride = 0, float scale = 0.0f);
+                       int kv_stride = 0, float scale = 0.0f,
+                       int sliding_window = 0,
+                       const TensorView* gate = nullptr);
 
 // bf16 Prefill / Bidirectional / Masked SDPA with BSHD K/V layout:
 // Q:    [seq_len_q, num_heads * head_dim] BF16
