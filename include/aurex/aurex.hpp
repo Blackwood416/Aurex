@@ -14,3 +14,4 @@
 #include "aurex/ops_hc_moe.hpp"
 #include "aurex/ops_eltwise_ext.hpp"
 #include "aurex/ops_llm_ext.hpp"
+#include "aurex/ops_mxfp4.hpp"
