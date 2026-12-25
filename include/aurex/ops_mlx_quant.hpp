@@ -95,7 +95,7 @@ void gemm_mlx_affine_bf16(Context& ctx,
 // Fused weight-only MLX affine Gate+Up GEMM + SwiGLU:
 //   W_packed: [2*ff_dim, K_packed], scales/biases: [2*ff_dim, K/group_size]
 //   A: [M, K] BF16, C: [M, ff_dim] BF16
-// Uses single-pass XMX dpas<8,8> for 5 <= M <= 16 and fused tiled XMX for M > 16.
+// Uses single-pass XMX dpas<8,8> / dpasw<8,8> for 5 <= M <= 16 and generic SG16 fallback for M > 16.
 void gemm_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
                                          const TensorView& A,
                                          const TensorView& W_packed,

@@ -1330,6 +1330,21 @@ int main(int argc, char** argv) {
     test_gate_up_swiglu_m16_one(ctx, 4, true,  15, 4101, 128, "mlx4_bf16_m15_b_gu_unalign_4101x128");
     test_gate_up_swiglu_m16_one(ctx, 4, false, 16, 4096, 512, "mlx4_f32_m16_b_gu_4096x512");
     test_gate_up_swiglu_m16_one(ctx, 4, true,  16, 4096, 512, "mlx4_bf16_m16_b_gu_4096x512");
+    // Explicit coverage for sm16_n8k1 (nk==1), non-4-bit/odd-nk gemm16x128, and gemm16x128_gu
+    // across all bit-widths {2,3,4,5,6,8} (BF16) + 4-bit F32 + odd nk=3 (K=192).
+    for (int bits : {2, 3, 4, 5, 6, 8}) {
+        const std::string p = "mlx" + std::to_string(bits);
+        test_smallm_gemm_one(ctx, bits, true, 16, 256, 64, (p + "_m16_n8k1_256x64").c_str());
+        if (bits != 4) {
+            test_smallm_gemm_one(ctx, bits, true, 15, 8832, 512, (p + "_m15_16x128_8832x512").c_str());
+            test_gate_up_swiglu_m16_one(ctx, bits, true, 16, 4096, 512, (p + "_m16_16x128gu_4096x512").c_str());
+        }
+    }
+    test_smallm_gemm_one(ctx, 4, false, 16,  256,  64, "mlx4_f32_m16_n8k1_256x64");
+    test_smallm_gemm_one(ctx, 4, true,  15, 8832, 192, "mlx4_bf16_m15_16x128_oddnk_8832x192");
+    test_smallm_gemm_one(ctx, 4, false, 16, 8832, 192, "mlx4_f32_m16_16x128_oddnk_8832x192");
+    test_gate_up_swiglu_m16_one(ctx, 4, true,  15, 4096, 192, "mlx4_bf16_m15_16x128gu_oddnk_4096x192");
+    test_gate_up_swiglu_m16_one(ctx, 4, false, 16, 4096, 192, "mlx4_f32_m16_16x128gu_oddnk_4096x192");
     } // !bench_only
 
     if (do_bench) {
