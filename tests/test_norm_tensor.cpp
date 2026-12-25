@@ -844,6 +844,90 @@ void test_concat(Context& ctx, DeviceArena& arena) {
     }
 }
 
+void test_rms_unit_and_fused_3in1(Context& ctx, DeviceArena& arena) {
+    std::printf("\n=== [8] RMSNorm Unit-Offset & Fused 3-in-1 Post+Add+Pre (BF16, Eager + L0) ===\n");
+    auto check_case = [&](const char* label, int rows, int cols, bool unit_next, bool use_l0) {
+        arena.reset();
+        auto hp = rand_f32(static_cast<size_t>(rows) * cols, 101u + cols + rows, -1.5f, 1.5f);
+        auto hh = rand_f32(static_cast<size_t>(rows) * cols, 202u + cols + rows, -1.5f, 1.5f);
+        auto hpw = rand_f32(cols, 303u, -0.5f, 0.5f);
+        auto hnw = rand_f32(cols, 404u, -0.5f, 0.5f);
+        auto bp = to_bf16(hp), bh = to_bf16(hh), bpw = to_bf16(hpw), bnw = to_bf16(hnw);
+        auto* dp = arena.allocate(bp.size() * 2, 64);
+        auto* dh = arena.allocate(bh.size() * 2, 64);
+        auto* dpw = arena.allocate(bpw.size() * 2, 64);
+        auto* dnw = arena.allocate(bnw.size() * 2, 64);
+        auto* dn = arena.allocate(bp.size() * 2, 64);
+        auto* dr = arena.allocate(bp.size() * 2, 64);
+        ctx.copy_sync(dp, bp.data(), bp.size() * 2);
+        ctx.copy_sync(dh, bh.data(), bh.size() * 2);
+        ctx.copy_sync(dpw, bpw.data(), bpw.size() * 2);
+        ctx.copy_sync(dnw, bnw.data(), bnw.size() * 2);
+        auto vp = TensorView::make_2d(dp, rows, cols, DType::BF16);
+        auto vh = TensorView::make_2d(dh, rows, cols, DType::BF16);
+        auto vpw = TensorView::make_1d(dpw, cols, DType::BF16);
+        auto vnw = TensorView::make_1d(dnw, cols, DType::BF16);
+        auto vn = TensorView::make_2d(dn, rows, cols, DType::BF16);
+        auto vr = TensorView::make_2d(dr, rows, cols, DType::BF16);
+
+        const float peps = 1e-8f, neps = 1e-5f;
+        if (use_l0) {
+            run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
+                detail::append_rms_norm_unit_offset_bf16_l0(ctx, cl, vp, &vpw, vr, peps, true);
+                zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
+                return detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+                    ctx, cl, vp, &vpw, vh, &vnw, &vn, peps, neps, true, unit_next);
+            });
+        } else {
+            rms_norm_unit_offset_bf16(ctx, vp, &vpw, vr, peps, true);
+            post_norm_add_pre_norm_unit_offset_bf16(ctx, vp, &vpw, vh, &vnw, &vn, peps, neps, true, unit_next);
+            ctx.sync_compute();
+        }
+        std::vector<bf16> got_r(bp.size()), got_h(bh.size()), got_n(bp.size());
+        ctx.copy_sync(got_r.data(), dr, got_r.size() * 2);
+        ctx.copy_sync(got_h.data(), dh, got_h.size() * 2);
+        ctx.copy_sync(got_n.data(), dn, got_n.size() * 2);
+
+        int errs = 0;
+        float max_d = 0.0f;
+        for (int r = 0; r < rows; ++r) {
+            double sp = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                double v = static_cast<float>(bp[r * cols + c]);
+                sp += v * v;
+            }
+            float inv_p = 1.0f / std::sqrt(static_cast<float>(sp / cols) + peps);
+            std::vector<float> hnew(cols);
+            double sh = 0.0;
+            for (int c = 0; c < cols; ++c) {
+                float pn = static_cast<float>(bp[r * cols + c]) * inv_p * (1.0f + static_cast<float>(bpw[c]));
+                float dr_e = std::abs(static_cast<float>(got_r[r * cols + c]) - static_cast<float>(bf16(pn)));
+                max_d = std::max(max_d, dr_e);
+                if (dr_e > 2e-2f) ++errs;
+                float hb = static_cast<float>(bf16(static_cast<float>(bh[r * cols + c]) + static_cast<float>(bf16(pn))));
+                hnew[c] = hb;
+                sh += static_cast<double>(hb) * hb;
+                float dh_e = std::abs(static_cast<float>(got_h[r * cols + c]) - hb);
+                max_d = std::max(max_d, dh_e);
+                if (dh_e > 2e-2f) ++errs;
+            }
+            float inv_h = 1.0f / std::sqrt(static_cast<float>(sh / cols) + neps);
+            for (int c = 0; c < cols; ++c) {
+                float nw = static_cast<float>(bnw[c]);
+                float yn = hnew[c] * inv_h * (unit_next ? (1.0f + nw) : nw);
+                float dn_e = std::abs(static_cast<float>(got_n[r * cols + c]) - static_cast<float>(bf16(yn)));
+                max_d = std::max(max_d, dn_e);
+                if (dn_e > 2e-2f) ++errs;
+            }
+        }
+        report(label, errs, max_d);
+    };
+    check_case("RMSUnit+3in1 1x6656 unit_next Eager",   1, 6656, true,  false);
+    check_case("RMSUnit+3in1 16x6656 unit_next L0",    16, 6656, true,  true);
+    check_case("RMSUnit+3in1 12x6656 final_norm L0",   12, 6656, false, true);
+    check_case("RMSUnit+3in1 5x333 odd unit_next L0",   5,  333, true,  true);
+}
+
 } // namespace
 
 int main() {
@@ -864,6 +948,7 @@ int main() {
         test_transpose_permute(ctx, arena);
         test_cast_tensor(ctx, arena);
         test_concat(ctx, arena);
+        test_rms_unit_and_fused_3in1(ctx, arena);
 
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();

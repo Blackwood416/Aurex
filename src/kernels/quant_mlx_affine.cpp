@@ -238,7 +238,7 @@ struct EmbeddingLookupMlxAffineKernel {
 // 3. ESIMD High-Bandwidth MLX 4-bit & 8-bit GEMV (Zero SLM LUT!)
 // ============================================================
 
-template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ParamBf16>
+template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ParamBf16, int GroupSize = 64>
 SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gemv_body(
     sycl::nd_item<1> it,
     const uint8_t* W_packed,
@@ -248,6 +248,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gemv_body(
     bf16* Y,
     int N,
     int K) {
+    static_assert(GroupSize == 64 || GroupSize == 256);
     constexpr int kWgThreads = RowsPerWG * KSplit;
     if constexpr (KSplit > 1) {
         esimd::slm_init<kWgThreads * StaticRows * 4>();
@@ -263,13 +264,15 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gemv_body(
     }
 
     const int half_k = K >> 1;
-    const int num_groups = K >> 6; // group_size == 64
+    constexpr int kGrpShift = (GroupSize == 256) ? 8 : 6;
+    const int num_groups = K >> kGrpShift;
     const uint8_t* w_row = W_packed + static_cast<size_t>(n) * half_k;
     const size_t p_off = static_cast<size_t>(n) * num_groups;
 
     constexpr int kSubs = BlockBytes / 32; // 4 (128B/256el) or 8 (256B/512el)
     constexpr int kKShift = (BlockBytes == 256) ? 9 : 8;
-    constexpr int kGShift = (BlockBytes == 256) ? 3 : 2;
+    constexpr int kGShift = (GroupSize == 256) ? ((BlockBytes == 256) ? 1 : 0)
+                                               : ((BlockBytes == 256) ? 3 : 2);
 
     constexpr esimd::properties props_w64{
         esimd::alignment<64>,
@@ -290,7 +293,16 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gemv_body(
         return u.template bit_cast_view<uint8_t>().read();
     };
     auto load_p = [&](const void* ptr, int g) SYCL_ESIMD_FUNCTION -> esimd_simd<float, kSubs> {
-        if constexpr (ParamBf16) {
+        if constexpr (GroupSize == 256) {
+            esimd_simd<float, kSubs> v;
+            const float v0 = load_param_scalar<ParamBf16>(ptr, p_off + g);
+            v.template select<4, 1>(0) = v0;
+            if constexpr (kSubs == 8) {
+                const float v1 = load_param_scalar<ParamBf16>(ptr, p_off + g + 1);
+                v.template select<4, 1>(4) = v1;
+            }
+            return v;
+        } else if constexpr (ParamBf16) {
             return esimd::convert<float>(esimd::block_load<bf16, kSubs>(
                 static_cast<const bf16*>(ptr) + p_off + g, props_p));
         } else {
@@ -332,7 +344,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gemv_body(
     const int b_end = std::min(total_blks, b_start + b_per_t);
 
     if (valid_row && b_start < b_end) {
-        if constexpr (KSplit == 1 && BlockBytes == 256 && ParamBf16) {
+        if constexpr (KSplit == 1 && BlockBytes == 256 && ParamBf16 && GroupSize == 64) {
             if (K == 2048) {
                 esimd_simd<bf16, 32> s_all = esimd::block_load<bf16, 32>(
                     static_cast<const bf16*>(scales) + p_off, props_p);
@@ -413,7 +425,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gemv_body(
     }
 }
 
-template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ParamBf16>
+template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ParamBf16, int GroupSize = 64>
 struct EsimdMlx4GemvKernel {
     const uint8_t* W_packed;
     const void* scales;
@@ -424,7 +436,7 @@ struct EsimdMlx4GemvKernel {
     int K;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        esimd_mlx4_gemv_body<RowsPerWG, KSplit, BlockBytes, StaticRows, ParamBf16>(
+        esimd_mlx4_gemv_body<RowsPerWG, KSplit, BlockBytes, StaticRows, ParamBf16, GroupSize>(
             it, W_packed, scales, biases, X, Y, N, K);
     }
 };
@@ -585,7 +597,7 @@ struct EsimdMlx8GemvKernel {
 // 4. ESIMD Fused Gate+Up+SwiGLU GEMV (4-bit & 8-bit)
 // ============================================================
 
-template <int RowsPerWG, int KSplit, int StaticRows, bool ParamBf16>
+template <int RowsPerWG, int KSplit, int StaticRows, bool ParamBf16, int GroupSize = 64>
 SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
     sycl::nd_item<1> it,
     const uint8_t* W_packed,
@@ -595,6 +607,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
     bf16* Y,
     int ff_dim,
     int K) {
+    static_assert(GroupSize == 64 || GroupSize == 256);
     constexpr int kWgThreads = RowsPerWG * KSplit;
     if constexpr (KSplit > 1) {
         esimd::slm_init<kWgThreads * StaticRows * 8>();
@@ -610,7 +623,8 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
     }
 
     const int half_k = K >> 1;
-    const int num_groups = K >> 6;
+    constexpr int kGrpShift = (GroupSize == 256) ? 8 : 6;
+    const int num_groups = K >> kGrpShift;
     const uint8_t* gw_row = W_packed + static_cast<size_t>(row) * half_k;
     const uint8_t* uw_row = W_packed + static_cast<size_t>(ff_dim + row) * half_k;
     const size_t gp_off = static_cast<size_t>(row) * num_groups;
@@ -635,7 +649,9 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
         return u.template bit_cast_view<uint8_t>().read();
     };
     auto load_p4 = [&](const void* ptr, size_t base_off, int g) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
-        if constexpr (ParamBf16) {
+        if constexpr (GroupSize == 256) {
+            return esimd_simd<float, 4>(load_param_scalar<ParamBf16>(ptr, base_off + g));
+        } else if constexpr (ParamBf16) {
             return esimd::convert<float>(esimd::block_load<bf16, 4>(
                 static_cast<const bf16*>(ptr) + base_off + g, props_p));
         } else {
@@ -690,7 +706,12 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
             return u.template bit_cast_view<uint8_t>().read();
         };
         auto load_p8 = [&](const void* ptr, size_t base_off, int g) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 8> {
-            if constexpr (ParamBf16) {
+            if constexpr (GroupSize == 256) {
+                esimd_simd<float, 8> v;
+                v.template select<4, 1>(0) = load_param_scalar<ParamBf16>(ptr, base_off + g);
+                v.template select<4, 1>(4) = load_param_scalar<ParamBf16>(ptr, base_off + g + 1);
+                return v;
+            } else if constexpr (ParamBf16) {
                 return esimd::convert<float>(esimd::block_load<bf16, 8>(
                     static_cast<const bf16*>(ptr) + base_off + g, props_p));
             } else {
@@ -698,6 +719,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
                     static_cast<const float*>(ptr) + base_off + g, props_p);
             }
         };
+        constexpr int kGShift512 = (GroupSize == 256) ? 1 : 3;
         const int total_blks = K >> 9;
         const int b_per_t = (total_blks + KSplit - 1) / KSplit;
         const int b_start = k_tid * b_per_t;
@@ -705,17 +727,17 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
         if (valid_row && b_start < b_end) {
             auto gw_cur = load_w256(gw_row, b_start << 9);
             auto uw_cur = load_w256(uw_row, b_start << 9);
-            auto gs_cur = load_p8(scales, gp_off, b_start << 3);
-            auto gb_cur = load_p8(biases, gp_off, b_start << 3);
-            auto us_cur = load_p8(scales, up_off, b_start << 3);
-            auto ub_cur = load_p8(biases, up_off, b_start << 3);
+            auto gs_cur = load_p8(scales, gp_off, b_start << kGShift512);
+            auto gb_cur = load_p8(biases, gp_off, b_start << kGShift512);
+            auto us_cur = load_p8(scales, up_off, b_start << kGShift512);
+            auto ub_cur = load_p8(biases, up_off, b_start << kGShift512);
             for (int b = b_start; b < b_end - 1; ++b) {
                 auto gw_nxt = load_w256(gw_row, (b + 1) << 9);
                 auto uw_nxt = load_w256(uw_row, (b + 1) << 9);
-                auto gs_nxt = load_p8(scales, gp_off, (b + 1) << 3);
-                auto gb_nxt = load_p8(biases, gp_off, (b + 1) << 3);
-                auto us_nxt = load_p8(scales, up_off, (b + 1) << 3);
-                auto ub_nxt = load_p8(biases, up_off, (b + 1) << 3);
+                auto gs_nxt = load_p8(scales, gp_off, (b + 1) << kGShift512);
+                auto gb_nxt = load_p8(biases, gp_off, (b + 1) << kGShift512);
+                auto us_nxt = load_p8(scales, up_off, (b + 1) << kGShift512);
+                auto ub_nxt = load_p8(biases, up_off, (b + 1) << kGShift512);
                 esimd_simd<uint8_t, 128> g0 = gw_cur.template select<128, 1>(0).read();
                 esimd_simd<uint8_t, 128> u0 = uw_cur.template select<128, 1>(0).read();
                 esimd_simd<float, 4> gs0 = gs_cur.template select<4, 1>(0).read();
@@ -756,20 +778,21 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx4_gate_up_swiglu_body(
         const int b_start = k_tid * b_per_t;
         const int b_end = std::min(total_blks, b_start + b_per_t);
 
+        constexpr int kGShift256 = (GroupSize == 256) ? 0 : 2;
         if (valid_row && b_start < b_end) {
             auto gw_cur = load_w128(gw_row, b_start << 8);
             auto uw_cur = load_w128(uw_row, b_start << 8);
-            auto gs_cur = load_p4(scales, gp_off, b_start << 2);
-            auto gb_cur = load_p4(biases, gp_off, b_start << 2);
-            auto us_cur = load_p4(scales, up_off, b_start << 2);
-            auto ub_cur = load_p4(biases, up_off, b_start << 2);
+            auto gs_cur = load_p4(scales, gp_off, b_start << kGShift256);
+            auto gb_cur = load_p4(biases, gp_off, b_start << kGShift256);
+            auto us_cur = load_p4(scales, up_off, b_start << kGShift256);
+            auto ub_cur = load_p4(biases, up_off, b_start << kGShift256);
             for (int b = b_start; b < b_end - 1; ++b) {
                 auto gw_nxt = load_w128(gw_row, (b + 1) << 8);
                 auto uw_nxt = load_w128(uw_row, (b + 1) << 8);
-                auto gs_nxt = load_p4(scales, gp_off, (b + 1) << 2);
-                auto gb_nxt = load_p4(biases, gp_off, (b + 1) << 2);
-                auto us_nxt = load_p4(scales, up_off, (b + 1) << 2);
-                auto ub_nxt = load_p4(biases, up_off, (b + 1) << 2);
+                auto gs_nxt = load_p4(scales, gp_off, (b + 1) << kGShift256);
+                auto gb_nxt = load_p4(biases, gp_off, (b + 1) << kGShift256);
+                auto us_nxt = load_p4(scales, up_off, (b + 1) << kGShift256);
+                auto ub_nxt = load_p4(biases, up_off, (b + 1) << kGShift256);
                 process_256(gw_cur, uw_cur, b << 8, gs_cur, gb_cur, us_cur, ub_cur);
                 gw_cur = gw_nxt; uw_cur = uw_nxt;
                 gs_cur = gs_nxt; gb_cur = gb_nxt;
@@ -823,7 +846,7 @@ struct MlxGrf256Base {
     }
 };
 
-template <int RowsPerWG, int KSplit, int StaticRows, bool ParamBf16>
+template <int RowsPerWG, int KSplit, int StaticRows, bool ParamBf16, int GroupSize = 64>
 struct EsimdMlx4GateUpSwigluKernel
     : std::conditional_t<(StaticRows >= 7), MlxGrf256Base, MlxEmptyGrfBase> {
     const uint8_t* W_packed;
@@ -839,7 +862,7 @@ struct EsimdMlx4GateUpSwigluKernel
         : W_packed(wp), scales(sp), biases(bp), X(xp), Y(yp), ff_dim(ff), K(k) {}
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        esimd_mlx4_gate_up_swiglu_body<RowsPerWG, KSplit, StaticRows, ParamBf16>(
+        esimd_mlx4_gate_up_swiglu_body<RowsPerWG, KSplit, StaticRows, ParamBf16, GroupSize>(
             it, W_packed, scales, biases, X, Y, ff_dim, K);
     }
 };
@@ -1630,7 +1653,7 @@ SYCL_ESIMD_FUNCTION inline esimd_simd<uint32_t, 32> dequant_mlx_u32_to_bf16_pair
     return esimd::convert<uint32_t>(ue) | (esimd::convert<uint32_t>(uo) << 16);
 }
 
-template <int Bits, bool ParamBf16, bool Guarded>
+template <int Bits, bool ParamBf16, bool Guarded, int GroupSize = 64>
 SYCL_ESIMD_FUNCTION inline void esimd_mlx_gemm_128x128_body(
     sycl::nd_item<1> it,
     const bf16* A,
@@ -1685,7 +1708,8 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx_gemm_128x128_body(
 
     const size_t k_stride = static_cast<size_t>(K);
     const size_t w_word_stride = (static_cast<size_t>(K) * Bits) >> 5;
-    const size_t num_groups = static_cast<size_t>(K >> 6);
+    constexpr int kGrpShift = (GroupSize == 256) ? 8 : 6;
+    const size_t num_groups = static_cast<size_t>(K >> kGrpShift);
     const int nk = K >> 6;
 
     auto clamp_m = [&](int r) SYCL_ESIMD_FUNCTION {
@@ -1789,14 +1813,15 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx_gemm_128x128_body(
         d1 = load_w_one(w_ptr1, w_off);
         d2 = load_w_one(w_ptr2, w_off);
         d3 = load_w_one(w_ptr3, w_off);
-        c0 = load_param_scalar<ParamBf16>(S, p_row0 + kt);
-        c1 = load_param_scalar<ParamBf16>(S, p_row1 + kt);
-        c2 = load_param_scalar<ParamBf16>(S, p_row2 + kt);
-        c3 = load_param_scalar<ParamBf16>(S, p_row3 + kt);
-        z0 = load_param_scalar<ParamBf16>(B, p_row0 + kt);
-        z1 = load_param_scalar<ParamBf16>(B, p_row1 + kt);
-        z2 = load_param_scalar<ParamBf16>(B, p_row2 + kt);
-        z3 = load_param_scalar<ParamBf16>(B, p_row3 + kt);
+        const int g_idx = (GroupSize == 256) ? (kt >> 2) : kt;
+        c0 = load_param_scalar<ParamBf16>(S, p_row0 + g_idx);
+        c1 = load_param_scalar<ParamBf16>(S, p_row1 + g_idx);
+        c2 = load_param_scalar<ParamBf16>(S, p_row2 + g_idx);
+        c3 = load_param_scalar<ParamBf16>(S, p_row3 + g_idx);
+        z0 = load_param_scalar<ParamBf16>(B, p_row0 + g_idx);
+        z1 = load_param_scalar<ParamBf16>(B, p_row1 + g_idx);
+        z2 = load_param_scalar<ParamBf16>(B, p_row2 + g_idx);
+        z3 = load_param_scalar<ParamBf16>(B, p_row3 + g_idx);
     };
 
     auto store_k16 = [&](int buf, auto ks_c) SYCL_ESIMD_FUNCTION {
@@ -1992,7 +2017,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_mlx_gemm_128x128_body(
     store_block8(row0 + 8, acc10, acc11, acc12, acc13);
 }
 
-template <int Bits, bool ParamBf16>
+template <int Bits, bool ParamBf16, int GroupSize = 64>
 struct EsimdMlxGemm128x128GuardedKernel {
     const bf16* A;
     const uint8_t* W;
@@ -2011,12 +2036,12 @@ struct EsimdMlxGemm128x128GuardedKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        esimd_mlx_gemm_128x128_body<Bits, ParamBf16, true>(
+        esimd_mlx_gemm_128x128_body<Bits, ParamBf16, true, GroupSize>(
             it, A, W, S, B, C, M, N, K, grid_n, swizzle);
     }
 };
 
-template <int Bits, bool ParamBf16>
+template <int Bits, bool ParamBf16, int GroupSize = 64>
 struct EsimdMlxGemm128x128UnguardedKernel {
     const bf16* A;
     const uint8_t* W;
@@ -2034,7 +2059,7 @@ struct EsimdMlxGemm128x128UnguardedKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        esimd_mlx_gemm_128x128_body<Bits, ParamBf16, false>(
+        esimd_mlx_gemm_128x128_body<Bits, ParamBf16, false, GroupSize>(
             it, A, W, S, B, C, 0, N, K, grid_n, swizzle);
     }
 };
@@ -3257,7 +3282,7 @@ struct EsimdMlxGemm16x64KSplitDpaswKernel : MlxEmptyGrfBase {
 // FULL 64 B cacheline W loads (uint32_t, 16), software-pipelined w_nxt prefetch,
 // vectorized BF16 & F32 S/B prefetch, double-buffered A in SLM (1 barrier per k=128),
 // and KSplit in {1, 2, 4}!
-template <bool ParamBf16, int KSplit>
+template <bool ParamBf16, int KSplit, int GroupSize = 64>
 struct EsimdMlx4Gemm16x128BurstKernel : MlxGrf256Base {
     const bf16* A;
     const uint8_t* W;
@@ -3274,6 +3299,7 @@ struct EsimdMlx4Gemm16x128BurstKernel : MlxGrf256Base {
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         static_assert(KSplit == 1 || KSplit == 2 || KSplit == 4);
+        static_assert(GroupSize == 64 || GroupSize == 256);
         // Precondition: K % 128 == 0, and (KSplit == 1 || (K / 128) % KSplit == 0)
         // so every k-slice executes the exact same barrier count.
         // Only A is staged in SLM: [8 k_step][16 rows][16 k] bf16 = 4096 B, double-buffered = 8192 B.
@@ -3297,7 +3323,8 @@ struct EsimdMlx4Gemm16x128BurstKernel : MlxGrf256Base {
         const int kp_start = ks_id * kp_per_t;
         const int kp_end = kp_start + kp_per_t;
         const size_t w_word_stride = static_cast<size_t>(K) >> 3; // 4-bit: K/8 uint32
-        const size_t num_groups = static_cast<size_t>(nk);
+        constexpr int kGrpShift = (GroupSize == 256) ? 8 : 6;
+        const size_t num_groups = static_cast<size_t>(K >> kGrpShift);
 
         const int a_row_clamped = (tid < M) ? tid : (M - 1);
         const uint16_t* a_ptr = reinterpret_cast<const uint16_t*>(A) + static_cast<size_t>(a_row_clamped) * K;
@@ -3355,6 +3382,18 @@ struct EsimdMlx4Gemm16x128BurstKernel : MlxGrf256Base {
 
         auto load_sb_pair = [&](int kp, float (&s_lo)[8], float (&b_lo)[8],
                                 float (&s_hi)[8], float (&b_hi)[8]) SYCL_ESIMD_FUNCTION {
+            if constexpr (GroupSize == 256) {
+                const int g = kp >> 1;
+                const size_t prs[8] = {pr0, pr1, pr2, pr3, pr4, pr5, pr6, pr7};
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const float sv = load_param_scalar<ParamBf16>(S, prs[r] + g);
+                    const float bv = load_param_scalar<ParamBf16>(B, prs[r] + g);
+                    s_lo[r] = sv; b_lo[r] = bv;
+                    s_hi[r] = sv; b_hi[r] = bv;
+                }
+                return;
+            }
             const int kt0 = kp * 2;
             if constexpr (ParamBf16) {
                 if (sb_vec_ok) {
@@ -3600,7 +3639,7 @@ struct EsimdMlx4Gemm16x128BurstKernel : MlxGrf256Base {
 // Fused 4-bit MLX 16x64 Gate+Up+SwiGLU (WG=16: tid 0..7 = gate, tid 8..15 = up).
 // Identical direct-register inner loop, grid, and 8 KB SLM footprint as BurstKernel<1>!
 // Exchanges gate accumulators via SLM once at the epilogue for exact FP32 SiLU*Up -> BF16.
-template <bool ParamBf16>
+template <bool ParamBf16, int GroupSize = 64>
 struct EsimdMlx4Gemm16x128BurstGuKernel : MlxGrf256Base {
     const bf16* A;
     const uint8_t* W;
@@ -3616,6 +3655,7 @@ struct EsimdMlx4Gemm16x128BurstGuKernel : MlxGrf256Base {
         : A(a), W(w), S(s), B(b), C(c), M(m), ff_dim(ff), K(k) {}
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        static_assert(GroupSize == 64 || GroupSize == 256);
         constexpr int kABufBytes = 8 * 16 * 16 * 2; // 4096 B
         constexpr int kSlmBytes  = 2 * kABufBytes;  // 8192 B (also fits 8 * 512 B gate epilogue)
 
@@ -3630,7 +3670,8 @@ struct EsimdMlx4Gemm16x128BurstGuKernel : MlxGrf256Base {
         const int nk = K >> 6;
         const int nk2 = nk >> 1;
         const size_t w_word_stride = static_cast<size_t>(K) >> 3;
-        const size_t num_groups = static_cast<size_t>(nk);
+        constexpr int kGrpShift = (GroupSize == 256) ? 8 : 6;
+        const size_t num_groups = static_cast<size_t>(K >> kGrpShift);
 
         const int a_row_clamped = (tid < M) ? tid : (M - 1);
         const uint16_t* a_ptr = reinterpret_cast<const uint16_t*>(A) + static_cast<size_t>(a_row_clamped) * K;
@@ -3689,6 +3730,18 @@ struct EsimdMlx4Gemm16x128BurstGuKernel : MlxGrf256Base {
 
         auto load_sb_pair = [&](int kp, float (&s_lo)[8], float (&b_lo)[8],
                                 float (&s_hi)[8], float (&b_hi)[8]) SYCL_ESIMD_FUNCTION {
+            if constexpr (GroupSize == 256) {
+                const int g = kp >> 1;
+                const size_t prs[8] = {pr0, pr1, pr2, pr3, pr4, pr5, pr6, pr7};
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const float sv = load_param_scalar<ParamBf16>(S, prs[r] + g);
+                    const float bv = load_param_scalar<ParamBf16>(B, prs[r] + g);
+                    s_lo[r] = sv; b_lo[r] = bv;
+                    s_hi[r] = sv; b_hi[r] = bv;
+                }
+                return;
+            }
             const int kt0 = kp * 2;
             if constexpr (ParamBf16) {
                 if (sb_vec_ok) {
@@ -4291,16 +4344,20 @@ inline bool esimd_mlx_gemv_eligible(const TensorView& W_packed,
                                     const TensorView& x,
                                     int bits, int group_size, int N, int K, int rows) {
     const bool row_ok = (rows >= 1 && rows <= 4) || rows == 7 || rows == 8;
-    if (group_size != 64 || N <= 0 || K <= 0 || (K & 255) != 0 || !row_ok) {
+    const bool gs_ok = (group_size == 64) || (bits == 4 && group_size == 256);
+    if (!gs_ok || N <= 0 || K <= 0 || (K & 255) != 0 || !row_ok) {
         return false;
     }
     const size_t row_bytes = mlx_row_bytes(K, bits);
     const size_t row_align_mask = (bits == 3 || bits == 5) ? 31u : 63u;
     if ((row_bytes & row_align_mask) != 0) return false;
+    const uintptr_t p_mask = (group_size == 256)
+        ? ((scales.dtype == DType::BF16) ? 1u : 3u)
+        : 7u;
     return ((reinterpret_cast<uintptr_t>(W_packed.data) & 63u) == 0) &&
            ((reinterpret_cast<uintptr_t>(x.data) & 63u) == 0) &&
-           ((reinterpret_cast<uintptr_t>(scales.data) & 7u) == 0) &&
-           ((reinterpret_cast<uintptr_t>(biases.data) & 7u) == 0);
+           ((reinterpret_cast<uintptr_t>(scales.data) & p_mask) == 0) &&
+           ((reinterpret_cast<uintptr_t>(biases.data) & p_mask) == 0);
 }
 
 inline bool esimd_mlx_gemm_eligible(int group_size, int M, int N, int K) {
@@ -4309,11 +4366,17 @@ inline bool esimd_mlx_gemm_eligible(int group_size, int M, int N, int K) {
 
 inline bool esimd_mlx_smallm16_eligible(const TensorView& A, const TensorView& W_packed,
                                         int bits, int group_size, int M, int N, int K) {
-    if (group_size != 64 || M < 5 || M > 16 || N <= 0 || K <= 0 || (K & 63) != 0) {
+    if (M < 5 || M > 16 || N <= 0 || K <= 0) {
         return false;
     }
     const uintptr_t a_addr = reinterpret_cast<uintptr_t>(A.data);
     const uintptr_t w_addr = reinterpret_cast<uintptr_t>(W_packed.data);
+    if (group_size == 256) {
+        return bits == 4 && (K & 255) == 0 && ((a_addr & 63u) == 0) && ((w_addr & 63u) == 0);
+    }
+    if (group_size != 64 || (K & 63) != 0) {
+        return false;
+    }
     const uintptr_t w_align_mask =
         (bits == 8) ? 63u : (bits == 4) ? 31u : (bits == 2 || bits == 6) ? 15u : 7u;
     return ((a_addr & 63u) == 0) && ((w_addr & w_align_mask) == 0);
@@ -4368,7 +4431,7 @@ std::string launch_esimd_mlx_16x64_ks_l0(Context& ctx, ze_command_list_handle_t 
     return key;
 }
 
-template <bool ParamBf16, int KSplit>
+template <bool ParamBf16, int KSplit, int GroupSize = 64>
 void launch_esimd_mlx4_16x128_burst_eager(sycl::queue& q, const bf16* ap, const uint8_t* wp,
                                           const void* sp, const void* bp, bf16* cp,
                                           int M, int N, int K) {
@@ -4376,19 +4439,20 @@ void launch_esimd_mlx4_16x128_burst_eager(sycl::queue& q, const bf16* ap, const 
     constexpr int wg = 16 * KSplit;
     q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(wgs * wg), sycl::range<1>(wg)),
-        EsimdMlx4Gemm16x128BurstKernel<ParamBf16, KSplit>{ap, wp, sp, bp, cp, M, N, K});
+        EsimdMlx4Gemm16x128BurstKernel<ParamBf16, KSplit, GroupSize>{ap, wp, sp, bp, cp, M, N, K});
 }
 
-template <bool ParamBf16, int KSplit>
+template <bool ParamBf16, int KSplit, int GroupSize = 64>
 std::string launch_esimd_mlx4_16x128_burst_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                               const bf16* ap, const uint8_t* wp,
                                               const void* sp, const void* bp, bf16* cp,
                                               int M, int N, int K) {
     const std::string key = "esimd_mlx4_gemm16x128_b_k" + std::to_string(KSplit) +
+                            (GroupSize == 256 ? "_g256" : "") +
                             (ParamBf16 ? "_bf16" : "_f32");
     ze_kernel_handle_t zk =
         ctx.kernel_registry()
-            .get_or_load<EsimdMlx4Gemm16x128BurstKernel<ParamBf16, KSplit>>(ctx, key, 8)
+            .get_or_load<EsimdMlx4Gemm16x128BurstKernel<ParamBf16, KSplit, GroupSize>>(ctx, key, 8)
             .ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_16x128b arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_16x128b arg1");
@@ -4404,6 +4468,45 @@ std::string launch_esimd_mlx4_16x128_burst_l0(Context& ctx, ze_command_list_hand
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
              "append(mlx_16x128b)");
     return key;
+}
+
+template <bool ParamBf16>
+void dispatch_esimd_mlx4_g256_smallm16_eager(sycl::queue& q, const bf16* ap, const uint8_t* wp,
+                                             const void* sp, const void* bp, bf16* cp,
+                                             int M, int N, int K) {
+    const int nk2 = K >> 7;
+    if (N >= 16384 && nk2 >= 1) {
+        launch_esimd_mlx4_16x128_burst_eager<ParamBf16, 1, 256>(q, ap, wp, sp, bp, cp, M, N, K);
+    } else if (N >= 1024 && N <= 4096 && nk2 >= 4 && (nk2 % 4) == 0) {
+        launch_esimd_mlx4_16x128_burst_eager<ParamBf16, 4, 256>(q, ap, wp, sp, bp, cp, M, N, K);
+    } else if (N >= 4096 && nk2 >= 2 && (nk2 % 2) == 0) {
+        launch_esimd_mlx4_16x128_burst_eager<ParamBf16, 2, 256>(q, ap, wp, sp, bp, cp, M, N, K);
+    } else if (nk2 >= 2 && (nk2 % 2) == 0) {
+        launch_esimd_mlx4_16x128_burst_eager<ParamBf16, 2, 256>(q, ap, wp, sp, bp, cp, M, N, K);
+    } else {
+        launch_esimd_mlx4_16x128_burst_eager<ParamBf16, 1, 256>(q, ap, wp, sp, bp, cp, M, N, K);
+    }
+}
+
+template <bool ParamBf16>
+std::string dispatch_esimd_mlx4_g256_smallm16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                 const bf16* ap, const uint8_t* wp,
+                                                 const void* sp, const void* bp, bf16* cp,
+                                                 int M, int N, int K) {
+    const int nk2 = K >> 7;
+    if (N >= 16384 && nk2 >= 1) {
+        return launch_esimd_mlx4_16x128_burst_l0<ParamBf16, 1, 256>(ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K);
+    }
+    if (N >= 1024 && N <= 4096 && nk2 >= 4 && (nk2 % 4) == 0) {
+        return launch_esimd_mlx4_16x128_burst_l0<ParamBf16, 4, 256>(ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K);
+    }
+    if (N >= 4096 && nk2 >= 2 && (nk2 % 2) == 0) {
+        return launch_esimd_mlx4_16x128_burst_l0<ParamBf16, 2, 256>(ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K);
+    }
+    if (nk2 >= 2 && (nk2 % 2) == 0) {
+        return launch_esimd_mlx4_16x128_burst_l0<ParamBf16, 2, 256>(ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K);
+    }
+    return launch_esimd_mlx4_16x128_burst_l0<ParamBf16, 1, 256>(ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K);
 }
 
 template <int Bits, bool ParamBf16>
@@ -4631,9 +4734,48 @@ std::string launch_esimd_mlx_smallm16_gu_l0(Context& ctx, ze_command_list_handle
     return key;
 }
 
+template <bool ParamBf16>
+void launch_esimd_mlx4_g256_smallm16_gu_eager(sycl::queue& q, const bf16* ap, const uint8_t* wp,
+                                              const void* sp, const void* bp, bf16* cp,
+                                              int M, int ff_dim, int K) {
+    const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs * 16), sycl::range<1>(16)),
+        EsimdMlx4Gemm16x128BurstGuKernel<ParamBf16, 256>{ap, wp, sp, bp, cp, M, ff_dim, K});
+}
+
+template <bool ParamBf16>
+std::string launch_esimd_mlx4_g256_smallm16_gu_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                  const bf16* ap, const uint8_t* wp,
+                                                  const void* sp, const void* bp, bf16* cp,
+                                                  int M, int ff_dim, int K) {
+    const std::string key = std::string("esimd_mlx4_gemm16x128_b_gu_g256") +
+                            (ParamBf16 ? "_bf16" : "_f32");
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<EsimdMlx4Gemm16x128BurstGuKernel<ParamBf16, 256>>(ctx, key, 8)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_16x128b_gu256 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_16x128b_gu256 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_16x128b_gu256 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_16x128b_gu256 arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_16x128b_gu256 arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_16x128b_gu256 arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(ff_dim), &ff_dim), "mlx_16x128b_gu256 arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_16x128b_gu256 arg7");
+    const uint32_t wgs = static_cast<uint32_t>((ff_dim + 63) / 64);
+    ze_check(zeKernelSetGroupSize(zk, 16, 1, 1), "setGroupSize(mlx_16x128b_gu256)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(mlx_16x128b_gu256)");
+    return key;
+}
+
 inline bool esimd_mlx_gemm_128x128_eligible(const TensorView& A, const TensorView& W_packed,
                                             int bits, int group_size, int M, int N, int K) {
-    if (group_size != 64 || M < 64 || N < 64 || K <= 0 || (K & 63) != 0) {
+    const bool gs_ok = (group_size == 64 && (K & 63) == 0) ||
+                       (bits == 4 && group_size == 256 && (K & 255) == 0);
+    if (!gs_ok || M < 64 || N < 64 || K <= 0) {
         return false;
     }
     // Avoid severe under-occupancy (< 16 WGs, e.g. M=512, N=256 -> 8 WGs) when 64x64 fills the GPU.
@@ -4649,61 +4791,61 @@ inline bool esimd_mlx_gemm_128x128_eligible(const TensorView& A, const TensorVie
     return ((a_addr & 63u) == 0) && ((w_addr & w_align_mask) == 0);
 }
 
-template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ParamBf16>
+template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ParamBf16, int GroupSize = 64>
 void launch_esimd_mlx4_gemv_eager(sycl::queue& q, const uint8_t* wp, const void* sp,
                                   const void* bp, const bf16* xp, bf16* yp, int N, int K) {
     constexpr int kWg = RowsPerWG * KSplit;
     const size_t wgs = static_cast<size_t>((N + RowsPerWG - 1) / RowsPerWG);
     q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg)),
-        EsimdMlx4GemvKernel<RowsPerWG, KSplit, BlockBytes, StaticRows, ParamBf16>{
+        EsimdMlx4GemvKernel<RowsPerWG, KSplit, BlockBytes, StaticRows, ParamBf16, GroupSize>{
             wp, sp, bp, xp, yp, N, K});
 }
 
-template <int StaticRows, bool ParamBf16>
+template <int StaticRows, bool ParamBf16, int GroupSize = 64>
 void dispatch_esimd_mlx4_gemv_eager(sycl::queue& q, const uint8_t* wp, const void* sp,
                                     const void* bp, const bf16* xp, bf16* yp, int N, int K) {
     if constexpr (StaticRows == 1) {
         if ((K & 511) == 0) {
             const int total_blks = K >> 9;
             if (N >= 12288 && K >= 4096 && total_blks >= 4) {
-                launch_esimd_mlx4_gemv_eager<16, 4, 256, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<16, 4, 256, 1, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             } else if (N <= 8192 && K >= 4096 && total_blks >= 4) {
-                launch_esimd_mlx4_gemv_eager<8, 4, 256, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<8, 4, 256, 1, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             } else if (K >= 4096 && total_blks >= 2) {
-                launch_esimd_mlx4_gemv_eager<32, 2, 256, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<32, 2, 256, 1, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             } else if (N <= 4096 && K == 512) {
-                launch_esimd_mlx4_gemv_eager<32, 2, 128, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<32, 2, 128, 1, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             } else {
-                launch_esimd_mlx4_gemv_eager<64, 1, 256, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<64, 1, 256, 1, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             }
         } else {
             const int total_blks = K >> 8;
             if (K >= 4096 && total_blks >= 2) {
-                launch_esimd_mlx4_gemv_eager<32, 2, 128, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<32, 2, 128, 1, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             } else {
-                launch_esimd_mlx4_gemv_eager<64, 1, 128, 1, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<64, 1, 128, 1, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             }
         }
     } else if constexpr (StaticRows == 2) {
         if ((K & 511) == 0) {
             const int total_blks = K >> 9;
             if (K >= 4096 && total_blks >= 2) {
-                launch_esimd_mlx4_gemv_eager<32, 2, 256, 2, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<32, 2, 256, 2, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             } else {
-                launch_esimd_mlx4_gemv_eager<64, 1, 256, 2, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+                launch_esimd_mlx4_gemv_eager<64, 1, 256, 2, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
             }
         } else {
-            launch_esimd_mlx4_gemv_eager<64, 1, 128, 2, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+            launch_esimd_mlx4_gemv_eager<64, 1, 128, 2, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
         }
     } else if constexpr (StaticRows >= 7) {
         if (N <= 2048 && K >= 4096 && (K >> 8) >= 2) {
-            launch_esimd_mlx4_gemv_eager<32, 2, 128, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+            launch_esimd_mlx4_gemv_eager<32, 2, 128, StaticRows, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
         } else {
-            launch_esimd_mlx4_gemv_eager<64, 1, 128, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+            launch_esimd_mlx4_gemv_eager<64, 1, 128, StaticRows, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
         }
     } else {
-        launch_esimd_mlx4_gemv_eager<64, 1, 128, StaticRows, ParamBf16>(q, wp, sp, bp, xp, yp, N, K);
+        launch_esimd_mlx4_gemv_eager<64, 1, 128, StaticRows, ParamBf16, GroupSize>(q, wp, sp, bp, xp, yp, N, K);
     }
 }
 
@@ -4745,26 +4887,26 @@ void dispatch_esimd_mlx8_gemv_eager(sycl::queue& q, const uint8_t* wp, const voi
     }
 }
 
-template <int StaticRows, bool ParamBf16>
+template <int StaticRows, bool ParamBf16, int GroupSize = 64>
 void dispatch_esimd_mlx4_gate_up_eager(sycl::queue& q, const uint8_t* wp, const void* sp,
                                        const void* bp, const bf16* xp, bf16* yp, int ff_dim, int K) {
     if constexpr (StaticRows >= 7) {
         const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
         q.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
-            EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+            EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16, GroupSize>{wp, sp, bp, xp, yp, ff_dim, K});
     } else {
         const int total_blks = K >> 8;
         if (ff_dim <= 1024 && total_blks >= 4) {
             const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
             q.parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
-                EsimdMlx4GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+                EsimdMlx4GateUpSwigluKernel<8, 4, StaticRows, ParamBf16, GroupSize>{wp, sp, bp, xp, yp, ff_dim, K});
         } else {
             const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
             q.parallel_for(
                 sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
-                EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>{wp, sp, bp, xp, yp, ff_dim, K});
+                EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16, GroupSize>{wp, sp, bp, xp, yp, ff_dim, K});
         }
     }
 }
@@ -4890,19 +5032,21 @@ std::string append_esimd_mlx_7arg_l0(Context& ctx, ze_command_list_handle_t cmd_
     return key;
 }
 
-template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ParamBf16>
+template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ParamBf16, int GroupSize = 64>
 std::string launch_esimd_mlx4_gemv_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                       const uint8_t* wp, const void* sp, const void* bp,
                                       const bf16* xp, bf16* yp, int N, int K) {
     const std::string key = "esimd_mlx4_gemv_" + std::to_string(BlockBytes) + "_" +
                             std::to_string(RowsPerWG) + "k" + std::to_string(KSplit) +
-                            "_r" + std::to_string(StaticRows) + (ParamBf16 ? "_bf16" : "_f32");
+                            "_r" + std::to_string(StaticRows) +
+                            (GroupSize == 256 ? "_g256" : "") +
+                            (ParamBf16 ? "_bf16" : "_f32");
     return append_esimd_mlx_7arg_l0<
-        EsimdMlx4GemvKernel<RowsPerWG, KSplit, BlockBytes, StaticRows, ParamBf16>,
+        EsimdMlx4GemvKernel<RowsPerWG, KSplit, BlockBytes, StaticRows, ParamBf16, GroupSize>,
         RowsPerWG, KSplit>(ctx, cmd_list, key, wp, sp, bp, xp, yp, N, K);
 }
 
-template <int StaticRows, bool ParamBf16>
+template <int StaticRows, bool ParamBf16, int GroupSize = 64>
 std::string dispatch_esimd_mlx4_gemv_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const uint8_t* wp, const void* sp, const void* bp,
                                         const bf16* xp, bf16* yp, int N, int K) {
@@ -4910,40 +5054,40 @@ std::string dispatch_esimd_mlx4_gemv_l0(Context& ctx, ze_command_list_handle_t c
         if ((K & 511) == 0) {
             const int total_blks = K >> 9;
             if (N >= 12288 && K >= 4096 && total_blks >= 4) {
-                return launch_esimd_mlx4_gemv_l0<16, 4, 256, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                return launch_esimd_mlx4_gemv_l0<16, 4, 256, 1, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
             }
             if (N <= 8192 && K >= 4096 && total_blks >= 4) {
-                return launch_esimd_mlx4_gemv_l0<8, 4, 256, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                return launch_esimd_mlx4_gemv_l0<8, 4, 256, 1, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
             }
             if (K >= 4096 && total_blks >= 2) {
-                return launch_esimd_mlx4_gemv_l0<32, 2, 256, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                return launch_esimd_mlx4_gemv_l0<32, 2, 256, 1, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
             }
             if (N <= 4096 && K == 512) {
-                return launch_esimd_mlx4_gemv_l0<32, 2, 128, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                return launch_esimd_mlx4_gemv_l0<32, 2, 128, 1, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
             }
-            return launch_esimd_mlx4_gemv_l0<64, 1, 256, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+            return launch_esimd_mlx4_gemv_l0<64, 1, 256, 1, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
         }
         const int total_blks = K >> 8;
         if (K >= 4096 && total_blks >= 2) {
-            return launch_esimd_mlx4_gemv_l0<32, 2, 128, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+            return launch_esimd_mlx4_gemv_l0<32, 2, 128, 1, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
         }
-        return launch_esimd_mlx4_gemv_l0<64, 1, 128, 1, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+        return launch_esimd_mlx4_gemv_l0<64, 1, 128, 1, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
     } else if constexpr (StaticRows == 2) {
         if ((K & 511) == 0) {
             const int total_blks = K >> 9;
             if (K >= 4096 && total_blks >= 2) {
-                return launch_esimd_mlx4_gemv_l0<32, 2, 256, 2, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                return launch_esimd_mlx4_gemv_l0<32, 2, 256, 2, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
             }
-            return launch_esimd_mlx4_gemv_l0<64, 1, 256, 2, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+            return launch_esimd_mlx4_gemv_l0<64, 1, 256, 2, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
         }
-        return launch_esimd_mlx4_gemv_l0<64, 1, 128, 2, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+        return launch_esimd_mlx4_gemv_l0<64, 1, 128, 2, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
     } else if constexpr (StaticRows >= 7) {
         if (N <= 2048 && K >= 4096 && (K >> 8) >= 2) {
-            return launch_esimd_mlx4_gemv_l0<32, 2, 128, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+            return launch_esimd_mlx4_gemv_l0<32, 2, 128, StaticRows, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
         }
-        return launch_esimd_mlx4_gemv_l0<64, 1, 128, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+        return launch_esimd_mlx4_gemv_l0<64, 1, 128, StaticRows, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
     } else {
-        return launch_esimd_mlx4_gemv_l0<64, 1, 128, StaticRows, ParamBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+        return launch_esimd_mlx4_gemv_l0<64, 1, 128, StaticRows, ParamBf16, GroupSize>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
     }
 }
 
@@ -4985,23 +5129,25 @@ std::string dispatch_esimd_mlx8_gemv_l0(Context& ctx, ze_command_list_handle_t c
     }
 }
 
-template <int StaticRows, bool ParamBf16>
+template <int StaticRows, bool ParamBf16, int GroupSize = 64>
 std::string dispatch_esimd_mlx4_gate_up_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                            const uint8_t* wp, const void* sp, const void* bp,
                                            const bf16* xp, bf16* yp, int ff_dim, int K) {
-    const std::string suf = "_r" + std::to_string(StaticRows) + (ParamBf16 ? "_bf16" : "_f32");
+    const std::string suf = "_r" + std::to_string(StaticRows) +
+                            (GroupSize == 256 ? "_g256" : "") +
+                            (ParamBf16 ? "_bf16" : "_f32");
     if constexpr (StaticRows >= 7) {
         return append_esimd_mlx_7arg_l0<
-            EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>, 64, 1>(
+            EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16, GroupSize>, 64, 1>(
             ctx, cmd_list, "esimd_mlx4_gu_64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
     } else {
         if (ff_dim <= 1024 && (K >> 8) >= 4) {
             return append_esimd_mlx_7arg_l0<
-                EsimdMlx4GateUpSwigluKernel<8, 4, StaticRows, ParamBf16>, 8, 4>(
+                EsimdMlx4GateUpSwigluKernel<8, 4, StaticRows, ParamBf16, GroupSize>, 8, 4>(
                 ctx, cmd_list, "esimd_mlx4_gu_8k4" + suf, wp, sp, bp, xp, yp, ff_dim, K);
         }
         return append_esimd_mlx_7arg_l0<
-            EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16>, 64, 1>(
+            EsimdMlx4GateUpSwigluKernel<64, 1, StaticRows, ParamBf16, GroupSize>, 64, 1>(
             ctx, cmd_list, "esimd_mlx4_gu_64k1" + suf, wp, sp, bp, xp, yp, ff_dim, K);
     }
 }
@@ -5147,20 +5293,22 @@ std::string append_gate_up_mlx_fallback_l0(Context& ctx, ze_command_list_handle_
     return key;
 }
 
-template <int Bits, bool ParamBf16, bool Guarded>
+template <int Bits, bool ParamBf16, bool Guarded, int GroupSize = 64>
 std::string append_esimd_mlx_gemm_128x128_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                              const bf16* ap, const uint8_t* wp,
                                              const void* sp, const void* bp, bf16* cp,
                                              int M, int N, int K) {
     const std::string key = "esimd_mlx" + std::to_string(Bits) + "_gemm128_" +
-                            (Guarded ? "g" : "u") + (ParamBf16 ? "_bf16" : "_f32");
+                            (Guarded ? "g" : "u") +
+                            (GroupSize == 256 ? "_g256" : "") +
+                            (ParamBf16 ? "_bf16" : "_f32");
     const int grid_m = (M + 127) / 128;
     const int grid_n = (N + 127) / 128;
     const int swizzle = mlx_choose_swizzle(grid_m, grid_n);
     ze_kernel_handle_t zk = nullptr;
     if constexpr (Guarded) {
         zk = ctx.kernel_registry()
-                 .get_or_load<EsimdMlxGemm128x128GuardedKernel<Bits, ParamBf16>>(ctx, key, 10)
+                 .get_or_load<EsimdMlxGemm128x128GuardedKernel<Bits, ParamBf16, GroupSize>>(ctx, key, 10)
                  .ze_kernel;
         ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_gemm128g arg0");
         ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_gemm128g arg1");
@@ -5174,7 +5322,7 @@ std::string append_esimd_mlx_gemm_128x128_l0(Context& ctx, ze_command_list_handl
         ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(swizzle), &swizzle), "mlx_gemm128g arg9");
     } else {
         zk = ctx.kernel_registry()
-                 .get_or_load<EsimdMlxGemm128x128UnguardedKernel<Bits, ParamBf16>>(ctx, key, 9)
+                 .get_or_load<EsimdMlxGemm128x128UnguardedKernel<Bits, ParamBf16, GroupSize>>(ctx, key, 9)
                  .ze_kernel;
         ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_gemm128u arg0");
         ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_gemm128u arg1");
@@ -5393,13 +5541,24 @@ void gemv_mlx_affine_bf16(Context& ctx,
             dispatch_mlx_bits(bits, [&](auto bits_c) {
                 constexpr int kB = bits_c.value;
                 if constexpr (kB == 4) {
-                    switch (rows) {
-                        case 1: dispatch_esimd_mlx4_gemv_eager<1, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
-                        case 2: dispatch_esimd_mlx4_gemv_eager<2, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
-                        case 3: dispatch_esimd_mlx4_gemv_eager<3, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
-                        case 4: dispatch_esimd_mlx4_gemv_eager<4, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
-                        case 7: dispatch_esimd_mlx4_gemv_eager<7, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
-                        case 8: dispatch_esimd_mlx4_gemv_eager<8, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                    if (group_size == 256) {
+                        switch (rows) {
+                            case 1: dispatch_esimd_mlx4_gemv_eager<1, kBf16, 256>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 2: dispatch_esimd_mlx4_gemv_eager<2, kBf16, 256>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 3: dispatch_esimd_mlx4_gemv_eager<3, kBf16, 256>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 4: dispatch_esimd_mlx4_gemv_eager<4, kBf16, 256>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 7: dispatch_esimd_mlx4_gemv_eager<7, kBf16, 256>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 8: dispatch_esimd_mlx4_gemv_eager<8, kBf16, 256>(q, wp, sp, bp, xp, yp, N, K); return;
+                        }
+                    } else {
+                        switch (rows) {
+                            case 1: dispatch_esimd_mlx4_gemv_eager<1, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 2: dispatch_esimd_mlx4_gemv_eager<2, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 3: dispatch_esimd_mlx4_gemv_eager<3, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 4: dispatch_esimd_mlx4_gemv_eager<4, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 7: dispatch_esimd_mlx4_gemv_eager<7, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                            case 8: dispatch_esimd_mlx4_gemv_eager<8, kBf16>(q, wp, sp, bp, xp, yp, N, K); return;
+                        }
                     }
                 } else if constexpr (kB == 8) {
                     switch (rows) {
@@ -5428,6 +5587,11 @@ void gemv_mlx_affine_bf16(Context& ctx,
     }
 
     if (esimd_mlx_smallm16_eligible(x, W_packed, bits, group_size, rows, N, K) && rows != 7 && rows != 8) {
+        if (bits == 4 && group_size == 256) {
+            if (param_bf16) dispatch_esimd_mlx4_g256_smallm16_eager<true>(q, xp, wp, sp, bp, yp, rows, N, K);
+            else            dispatch_esimd_mlx4_g256_smallm16_eager<false>(q, xp, wp, sp, bp, yp, rows, N, K);
+            return;
+        }
         dispatch_mlx_bits(bits, [&](auto bits_c) {
             if (param_bf16) dispatch_esimd_mlx_smallm16_eager<bits_c.value, true>(q, xp, wp, sp, bp, yp, rows, N, K);
             else            dispatch_esimd_mlx_smallm16_eager<bits_c.value, false>(q, xp, wp, sp, bp, yp, rows, N, K);
@@ -5482,13 +5646,24 @@ void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
             dispatch_mlx_bits(bits, [&](auto bits_c) {
                 constexpr int kB = bits_c.value;
                 if constexpr (kB == 4) {
-                    switch (rows) {
-                        case 1: dispatch_esimd_mlx4_gate_up_eager<1, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
-                        case 2: dispatch_esimd_mlx4_gate_up_eager<2, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
-                        case 3: dispatch_esimd_mlx4_gate_up_eager<3, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
-                        case 4: dispatch_esimd_mlx4_gate_up_eager<4, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
-                        case 7: dispatch_esimd_mlx4_gate_up_eager<7, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
-                        case 8: dispatch_esimd_mlx4_gate_up_eager<8, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                    if (group_size == 256) {
+                        switch (rows) {
+                            case 1: dispatch_esimd_mlx4_gate_up_eager<1, kBf16, 256>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 2: dispatch_esimd_mlx4_gate_up_eager<2, kBf16, 256>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 3: dispatch_esimd_mlx4_gate_up_eager<3, kBf16, 256>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 4: dispatch_esimd_mlx4_gate_up_eager<4, kBf16, 256>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 7: dispatch_esimd_mlx4_gate_up_eager<7, kBf16, 256>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 8: dispatch_esimd_mlx4_gate_up_eager<8, kBf16, 256>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                        }
+                    } else {
+                        switch (rows) {
+                            case 1: dispatch_esimd_mlx4_gate_up_eager<1, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 2: dispatch_esimd_mlx4_gate_up_eager<2, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 3: dispatch_esimd_mlx4_gate_up_eager<3, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 4: dispatch_esimd_mlx4_gate_up_eager<4, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 7: dispatch_esimd_mlx4_gate_up_eager<7, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                            case 8: dispatch_esimd_mlx4_gate_up_eager<8, kBf16>(q, wp, sp, bp, xp, yp, ff_dim, K); return;
+                        }
                     }
                 } else if constexpr (kB == 8) {
                     switch (rows) {
@@ -5517,6 +5692,11 @@ void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
     }
 
     if (esimd_mlx_smallm16_eligible(x, W_packed, bits, group_size, rows, ff_dim, K) && rows != 7 && rows != 8) {
+        if (bits == 4 && group_size == 256) {
+            if (param_bf16) launch_esimd_mlx4_g256_smallm16_gu_eager<true>(q, xp, wp, sp, bp, yp, rows, ff_dim, K);
+            else            launch_esimd_mlx4_g256_smallm16_gu_eager<false>(q, xp, wp, sp, bp, yp, rows, ff_dim, K);
+            return;
+        }
         dispatch_mlx_bits(bits, [&](auto bits_c) {
             if (param_bf16) launch_esimd_mlx_smallm16_gu_eager<bits_c.value, true>(q, xp, wp, sp, bp, yp, rows, ff_dim, K);
             else            launch_esimd_mlx_smallm16_gu_eager<bits_c.value, false>(q, xp, wp, sp, bp, yp, rows, ff_dim, K);
@@ -5565,6 +5745,11 @@ void gemm_mlx_affine_bf16(Context& ctx,
         const void* bp = biases.data;
         auto* cp = C.ptr<bf16>();
         auto& q = ctx.sycl_queue();
+        if (bits == 4 && group_size == 256) {
+            if (param_bf16) dispatch_esimd_mlx4_g256_smallm16_eager<true>(q, ap, wp, sp, bp, cp, M, N, K);
+            else            dispatch_esimd_mlx4_g256_smallm16_eager<false>(q, ap, wp, sp, bp, cp, M, N, K);
+            return;
+        }
         dispatch_mlx_bits(bits, [&](auto bits_c) {
             if (param_bf16) dispatch_esimd_mlx_smallm16_eager<bits_c.value, true>(q, ap, wp, sp, bp, cp, M, N, K);
             else            dispatch_esimd_mlx_smallm16_eager<bits_c.value, false>(q, ap, wp, sp, bp, cp, M, N, K);
@@ -5586,6 +5771,20 @@ void gemm_mlx_affine_bf16(Context& ctx,
         auto ndr = sycl::nd_range<1>(
             sycl::range<1>(static_cast<size_t>(grid_m) * grid_n * 32), sycl::range<1>(32));
         auto& q = ctx.sycl_queue();
+        if (bits == 4 && group_size == 256) {
+            auto launch128_g256 = [&](auto bf16_c) {
+                if (unguarded) {
+                    q.parallel_for(ndr, EsimdMlxGemm128x128UnguardedKernel<4, bf16_c.value, 256>{
+                        ap, wp, sp, bp, cp, N, K, grid_n, swizzle});
+                } else {
+                    q.parallel_for(ndr, EsimdMlxGemm128x128GuardedKernel<4, bf16_c.value, 256>{
+                        ap, wp, sp, bp, cp, M, N, K, grid_n, swizzle});
+                }
+            };
+            if (param_bf16) launch128_g256(std::true_type{});
+            else            launch128_g256(std::false_type{});
+            return;
+        }
         dispatch_mlx_bits(bits, [&](auto bits_c) {
             auto launch128 = [&](auto bf16_c) {
                 if (unguarded) {
@@ -5667,6 +5866,11 @@ void gemm_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
     auto* cp = C.ptr<bf16>();
     auto& q = ctx.sycl_queue();
     if (esimd_mlx_smallm16_eligible(A, W_packed, bits, group_size, M, ff_dim, K)) {
+        if (bits == 4 && group_size == 256) {
+            if (param_bf16) launch_esimd_mlx4_g256_smallm16_gu_eager<true>(q, ap, wp, sp, bp, cp, M, ff_dim, K);
+            else            launch_esimd_mlx4_g256_smallm16_gu_eager<false>(q, ap, wp, sp, bp, cp, M, ff_dim, K);
+            return;
+        }
         dispatch_mlx_bits(bits, [&](auto bits_c) {
             if (param_bf16) launch_esimd_mlx_smallm16_gu_eager<bits_c.value, true>(q, ap, wp, sp, bp, cp, M, ff_dim, K);
             else            launch_esimd_mlx_smallm16_gu_eager<bits_c.value, false>(q, ap, wp, sp, bp, cp, M, ff_dim, K);
@@ -5750,13 +5954,24 @@ std::string append_gemv_mlx_affine_bf16_l0(
             return dispatch_mlx_bits(bits, [&](auto bits_c) -> std::string {
                 constexpr int kB = bits_c.value;
                 if constexpr (kB == 4) {
-                    switch (rows) {
-                        case 1: return dispatch_esimd_mlx4_gemv_l0<1, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
-                        case 2: return dispatch_esimd_mlx4_gemv_l0<2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
-                        case 3: return dispatch_esimd_mlx4_gemv_l0<3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
-                        case 4: return dispatch_esimd_mlx4_gemv_l0<4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
-                        case 7: return dispatch_esimd_mlx4_gemv_l0<7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
-                        case 8: return dispatch_esimd_mlx4_gemv_l0<8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                    if (group_size == 256) {
+                        switch (rows) {
+                            case 1: return dispatch_esimd_mlx4_gemv_l0<1, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 2: return dispatch_esimd_mlx4_gemv_l0<2, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 3: return dispatch_esimd_mlx4_gemv_l0<3, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 4: return dispatch_esimd_mlx4_gemv_l0<4, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 7: return dispatch_esimd_mlx4_gemv_l0<7, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 8: return dispatch_esimd_mlx4_gemv_l0<8, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                        }
+                    } else {
+                        switch (rows) {
+                            case 1: return dispatch_esimd_mlx4_gemv_l0<1, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 2: return dispatch_esimd_mlx4_gemv_l0<2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 3: return dispatch_esimd_mlx4_gemv_l0<3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 4: return dispatch_esimd_mlx4_gemv_l0<4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 7: return dispatch_esimd_mlx4_gemv_l0<7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                            case 8: return dispatch_esimd_mlx4_gemv_l0<8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, N, K);
+                        }
                     }
                 } else if constexpr (kB == 8) {
                     switch (rows) {
@@ -5784,6 +5999,11 @@ std::string append_gemv_mlx_affine_bf16_l0(
     }
 
     if (esimd_mlx_smallm16_eligible(x, W_packed, bits, group_size, rows, N, K) && rows != 7 && rows != 8) {
+        if (bits == 4 && group_size == 256) {
+            return param_bf16
+                ? dispatch_esimd_mlx4_g256_smallm16_l0<true>(ctx, cmd_list, xp, wp, sp, bp, yp, rows, N, K)
+                : dispatch_esimd_mlx4_g256_smallm16_l0<false>(ctx, cmd_list, xp, wp, sp, bp, yp, rows, N, K);
+        }
         return dispatch_mlx_bits(bits, [&](auto bits_c) -> std::string {
             return param_bf16
                 ? dispatch_esimd_mlx_smallm16_l0<bits_c.value, true>(ctx, cmd_list, xp, wp, sp, bp, yp, rows, N, K)
@@ -5820,13 +6040,24 @@ std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
             return dispatch_mlx_bits(bits, [&](auto bits_c) -> std::string {
                 constexpr int kB = bits_c.value;
                 if constexpr (kB == 4) {
-                    switch (rows) {
-                        case 1: return dispatch_esimd_mlx4_gate_up_l0<1, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
-                        case 2: return dispatch_esimd_mlx4_gate_up_l0<2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
-                        case 3: return dispatch_esimd_mlx4_gate_up_l0<3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
-                        case 4: return dispatch_esimd_mlx4_gate_up_l0<4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
-                        case 7: return dispatch_esimd_mlx4_gate_up_l0<7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
-                        case 8: return dispatch_esimd_mlx4_gate_up_l0<8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                    if (group_size == 256) {
+                        switch (rows) {
+                            case 1: return dispatch_esimd_mlx4_gate_up_l0<1, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 2: return dispatch_esimd_mlx4_gate_up_l0<2, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 3: return dispatch_esimd_mlx4_gate_up_l0<3, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 4: return dispatch_esimd_mlx4_gate_up_l0<4, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 7: return dispatch_esimd_mlx4_gate_up_l0<7, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 8: return dispatch_esimd_mlx4_gate_up_l0<8, kBf16, 256>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                        }
+                    } else {
+                        switch (rows) {
+                            case 1: return dispatch_esimd_mlx4_gate_up_l0<1, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 2: return dispatch_esimd_mlx4_gate_up_l0<2, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 3: return dispatch_esimd_mlx4_gate_up_l0<3, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 4: return dispatch_esimd_mlx4_gate_up_l0<4, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 7: return dispatch_esimd_mlx4_gate_up_l0<7, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                            case 8: return dispatch_esimd_mlx4_gate_up_l0<8, kBf16>(ctx, cmd_list, wp, sp, bp, xp, yp, ff_dim, K);
+                        }
                     }
                 } else if constexpr (kB == 8) {
                     switch (rows) {
@@ -5854,6 +6085,11 @@ std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
     }
 
     if (esimd_mlx_smallm16_eligible(x, W_packed, bits, group_size, rows, ff_dim, K) && rows != 7 && rows != 8) {
+        if (bits == 4 && group_size == 256) {
+            return param_bf16
+                ? launch_esimd_mlx4_g256_smallm16_gu_l0<true>(ctx, cmd_list, xp, wp, sp, bp, yp, rows, ff_dim, K)
+                : launch_esimd_mlx4_g256_smallm16_gu_l0<false>(ctx, cmd_list, xp, wp, sp, bp, yp, rows, ff_dim, K);
+        }
         return dispatch_mlx_bits(bits, [&](auto bits_c) -> std::string {
             return param_bf16
                 ? launch_esimd_mlx_smallm16_gu_l0<bits_c.value, true>(ctx, cmd_list, xp, wp, sp, bp, yp, rows, ff_dim, K)
@@ -5886,6 +6122,11 @@ std::string append_gemm_mlx_affine_bf16_l0(
     const void* bp = biases.data;
     auto* cp = C.ptr<bf16>();
     if (esimd_mlx_smallm16_eligible(A, W_packed, bits, group_size, M, N, K)) {
+        if (bits == 4 && group_size == 256) {
+            return param_bf16
+                ? dispatch_esimd_mlx4_g256_smallm16_l0<true>(ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K)
+                : dispatch_esimd_mlx4_g256_smallm16_l0<false>(ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K);
+        }
         return dispatch_mlx_bits(bits, [&](auto bits_c) -> std::string {
             return param_bf16
                 ? dispatch_esimd_mlx_smallm16_l0<bits_c.value, true>(ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K)
@@ -5895,6 +6136,17 @@ std::string append_gemm_mlx_affine_bf16_l0(
     if (esimd_mlx_gemm_128x128_eligible(A, W_packed, bits, group_size, M, N, K)) {
         const bool unguarded = ((M & 127) == 0) && ((N & 127) == 0) &&
                                ((reinterpret_cast<uintptr_t>(cp) & 63u) == 0);
+        if (bits == 4 && group_size == 256) {
+            auto launch128_g256_l0 = [&](auto bf16_c) -> std::string {
+                if (unguarded) {
+                    return append_esimd_mlx_gemm_128x128_l0<4, bf16_c.value, false, 256>(
+                        ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K);
+                }
+                return append_esimd_mlx_gemm_128x128_l0<4, bf16_c.value, true, 256>(
+                    ctx, cmd_list, ap, wp, sp, bp, cp, M, N, K);
+            };
+            return param_bf16 ? launch128_g256_l0(std::true_type{}) : launch128_g256_l0(std::false_type{});
+        }
         return dispatch_mlx_bits(bits, [&](auto bits_c) -> std::string {
             auto launch128_l0 = [&](auto bf16_c) -> std::string {
                 if (unguarded) {
@@ -5951,6 +6203,11 @@ std::string append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
     const void* bp = biases.data;
     auto* cp = C.ptr<bf16>();
     if (esimd_mlx_smallm16_eligible(A, W_packed, bits, group_size, M, ff_dim, K)) {
+        if (bits == 4 && group_size == 256) {
+            return param_bf16
+                ? launch_esimd_mlx4_g256_smallm16_gu_l0<true>(ctx, cmd_list, ap, wp, sp, bp, cp, M, ff_dim, K)
+                : launch_esimd_mlx4_g256_smallm16_gu_l0<false>(ctx, cmd_list, ap, wp, sp, bp, cp, M, ff_dim, K);
+        }
         return dispatch_mlx_bits(bits, [&](auto bits_c) -> std::string {
             return param_bf16
                 ? launch_esimd_mlx_smallm16_gu_l0<bits_c.value, true>(ctx, cmd_list, ap, wp, sp, bp, cp, M, ff_dim, K)

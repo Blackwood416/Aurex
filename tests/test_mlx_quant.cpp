@@ -836,15 +836,16 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
     }
 
     void test_gate_up_swiglu_m16_one(Context& ctx, int bits, bool param_bf16,
-                                     int M, int ff_dim, int K, const char* tag) {
+                                     int M, int ff_dim, int K, const char* tag,
+                                     int group_size = 64) {
         const int N2 = ff_dim * 2;
-        std::mt19937 rng(7321 + bits * 137 + M * 29 + ff_dim + K);
+        std::mt19937 rng(7321 + bits * 137 + M * 29 + ff_dim + K + group_size);
         std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
         std::vector<float> w_f32(static_cast<size_t>(N2) * K);
         for (auto& v : w_f32) v = dist(rng);
         std::vector<uint32_t> packed;
         std::vector<float> scales_f32, biases_f32;
-        quantize_mlx_affine_host(w_f32.data(), N2, K, bits, 64, packed, scales_f32, biases_f32);
+        quantize_mlx_affine_host(w_f32.data(), N2, K, bits, group_size, packed, scales_f32, biases_f32);
         std::vector<bf16> scales_b(scales_f32.size()), biases_b(biases_f32.size());
         std::vector<float> scales_e(scales_f32.size()), biases_e(biases_f32.size());
         for (size_t i = 0; i < scales_f32.size(); ++i) {
@@ -852,7 +853,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
             scales_e[i] = param_bf16 ? static_cast<float>(scales_b[i]) : scales_f32[i];
             biases_e[i] = param_bf16 ? static_cast<float>(biases_b[i]) : biases_f32[i];
         }
-        auto w_ref = ref_dequant_mlx(packed, scales_e, biases_e, N2, K, bits, 64);
+        auto w_ref = ref_dequant_mlx(packed, scales_e, biases_e, N2, K, bits, group_size);
         std::vector<bf16> x_h(static_cast<size_t>(M) * K);
         std::vector<float> x_e(x_h.size());
         for (size_t i = 0; i < x_h.size(); ++i) { x_h[i] = bf16(dist(rng)); x_e[i] = static_cast<float>(x_h[i]); }
@@ -868,7 +869,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
             }
         }
         const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
-        const int ng = K / 64;
+        const int ng = K / group_size;
         DeviceArena arena(ctx, 128 * 1024 * 1024);
         auto* d_w = arena.allocate(packed.size() * sizeof(uint32_t), 64);
         const size_t p_sz = scales_f32.size() * (param_bf16 ? sizeof(bf16) : sizeof(float));
@@ -892,7 +893,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
         auto vx = TensorView::make_2d(d_x, M, K, DType::BF16);
         auto vy = TensorView::make_2d(d_y, M, ff_dim, DType::BF16);
 
-        gemm_mlx_affine_gate_up_swiglu_bf16(ctx, vx, vw, vs, vb, vy, bits, 64);
+        gemm_mlx_affine_gate_up_swiglu_bf16(ctx, vx, vw, vs, vb, vy, bits, group_size);
         ctx.sync_compute();
         std::vector<bf16> got(static_cast<size_t>(M) * ff_dim);
         ctx.copy_sync(got.data(), d_y, got.size() * sizeof(bf16));
@@ -901,7 +902,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
         ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
         ze_command_list_handle_t cl = nullptr;
         zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
-        detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, 64);
+        detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, group_size);
         zeCommandListClose(cl);
         zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
         ctx.sync_compute();
@@ -1345,6 +1346,23 @@ int main(int argc, char** argv) {
     test_smallm_gemm_one(ctx, 4, false, 16, 8832, 192, "mlx4_f32_m16_16x128_oddnk_8832x192");
     test_gate_up_swiglu_m16_one(ctx, 4, true,  15, 4096, 192, "mlx4_bf16_m15_16x128gu_oddnk_4096x192");
     test_gate_up_swiglu_m16_one(ctx, 4, false, 16, 4096, 192, "mlx4_f32_m16_16x128gu_oddnk_4096x192");
+
+    std::printf("\n=== MLX4 Native group_size=256 Tests (GEMV, GateUpSwiGLU, Burst, Gemm128x128) ===\n");
+    run_suite<true>(ctx, 4, 256,   1,  4096,  2048, "mlx4_g256_bf16_m1_4096x2048");
+    run_suite<false>(ctx, 4, 256,  1,  1024,   512, "mlx4_g256_f32_m1_1024x512");
+    run_suite<true>(ctx, 4, 256,   4,  1024,  1024, "mlx4_g256_bf16_m4_1024x1024");
+    run_suite<true>(ctx, 4, 256,   8,  2048,  1024, "mlx4_g256_bf16_m8_2048x1024");
+    run_suite<true>(ctx, 4, 256,  16,  1024,  1024, "mlx4_g256_bf16_m16_burst4_1024x1024");
+    run_suite<true>(ctx, 4, 256,  15,  4099,  1024, "mlx4_g256_bf16_m15_burst2_unalign_4099x1024");
+    run_suite<false>(ctx, 4, 256, 16,  4096,  1024, "mlx4_g256_f32_m16_burst2_4096x1024");
+    run_suite<true>(ctx, 4, 256,  16, 16384,   512, "mlx4_g256_bf16_m16_burst1_16384x512");
+    run_suite<true>(ctx, 4, 256, 128,   512,   512, "mlx4_g256_bf16_m128_128x128_512x512");
+    run_suite<true>(ctx, 4, 256, 170,   640,   512, "mlx4_g256_bf16_m170_128x128g_640x512");
+    test_gate_up_swiglu_m16_one(ctx, 4, true,   1, 1024,  512, "mlx4_g256_bf16_m1_gu_1024x512", 256);
+    test_gate_up_swiglu_m16_one(ctx, 4, true,   4, 1024,  512, "mlx4_g256_bf16_m4_gu_1024x512", 256);
+    test_gate_up_swiglu_m16_one(ctx, 4, true,   8, 2048, 1024, "mlx4_g256_bf16_m8_gu_2048x1024", 256);
+    test_gate_up_swiglu_m16_one(ctx, 4, true,  15, 4101,  512, "mlx4_g256_bf16_m15_b_gu_unalign_4101x512", 256);
+    test_gate_up_swiglu_m16_one(ctx, 4, false, 16, 4096,  512, "mlx4_g256_f32_m16_b_gu_4096x512", 256);
     } // !bench_only
 
     if (do_bench) {

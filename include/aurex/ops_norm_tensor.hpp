@@ -67,6 +67,29 @@ void cast_tensor(Context& ctx, const TensorView& in, const TensorView& out);
 void concat(Context& ctx, const std::vector<TensorView>& inputs,
             const TensorView& out, int axis);
 
+// --- 6. Unit-Offset RMSNorm & 3-in-1 Post-Norm + Residual Add + Pre-Norm (BF16) ---
+// If weight == nullptr, computes unweighted RMSNorm.
+// Otherwise scales by (unit_offset ? (1.0f + float(weight[c])) : float(weight[c])).
+void rms_norm_unit_offset_bf16(Context& ctx, const TensorView& x,
+                               const TensorView* weight, const TensorView& out,
+                               float eps = 1e-5f, bool unit_offset = true);
+
+// Fused 3-in-1 (per row):
+//   p_norm = rms_norm(proj_out, post_w, post_eps, post_unit_offset)
+//   hidden = bf16(float(hidden) + p_norm)   (in-place on hidden_inout)
+//   if (normed_out != nullptr): normed_out = rms_norm(hidden, next_w, next_eps, next_unit_offset)
+void post_norm_add_pre_norm_unit_offset_bf16(
+    Context& ctx,
+    const TensorView& proj_out,
+    const TensorView* post_w,
+    const TensorView& hidden_inout,
+    const TensorView* next_w,
+    const TensorView* normed_out,
+    float post_eps = 1e-8f,
+    float next_eps = 1e-5f,
+    bool post_unit_offset = true,
+    bool next_unit_offset = true);
+
 // =========================================================================
 // Native Level Zero Regular Command List Emitters
 // =========================================================================
@@ -121,6 +144,23 @@ std::string append_cast_tensor_l0(Context& ctx, ze_command_list_handle_t cmd_lis
 std::string append_concat_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                              const std::vector<TensorView>& inputs,
                              const TensorView& out, int axis);
+
+std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                        const TensorView& x, const TensorView& residual,
+                                        const TensorView& out);
+
+std::string append_rms_norm_unit_offset_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& x, const TensorView* weight, const TensorView& out,
+    float eps = 1e-5f, bool unit_offset = true);
+
+std::string append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& proj_out, const TensorView* post_w,
+    const TensorView& hidden_inout,
+    const TensorView* next_w, const TensorView* normed_out,
+    float post_eps = 1e-8f, float next_eps = 1e-5f,
+    bool post_unit_offset = true, bool next_unit_offset = true);
 
 } // namespace detail
 } // namespace aurex
