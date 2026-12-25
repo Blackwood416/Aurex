@@ -964,6 +964,74 @@ void test_a4_int4_nf4(Context& ctx) {
         check_true(errs_p3 == 0, "BK=256 SplitK Phase 3 PostNorm+RmsNorm L0 0 errors");
     }
 
+    // Native oneDNN s4 format_tag::ba (s4_ba=true) roundtrip: GEMV, GEMM (16x128), and BK=256 SplitK + Phase 3.
+    {
+        const int M = 4, N = 128, K = 4096, gs = 64;
+        arena.reset();
+        std::vector<float> hWf(N * K);
+        fill_f32(hWf, 1401);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hSc;
+        quantize_int4_sym_host(hWf.data(), N, K, gs, hWp, hSc);
+        std::vector<float> hWdq = dequant_ref(QuantKind::INT4Sym, hWp, hSc, N, K, gs);
+        std::vector<uint8_t> hWp_ba(hWp.size());
+        for (size_t i = 0; i < hWp.size(); ++i) {
+            const uint8_t even_q = static_cast<uint8_t>((hWp[i] >> 4) & 0xFu);
+            const uint8_t odd_q = static_cast<uint8_t>(hWp[i] & 0xFu);
+            hWp_ba[i] = static_cast<uint8_t>((even_q ^ 0x8u) | ((odd_q ^ 0x8u) << 4));
+        }
+        std::vector<bf16> hA(M * K), hY_gemv(N), hC_gemm(M * N), hC_sk(M * N);
+        fill_bf16(hA, 1402);
+
+        auto dWp = TensorView::make_2d(arena.allocate(hWp_ba.size(), 256), N, K / 2, DType::U8);
+        auto dSc = TensorView::make_2d(arena.allocate(hSc.size() * 4, 256), N, K / gs, DType::F32);
+        auto dX1 = TensorView::make_1d(arena.allocate(K * 2, 256), K, DType::BF16);
+        auto dY1 = TensorView::make_1d(arena.allocate(N * 2, 256), N, DType::BF16);
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2, 256), M, K, DType::BF16);
+        auto dCg = TensorView::make_2d(arena.allocate(hC_gemm.size() * 2, 256), M, N, DType::BF16);
+        auto dCs = TensorView::make_2d(arena.allocate(hC_sk.size() * 2, 256), M, N, DType::BF16);
+        const size_t sk_bytes = static_cast<size_t>(4) * M * N * sizeof(float);
+        auto* dPart = static_cast<float*>(arena.allocate(sk_bytes, 256));
+
+        ctx.copy_sync(dWp.data, hWp_ba.data(), dWp.nbytes());
+        ctx.copy_sync(dSc.data, hSc.data(), dSc.nbytes());
+        ctx.copy_sync(dX1.data, hA.data(), K * 2);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+
+        gemv_int4_bf16(ctx, dWp, dSc, dX1, dY1, gs, /*s4_ba=*/true);
+        gemm_int4_bf16(ctx, dA, dWp, dSc, dCg, gs, /*s4_ba=*/true);
+        ctx.sync_compute();
+
+        ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create s4ba");
+        bool ok_sk = append_gemm_int4_16x128_splitk_l0(ctx, cl, dWp, dSc, dA, dCs, dPart, sk_bytes, gs, /*s4_ba=*/true);
+        check_true(ok_sk, "s4_ba SplitK L0 append succeeded");
+        ze_check(zeCommandListClose(cl), "cl close s4ba");
+        ctx.execute_command_list(cl, true);
+        ze_check(zeCommandListDestroy(cl), "cl destroy s4ba");
+
+        ctx.copy_sync(hY_gemv.data(), dY1.data, dY1.nbytes());
+        ctx.copy_sync(hC_gemm.data(), dCg.data, dCg.nbytes());
+        ctx.copy_sync(hC_sk.data(), dCs.data, dCs.nbytes());
+
+        int errs_s4 = 0;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    acc += static_cast<double>(static_cast<float>(hA[m * K + k])) * hWdq[n * K + k];
+                }
+                const float ref = static_cast<float>(acc);
+                const float tol = 5e-2f + 2.5e-2f * std::abs(ref);
+                if (m == 0 && !(std::abs(static_cast<float>(hY_gemv[n]) - ref) <= tol)) ++errs_s4;
+                if (!(std::abs(static_cast<float>(hC_gemm[m * N + n]) - ref) <= tol)) ++errs_s4;
+                if (!(std::abs(static_cast<float>(hC_sk[m * N + n]) - ref) <= tol)) ++errs_s4;
+            }
+        }
+        check_true(errs_s4 == 0, "s4_ba GEMV + GEMM + BK=256 SplitK L0 0 errors");
+    }
+
     std::printf("  [PASS] Test A4 (NF4 + INT4Sym GEMV & ESIMD XMX GEMM aligned + odd: 0 errors)\n");
 }
 

@@ -3113,7 +3113,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 label = detail::append_gemv_int4_bf16_l0(
                     ctx_, exec.cmd_list_, tensors_[op.in0.id].view,
                     tensors_[op.in1.id].view, tensors_[op.in2.id].view,
-                    tensors_[op.out.id].view, op.iarg0);
+                    tensors_[op.out.id].view, op.iarg0, /*s4_ba=*/false);
                 break;
             case OpKind::GemmNF4BF16: {
                 const TensorView* qm = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;

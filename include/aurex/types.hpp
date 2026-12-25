@@ -53,8 +53,9 @@ inline constexpr const char* dtype_name(DType dt) noexcept {
 }
 
 enum class QuantKind : uint8_t {
-    NF4 = 0,      // bitsandbytes / Aila standard NF4 (high nibble = even, low nibble = odd)
-    INT4Sym = 1,  // Symmetric signed INT4 in [-8, 7] stored as (q + 8) nibble (high=even, low=odd)
+    NF4 = 0,         // bitsandbytes / Aila standard NF4 (high nibble = even, low nibble = odd)
+    INT4Sym = 1,     // Symmetric signed INT4 in [-8, 7] stored as (q + 8) nibble (high=even, low=odd)
+    INT4SymS4Ba = 2, // oneDNN s4 format_tag::ba: two's complement [-8, 7] (low=even, high=odd)
 };
 
 // Standard bitsandbytes / Aila 16-entry NF4 lookup table (bit-exact with Aila kDefaultNf4QuantMap).
