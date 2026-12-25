@@ -1774,6 +1774,184 @@ struct EsimdInt4SymGemm16x256DualKernel {
     }
 };
 
+// C9-4: Single-barrier BK=256 (128B W burst) Split-K INT4Sym 16x256 GEMM for narrow-N,
+// large-K shapes (e.g. mlp_down N=6656 K=19968 -> 52 WGs=40.6% occ, o_proj 52 WGs) that
+// under-fill DG2's 2048 HW threads. Strictly 7-arg struct matching L0 ABI.
+template <bool ScaleBf16, int SplitK>
+struct EsimdInt4SymGemm16x256SplitKKernel {
+    const bf16* A;
+    const uint8_t* W;
+    const void* S;
+    int M;
+    int N;
+    int K;
+    float* Part; // size: SplitK * M * N floats
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        static constexpr int kWG = 16;
+        static constexpr int kBN = kWG * 8;
+        static constexpr int kBK = 256;
+        static constexpr int kNG = 4;
+        static constexpr int kKSlices = 16;
+        static constexpr int kWBytes = 128;
+        static constexpr int kWU32 = 32;
+        static constexpr int kABufBytes = 16 * kBK * 2;
+        static constexpr int kSumBufBytes = kNG * 16 * 4;
+        static constexpr int kSlotBytes = (kABufBytes + kSumBufBytes + 63) & ~63;
+        esimd::slm_init<kSlotBytes * 2>();
+
+        const int gid_full = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        const int gn = (N + kBN - 1) / kBN;
+        const int sk_id = gid_full / gn;
+        const int gid = gid_full - sk_id * gn;
+
+        const int col0 = gid * kBN + lid * 8;
+        const size_t half_k = static_cast<size_t>(K >> 1);
+        const size_t num_groups = static_cast<size_t>(K >> 6);
+        const int nk_total = K >> 8;
+        const int nk_per_sk = (nk_total + SplitK - 1) / SplitK;
+        const int kt_beg = sk_id * nk_per_sk;
+        const int kt_end = (kt_beg + nk_per_sk < nk_total) ? (kt_beg + nk_per_sk) : nk_total;
+
+        constexpr esimd::properties props_a{
+            esimd::alignment<32>,
+            esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_w{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        constexpr esimd::properties props_s{
+            esimd::alignment<ScaleBf16 ? 8 : 16>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+        auto load_a_slm = [&](int kt, int buf_idx) SYCL_ESIMD_FUNCTION {
+            const uint32_t slot = static_cast<uint32_t>(buf_idx * kSlotBytes);
+            const uint32_t sum_off = slot + kABufBytes;
+            const size_t k_base = static_cast<size_t>(kt) << 8;
+            const uint32_t r_off = static_cast<uint32_t>(lid < 8 ? lid * 32 : 256 + (lid - 8) * 32);
+            if (lid < M) {
+#pragma unroll
+                for (int h_i = 0; h_i < 2; ++h_i) {
+                    auto ab = esimd::block_load<bf16, 128>(
+                        A + static_cast<size_t>(lid) * K + k_base + h_i * 128, props_a);
+#pragma unroll
+                    for (int g_l = 0; g_l < 2; ++g_l) {
+                        const int g = h_i * 2 + g_l;
+                        float s = 0.0f;
+#pragma unroll
+                        for (int ks_l = 0; ks_l < 4; ++ks_l) {
+                            const int ks = g * 4 + ks_l;
+                            auto sl = ab.template select<16, 1>(g_l * 64 + ks_l * 16).read();
+                            esimd::slm_block_store<bf16, 16>(slot + ks * 512u + r_off, sl);
+                            s += esimd::reduce<float>(esimd::convert<float>(sl), std::plus<>{});
+                        }
+                        esimd::slm_scalar_store<float>(sum_off + (g * 16 + lid) * 4u, s * -136.0f);
+                    }
+                }
+            } else {
+                esimd_simd<bf16, 16> z(bf16(0.0f));
+#pragma unroll
+                for (int ks = 0; ks < kKSlices; ++ks) {
+                    esimd::slm_block_store<bf16, 16>(slot + ks * 512u + r_off, z);
+                }
+#pragma unroll
+                for (int g = 0; g < kNG; ++g) {
+                    esimd::slm_scalar_store<float>(sum_off + (g * 16 + lid) * 4u, 0.0f);
+                }
+            }
+        };
+
+        auto unpack_sb = [&](esimd_simd<uint8_t, kWBytes> wb[8], int ks) SYCL_ESIMD_FUNCTION -> esimd_simd<bf16, 128> {
+            const int bo = ks * 8;
+            esimd_simd<uint8_t, 64> raw;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                raw.template select<8, 1>(c * 8) = wb[c].template select<8, 1>(bo);
+                raw.template select<8, 1>(32 + c * 8) = wb[c + 4].template select<8, 1>(bo);
+            }
+            esimd_simd<uint8_t, 64> tr;
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+                tr.template select<8, 1>(kp * 8) = raw.template select<8, 8>(kp).read();
+            }
+            esimd_simd<uint16_t, 128> sb16;
+            sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+            sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            return sb16.template bit_cast_view<bf16>().read();
+        };
+
+        esimd_simd<float, 64> g0(0.0f), g1(0.0f);
+        esimd_simd<uint8_t, kWBytes> wb[8];
+        esimd_simd<float, 8> sc[kNG];
+
+        if (kt_beg < kt_end) load_a_slm(kt_beg, 0);
+        esimd::barrier();
+
+        for (int kt = kt_beg; kt < kt_end; ++kt) {
+            const int local_kt = kt - kt_beg;
+            const uint32_t slot = static_cast<uint32_t>((local_kt & 1) * kSlotBytes);
+            const uint32_t sum_off = slot + kABufBytes;
+            const size_t bo = static_cast<size_t>(kt) << 7;
+            const size_t g0_i = static_cast<size_t>(kt) << 2;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int gc = (col0 + c < N) ? (col0 + c) : (N - 1);
+                auto u = esimd::block_load<uint32_t, kWU32>(
+                    reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(gc) * half_k + bo), props_w);
+                wb[c] = u.template bit_cast_view<uint8_t>().read();
+                if constexpr (ScaleBf16) {
+                    const auto* sp = static_cast<const bf16*>(S) + static_cast<size_t>(gc) * num_groups + g0_i;
+                    auto sv = esimd::block_load<bf16, kNG>(sp, props_s);
+#pragma unroll
+                    for (int g = 0; g < kNG; ++g) sc[g][c] = static_cast<float>(static_cast<bf16>(sv[g]));
+                } else {
+                    const auto* sp = static_cast<const float*>(S) + static_cast<size_t>(gc) * num_groups + g0_i;
+                    auto sv = esimd::block_load<float, kNG>(sp, props_s);
+#pragma unroll
+                    for (int g = 0; g < kNG; ++g) sc[g][c] = sv[g];
+                }
+            }
+            if (kt + 1 < kt_end) load_a_slm(kt + 1, (local_kt + 1) & 1);
+#pragma unroll
+            for (int g = 0; g < kNG; ++g) {
+                esimd_simd<float, 8> sum0 = esimd::slm_block_load<float, 8>(sum_off + g * 64u);
+                esimd_simd<float, 8> sum1 = esimd::slm_block_load<float, 8>(sum_off + g * 64u + 32u);
+                esimd_simd<float, 64> acc0(0.0f), acc1(0.0f);
+#pragma unroll
+                for (int ks_l = 0; ks_l < 4; ++ks_l) {
+                    const int ks = g * 4 + ks_l;
+                    auto sa0 = esimd::slm_block_load<bf16, 128>(slot + ks * 512u);
+                    auto sa1 = esimd::slm_block_load<bf16, 128>(slot + ks * 512u + 256u);
+                    auto sb = unpack_sb(wb, ks);
+                    acc0 = esimd::xmx::dpas<8, 8, float>(acc0, sb, sa0);
+                    acc1 = esimd::xmx::dpas<8, 8, float>(acc1, sb, sa1);
+                }
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    g0.template select<8, 1>(m * 8) += (acc0.template select<8, 1>(m * 8).read() + static_cast<float>(sum0[m])) * sc[g];
+                    g1.template select<8, 1>(m * 8) += (acc1.template select<8, 1>(m * 8).read() + static_cast<float>(sum1[m])) * sc[g];
+                }
+            }
+            esimd::barrier();
+        }
+        if (col0 >= N) return;
+        const size_t base = static_cast<size_t>(sk_id) * static_cast<size_t>(M) * static_cast<size_t>(N);
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m < M) esimd::block_store<float, 8>(Part + base + static_cast<size_t>(m) * N + col0, g0.template select<8, 1>(m * 8).read());
+            if (8 + m < M) esimd::block_store<float, 8>(Part + base + static_cast<size_t>(8 + m) * N + col0, g1.template select<8, 1>(m * 8).read());
+        }
+    }
+};
+
 template <bool ScaleBf16, int SplitK>
 struct EsimdInt4SymGemm16x128FactoredSplitKKernel {
     const bf16* A;
@@ -2110,6 +2288,72 @@ static bool append_int4_16x128_l0_impl(Context& ctx,
     ze_group_count_t d{static_cast<uint32_t>((N + 127) / 128), 1, 1};
     if (zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
         throw AurexException("append_int4_16x128_l0_impl: zeCommandListAppendLaunchKernel failed");
+    }
+    return true;
+}
+
+template <bool ScaleBf16, int SplitK>
+static bool append_int4_16x256_splitk_l0_impl(Context& ctx,
+                                              ze_command_list_handle_t cmd_list,
+                                              const uint8_t* w_packed,
+                                              const void* scales,
+                                              const bf16* a,
+                                              bf16* c,
+                                              float* part_scratch,
+                                              int M,
+                                              int N,
+                                              int K) {
+    const char* key = (SplitK == 2)
+        ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16" : "int4_gemm_16x256_b256_sk2_f32")
+        : (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16" : "int4_gemm_16x256_b256_sk4_f32");
+    using KernelT = EsimdInt4SymGemm16x256SplitKKernel<ScaleBf16, SplitK>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            KernelT{});
+    }
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 7).ze_kernel;
+    if (zeKernelSetArgumentValue(zk, 0, sizeof(a), &a) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 1, sizeof(w_packed), &w_packed) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 2, sizeof(scales), &scales) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 3, sizeof(M), &M) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 4, sizeof(N), &N) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 5, sizeof(K), &K) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 6, sizeof(part_scratch), &part_scratch) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_l0_impl: zeKernelSetArgumentValue failed");
+    }
+    if (zeKernelSetGroupSize(zk, 16, 1, 1) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_l0_impl: zeKernelSetGroupSize failed");
+    }
+    const uint32_t grid_n = static_cast<uint32_t>((N + 127) / 128);
+    ze_group_count_t d{grid_n * static_cast<uint32_t>(SplitK), 1, 1};
+    if (zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_l0_impl: zeCommandListAppendLaunchKernel failed");
+    }
+    if (zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_l0_impl: zeCommandListAppendBarrier failed");
+    }
+    const int tot = M * N;
+    using RedKernelT = Int4SymSplitKReduceVec8L0Kernel<SplitK>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            RedKernelT{nullptr, nullptr, 0});
+    }
+    const char* rkey = (SplitK == 2) ? "int4_gemm_16x256_sk2_red_l0" : "int4_gemm_16x128_sk4_red_l0";
+    ze_kernel_handle_t zr = ctx.kernel_registry().get_or_load<RedKernelT>(ctx, rkey, 3).ze_kernel;
+    if (zeKernelSetArgumentValue(zr, 0, sizeof(part_scratch), &part_scratch) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 1, sizeof(c), &c) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 2, sizeof(tot), &tot) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_l0_impl: reduce setArg failed");
+    }
+    if (zeKernelSetGroupSize(zr, 256, 1, 1) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_l0_impl: reduce setGroupSize failed");
+    }
+    const uint32_t vec8 = static_cast<uint32_t>((tot + 7) / 8);
+    ze_group_count_t dr{(vec8 + 255u) / 256u, 1, 1};
+    if (zeCommandListAppendLaunchKernel(cmd_list, zr, &dr, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_l0_impl: reduce launch failed");
     }
     return true;
 }
@@ -2552,8 +2796,26 @@ bool append_gemm_int4_16x128_splitk_l0(Context& ctx,
         ((reinterpret_cast<uintptr_t>(yp) & 15u) != 0)) {
         return false;
     }
-    // C1m: Single-barrier BK=256 (128B W burst) beats SplitK=4 on all K%256==0 shapes (mlp_down 1.50x).
+    // C1m/C9-4: Single-barrier BK=256 (128B W burst) with optional SplitK=2/4 for narrow-N, large-K shapes.
     if (((K & 255) == 0) && (K >= 256) && ((reinterpret_cast<uintptr_t>(scales.data) & 15u) == 0)) {
+        static const int s_b256_sk = []() {
+            const char* v = std::getenv("AILA_I4_16X256_SK");
+            if (!v || !*v) return 1;
+            const int n = std::atoi(v);
+            return (n == 2 || n == 4) ? n : 1;
+        }();
+        const int grid_n_256 = (N + 127) / 128;
+        const size_t need_sk = static_cast<size_t>(s_b256_sk) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+        if (s_b256_sk > 1 && part_scratch && part_scratch_bytes >= need_sk &&
+            grid_n_256 <= 64 && (K >= 4096) && (((M * N) & 7) == 0)) {
+            if (s_b256_sk == 2) {
+                if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 2>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 2>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+            } else {
+                if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 4>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 4>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+            }
+        }
         if (scales.dtype == DType::BF16) {
             return append_int4_16x128_l0_impl<true, false>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
         }
