@@ -295,6 +295,582 @@ struct EsimdSdpaPrefillD128GqaKernel {
     }
 };
 
+// --- 2-Pass ESIMD XMX dpas<8,8> Split-K GQA FlashDecoding (head_dim == 128, gqa % 4 == 0) ---
+// Pass 1 shares each KV tile via double-buffered SLM across (QGroups * 8) Q vectors per WG
+// and splits the KV sequence across num_splits WGs to saturate all 32 Xe-cores even at seq_len_q=1..16.
+template <bool SlidingRing, int QGroups>
+SYCL_ESIMD_FUNCTION inline void sdpa_splitk_pass1_impl(
+    sycl::nd_item<1> it,
+    const bf16* Q,
+    const bf16* K,
+    const bf16* V,
+    float* part_o,
+    float* part_m,
+    float* part_l,
+    const int32_t* d_start_pos,
+    int start_pos_imm,
+    int num_heads,
+    int num_kv_heads,
+    int seq_len_q,
+    int kv_stride,
+    int num_splits,
+    int sliding_window,
+    float scale) {
+    constexpr int kWg = 2 * QGroups;
+    constexpr int kD = 128;
+    constexpr int kDSlice = 64;
+    constexpr int kGTile = 8;
+    constexpr int kAccElems = kGTile * 8;
+    constexpr int kAElems = kGTile * 16;
+    constexpr int kKTileBytes = 4096;
+    constexpr int kVTileBytes = 4096;
+    constexpr int kKvBankBytes = kKTileBytes + kVTileBytes; // 8192 B
+    constexpr int kSBaseBytes = 2 * kKvBankBytes;           // 16384 B
+    constexpr int kSPerQgBytes = 1024;                      // 2 d_halves * 2 th * 64 floats * 4 B
+    constexpr int kSlmBytes = kSBaseBytes + QGroups * kSPerQgBytes;
+
+    esimd::slm_init<kSlmBytes>();
+
+    const int heads_per_kv = num_heads / num_kv_heads;
+    const int M_total = seq_len_q * heads_per_kv;
+    const int m_block_size = QGroups * 8;
+    const int num_m_blocks = (M_total + m_block_size - 1) / m_block_size;
+
+    const int group_id = static_cast<int>(it.get_group(0));
+    const int tid = static_cast<int>(it.get_local_linear_id());
+    const int qg = tid >> 1;
+    const int d_half = tid & 1;
+    const int d_base = d_half * kDSlice;
+
+    const int m_block = group_id % num_m_blocks;
+    const int tmp = group_id / num_m_blocks;
+    const int split_id = tmp % num_splits;
+    const int kv_head = tmp / num_splits;
+
+    const int start_pos = d_start_pos ? (*d_start_pos) : start_pos_imm;
+
+    // Keep per-Q metadata in ESIMD vector registers to prevent private memory spills.
+    esimd_simd<int, 8> row_q(-1);
+    esimd_simd<int, 8> h_q(0);
+    esimd_simd<int, 8> my_begin(1);
+    esimd_simd<int, 8> my_end(0);
+
+    esimd_simd<bf16, kAElems> Q_reg[4];
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) Q_reg[ks] = bf16(0.0f);
+
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int m_idx = m_block * m_block_size + qg * 8 + q;
+        if (m_idx < M_total) {
+            const int rq = m_idx / heads_per_kv;
+            const int hq = kv_head * heads_per_kv + (m_idx - rq * heads_per_kv);
+            row_q[q] = rq;
+            h_q[q] = hq;
+            const int q_abs = start_pos + rq;
+            if constexpr (SlidingRing) {
+                const int b = q_abs - sliding_window + 1;
+                my_begin[q] = (b > 0) ? b : 0;
+            } else {
+                my_begin[q] = 0;
+            }
+            my_end[q] = q_abs + 1;
+
+            const size_t q_off = (static_cast<size_t>(rq) * num_heads + hq) * kD + d_base;
+            esimd_simd<bf16, 64> qv = esimd::block_load<bf16, 64>(Q + q_off);
+            Q_reg[0].template select<16, 1>(q * 16) = qv.template select<16, 1>(0);
+            Q_reg[1].template select<16, 1>(q * 16) = qv.template select<16, 1>(16);
+            Q_reg[2].template select<16, 1>(q * 16) = qv.template select<16, 1>(32);
+            Q_reg[3].template select<16, 1>(q * 16) = qv.template select<16, 1>(48);
+        }
+    }
+
+    int wg_t_begin = 0;
+    if constexpr (SlidingRing) {
+        const int b = start_pos - sliding_window + 1;
+        wg_t_begin = (b > 0) ? b : 0;
+    }
+    const int wg_t_end = start_pos + seq_len_q;
+    const int total_kv = (wg_t_end > wg_t_begin) ? (wg_t_end - wg_t_begin) : 0;
+    const int total_tiles = (total_kv + 15) >> 4;
+    const int tiles_per_split = (total_tiles + num_splits - 1) / num_splits;
+    const int split_tile_begin = split_id * tiles_per_split;
+    int split_tile_end = split_tile_begin + tiles_per_split;
+    if (split_tile_end > total_tiles) split_tile_end = total_tiles;
+
+    if (split_tile_begin >= split_tile_end) {
+        if (d_half == 0) {
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const int rq = int(row_q[q]);
+                if (rq >= 0) {
+                    const int hq = int(h_q[q]);
+                    const size_t slot =
+                        (static_cast<size_t>(rq) * num_heads + hq) * num_splits + split_id;
+                    part_m[slot] = -1e30f;
+                    part_l[slot] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    esimd_simd<float, kAccElems> O_acc[8];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) O_acc[nt] = 0.0f;
+    esimd_simd<float, 8> running_max(-1e30f);
+    esimd_simd<float, 8> running_sum(0.0f);
+
+    const size_t kv_head_elem_base = static_cast<size_t>(kv_head) * kv_stride * kD;
+    const uint32_t* K_u32 = reinterpret_cast<const uint32_t*>(K);
+    constexpr esimd::properties props_kv{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+    const esimd_simd<int, 16> iota16(0, 1);
+    const uint32_t s_qg_base = static_cast<uint32_t>(kSBaseBytes + qg * kSPerQgBytes);
+    int parity = 0;
+
+    for (int tile = split_tile_begin; tile < split_tile_end; ++tile) {
+        const int t0 = wg_t_begin + (tile << 4);
+        int tile_valid_n = wg_t_end - t0;
+        if (tile_valid_n > 16) tile_valid_n = 16;
+
+        const uint32_t k_slm_base = static_cast<uint32_t>(parity * kKvBankBytes);
+        const uint32_t v_slm_base = k_slm_base + kKTileBytes;
+
+        // Cooperative KV tile load: 32 half-rows (16 tokens x 2 d_halves) x 128 B each.
+        for (int ht = tid; ht < 32; ht += kWg) {
+            const int tok = ht >> 1;
+            const int h = ht & 1;
+            const uint32_t off_b = static_cast<uint32_t>(ht * 128);
+            if (tok < tile_valid_n) {
+                const int abs_t = t0 + tok;
+                const int kv_slot = SlidingRing ? (abs_t % kv_stride) : abs_t;
+                const size_t elem_off =
+                    kv_head_elem_base + static_cast<size_t>(kv_slot) * kD + (h * kDSlice);
+                esimd_simd<uint32_t, 32> kv =
+                    esimd::block_load<uint32_t, 32>(K_u32 + (elem_off >> 1), props_kv);
+                esimd_simd<bf16, 64> vv =
+                    esimd::block_load<bf16, 64>(V + elem_off, props_kv);
+                esimd::slm_block_store<uint32_t, 32>(k_slm_base + off_b, kv);
+                esimd::slm_block_store<bf16, 64>(v_slm_base + off_b, vv);
+            } else {
+                esimd::slm_block_store<uint32_t, 32>(k_slm_base + off_b, esimd_simd<uint32_t, 32>(0u));
+                esimd::slm_block_store<bf16, 64>(v_slm_base + off_b, esimd_simd<bf16, 64>(bf16(0.0f)));
+            }
+        }
+        esimd::barrier(); // B1: KV tile ready in SLM
+
+        // Phase 1: Q * K^T from SLM via XMX dpas<8, 8, float>
+#pragma unroll
+        for (int th = 0; th < 2; ++th) {
+            esimd_simd<uint32_t, 32> kr[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t k_off = k_slm_base + static_cast<uint32_t>(((th * 8 + j) * 2 + d_half) * 128);
+                kr[j] = esimd::slm_block_load<uint32_t, 32>(k_off);
+            }
+            esimd_simd<float, kAccElems> s_part(0.0f);
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int u0 = ks * 8;
+                esimd_simd<uint32_t, 64> B_u32;
+                B_u32.template select<32, 1>(0) = sdpa_transpose_8x4_u32_reg(
+                    kr[0].template select<4, 1>(u0).read(),
+                    kr[1].template select<4, 1>(u0).read(),
+                    kr[2].template select<4, 1>(u0).read(),
+                    kr[3].template select<4, 1>(u0).read(),
+                    kr[4].template select<4, 1>(u0).read(),
+                    kr[5].template select<4, 1>(u0).read(),
+                    kr[6].template select<4, 1>(u0).read(),
+                    kr[7].template select<4, 1>(u0).read());
+                B_u32.template select<32, 1>(32) = sdpa_transpose_8x4_u32_reg(
+                    kr[0].template select<4, 1>(u0 + 4).read(),
+                    kr[1].template select<4, 1>(u0 + 4).read(),
+                    kr[2].template select<4, 1>(u0 + 4).read(),
+                    kr[3].template select<4, 1>(u0 + 4).read(),
+                    kr[4].template select<4, 1>(u0 + 4).read(),
+                    kr[5].template select<4, 1>(u0 + 4).read(),
+                    kr[6].template select<4, 1>(u0 + 4).read(),
+                    kr[7].template select<4, 1>(u0 + 4).read());
+                esimd_simd<bf16, 128> B_bf = B_u32.template bit_cast_view<bf16>().read();
+                s_part = esimd::xmx::dpas<8, 8, float>(s_part, B_bf, Q_reg[ks]);
+            }
+            esimd::slm_block_store<float, kAccElems>(
+                s_qg_base + static_cast<uint32_t>(d_half * 512 + th * 256), s_part);
+        }
+        esimd::barrier(); // B2: both d_halves' scores ready in SLM
+
+        esimd_simd<float, kAccElems> s0 =
+            esimd::slm_block_load<float, kAccElems>(s_qg_base + 0u) +
+            esimd::slm_block_load<float, kAccElems>(s_qg_base + 512u);
+        esimd_simd<float, kAccElems> s1 =
+            esimd::slm_block_load<float, kAccElems>(s_qg_base + 256u) +
+            esimd::slm_block_load<float, kAccElems>(s_qg_base + 768u);
+
+        // Phase 2: Online Softmax per Q row with exact causal/sliding mask
+        const esimd_simd<int, 16> abs_t_vec = iota16 + t0;
+        esimd_simd<bf16, kAElems> P_a;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int mb = int(my_begin[q]);
+            const int me = int(my_end[q]);
+            esimd_simd<float, 16> sc;
+            sc.template select<8, 1>(0) = s0.template select<8, 1>(q * 8) * scale;
+            sc.template select<8, 1>(8) = s1.template select<8, 1>(q * 8) * scale;
+            const bool need_mask = (t0 < mb) || (t0 + 16 > me);
+            esimd::simd_mask<16> invalid_mask;
+            if (need_mask) {
+                invalid_mask = (abs_t_vec < mb) | (abs_t_vec >= me);
+                sc.merge(-1e30f, invalid_mask);
+            }
+            const float tile_max = esimd::hmax<float>(sc);
+            if (tile_max <= -1e20f) {
+                P_a.template select<16, 1>(q * 16) = bf16(0.0f);
+                continue;
+            }
+            const float prev_max = float(running_max[q]);
+            const float new_max = (tile_max > prev_max) ? tile_max : prev_max;
+            const float rescale = (prev_max <= -1e20f) ? 0.0f : esimd::exp(prev_max - new_max);
+            esimd_simd<float, 16> diff = sc - new_max;
+            diff = esimd::max<float>(diff, -88.0f);
+            esimd_simd<float, 16> pf = esimd::exp(diff);
+            if (need_mask) {
+                pf.merge(0.0f, invalid_mask);
+            }
+            running_sum[q] = float(running_sum[q]) * rescale + esimd::reduce<float>(pf, std::plus<>{});
+            running_max[q] = new_max;
+            P_a.template select<16, 1>(q * 16) = esimd::convert<bf16>(pf);
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                O_acc[nt].template select<8, 1>(q * 8) *= rescale;
+            }
+        }
+
+        // Phase 3: P * V from SLM via 8 x XMX dpas<8, 8, float>
+        esimd_simd<bf16, 128> B_v[8];
+#pragma unroll
+        for (int kp = 0; kp < 8; ++kp) {
+            const uint32_t ve_off = v_slm_base + static_cast<uint32_t>(((kp * 2 + 0) * 2 + d_half) * 128);
+            const uint32_t vo_off = v_slm_base + static_cast<uint32_t>(((kp * 2 + 1) * 2 + d_half) * 128);
+            esimd_simd<bf16, 64> ve = esimd::slm_block_load<bf16, 64>(ve_off);
+            esimd_simd<bf16, 64> vo = esimd::slm_block_load<bf16, 64>(vo_off);
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                B_v[nt].template select<8, 2>(kp * 16 + 0) = ve.template select<8, 1>(nt * 8);
+                B_v[nt].template select<8, 2>(kp * 16 + 1) = vo.template select<8, 1>(nt * 8);
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            O_acc[nt] = esimd::xmx::dpas<8, 8, float>(O_acc[nt], B_v[nt], P_a);
+        }
+
+        parity ^= 1;
+    }
+
+    // Write partial outputs
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int rq = int(row_q[q]);
+        if (rq >= 0) {
+            const int hq = int(h_q[q]);
+            const size_t slot =
+                (static_cast<size_t>(rq) * num_heads + hq) * num_splits + split_id;
+            const float rsum = float(running_sum[q]);
+            if (d_half == 0) {
+                part_m[slot] = (rsum > 0.0f) ? float(running_max[q]) : -1e30f;
+                part_l[slot] = rsum;
+            }
+            if (rsum > 0.0f) {
+                esimd_simd<float, 64> out_f;
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                    out_f.template select<8, 1>(nt * 8) = O_acc[nt].template select<8, 1>(q * 8);
+                }
+                esimd::block_store<float, 64>(part_o + slot * kD + d_base, out_f);
+            }
+        }
+    }
+}
+
+template <int QGroups>
+struct EsimdSdpaSplitKPass1FullKernel {
+    static constexpr int kWg = 2 * QGroups;
+    const bf16* Q;
+    const bf16* K;
+    const bf16* V;
+    float* part_o;
+    float* part_m;
+    float* part_l;
+    const int32_t* d_start_pos;
+    int start_pos_imm;
+    int num_heads;
+    int num_kv_heads;
+    int seq_len_q;
+    int kv_stride;
+    int num_splits;
+    float scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        sdpa_splitk_pass1_impl<false, QGroups>(
+            it, Q, K, V, part_o, part_m, part_l, d_start_pos, start_pos_imm,
+            num_heads, num_kv_heads, seq_len_q, kv_stride, num_splits, 0, scale);
+    }
+};
+
+template <int QGroups>
+struct EsimdSdpaSplitKPass1SwKernel {
+    static constexpr int kWg = 2 * QGroups;
+    const bf16* Q;
+    const bf16* K;
+    const bf16* V;
+    float* part_o;
+    float* part_m;
+    float* part_l;
+    const int32_t* d_start_pos;
+    int start_pos_imm;
+    int num_heads;
+    int num_kv_heads;
+    int seq_len_q;
+    int kv_stride;
+    int num_splits;
+    int sliding_window;
+    float scale;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        sdpa_splitk_pass1_impl<true, QGroups>(
+            it, Q, K, V, part_o, part_m, part_l, d_start_pos, start_pos_imm,
+            num_heads, num_kv_heads, seq_len_q, kv_stride, num_splits, sliding_window, scale);
+    }
+};
+
+template <bool HasGate>
+SYCL_ESIMD_FUNCTION inline void sdpa_splitk_reduce_impl(
+    sycl::nd_item<1> it,
+    const float* part_o,
+    const float* part_m,
+    const float* part_l,
+    const bf16* gate,
+    bf16* O,
+    int total_qh,
+    int num_splits) {
+    const int qh = static_cast<int>(it.get_group(0)) * 16 + static_cast<int>(it.get_local_linear_id());
+    if (qh >= total_qh) return;
+    const size_t base = static_cast<size_t>(qh) * num_splits;
+
+    float m_glob = -1e30f;
+    for (int s = 0; s < num_splits; ++s) {
+        const float ls = part_l[base + s];
+        const float ms = part_m[base + s];
+        if (ls > 0.0f && ms > m_glob) m_glob = ms;
+    }
+
+    float l_glob = 0.0f;
+    esimd_simd<float, 64> acc_lo(0.0f);
+    esimd_simd<float, 64> acc_hi(0.0f);
+    for (int s = 0; s < num_splits; ++s) {
+        const float ls = part_l[base + s];
+        if (ls > 0.0f) {
+            const float w = esimd::exp(part_m[base + s] - m_glob);
+            l_glob += ls * w;
+            const size_t o_off = (base + s) * 128u;
+            acc_lo += esimd::block_load<float, 64>(part_o + o_off) * w;
+            acc_hi += esimd::block_load<float, 64>(part_o + o_off + 64u) * w;
+        }
+    }
+
+    const float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+    acc_lo *= inv_l;
+    acc_hi *= inv_l;
+    const size_t out_off = static_cast<size_t>(qh) * 128u;
+    if constexpr (HasGate) {
+        esimd_simd<float, 64> g_lo = esimd::convert<float>(esimd::block_load<bf16, 64>(gate + out_off));
+        esimd_simd<float, 64> g_hi = esimd::convert<float>(esimd::block_load<bf16, 64>(gate + out_off + 64u));
+        acc_lo *= 1.0f / (1.0f + esimd::exp(-g_lo));
+        acc_hi *= 1.0f / (1.0f + esimd::exp(-g_hi));
+    }
+    esimd::block_store<bf16, 64>(O + out_off, esimd::convert<bf16>(acc_lo));
+    esimd::block_store<bf16, 64>(O + out_off + 64u, esimd::convert<bf16>(acc_hi));
+}
+
+struct EsimdSdpaSplitKReduceKernel {
+    static constexpr int kWg = 16;
+    const float* part_o;
+    const float* part_m;
+    const float* part_l;
+    bf16* O;
+    int total_qh;
+    int num_splits;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        sdpa_splitk_reduce_impl<false>(it, part_o, part_m, part_l, nullptr, O, total_qh, num_splits);
+    }
+};
+
+struct EsimdSdpaSplitKReduceGatedKernel {
+    static constexpr int kWg = 16;
+    const float* part_o;
+    const float* part_m;
+    const float* part_l;
+    const bf16* gate;
+    bf16* O;
+    int total_qh;
+    int num_splits;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        sdpa_splitk_reduce_impl<true>(it, part_o, part_m, part_l, gate, O, total_qh, num_splits);
+    }
+};
+
+inline size_t sdpa_align_up(size_t v, size_t a) noexcept {
+    return (v + a - 1) & ~(a - 1);
+}
+
+inline int select_splitk_qgroups(int num_heads, int num_kv_heads, int seq_len_q) noexcept {
+    const int m_total = seq_len_q * (num_heads / num_kv_heads);
+    if (m_total <= 16) return 2;
+    if (m_total <= 64) return 8;
+    return 16;
+}
+
+inline void splitk_scratch_ptrs(void* base_ptr, int num_heads, int seq_len_q, int num_splits,
+                                float*& part_o, float*& part_m, float*& part_l) noexcept {
+    const size_t total_slots = static_cast<size_t>(seq_len_q) * num_heads * num_splits;
+    const size_t o_bytes = sdpa_align_up(total_slots * 128u * sizeof(float), 256);
+    const size_t m_bytes = sdpa_align_up(total_slots * sizeof(float), 256);
+    uint8_t* p = static_cast<uint8_t*>(base_ptr);
+    part_o = reinterpret_cast<float*>(p);
+    part_m = reinterpret_cast<float*>(p + o_bytes);
+    part_l = reinterpret_cast<float*>(p + o_bytes + m_bytes);
+}
+
+void validate_sdpa_gqa_splitk(const TensorView& Q, const TensorView& K,
+                              const TensorView& V, const TensorView& Out,
+                              int num_heads, int num_kv_heads,
+                              int seq_len_q, int kv_stride,
+                              int sliding_window, const TensorView* gate) {
+    if (!Q.valid() || !K.valid() || !V.valid() || !Out.valid() ||
+        Q.dtype != DType::BF16 || K.dtype != DType::BF16 ||
+        V.dtype != DType::BF16 || Out.dtype != DType::BF16) {
+        throw AurexException("sdpa_gqa_splitk_bf16 requires valid BF16 Q, K, V, Out");
+    }
+    if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        seq_len_q <= 0 || kv_stride <= 0) {
+        throw AurexException("sdpa_gqa_splitk_bf16 invalid head/seq/stride configuration");
+    }
+    const int head_dim = static_cast<int>(Q.shape[1] / num_heads);
+    const int gqa_group = num_heads / num_kv_heads;
+    if (head_dim != 128 || (gqa_group % 4) != 0) {
+        throw AurexException("sdpa_gqa_splitk_bf16 requires head_dim == 128 and gqa % 4 == 0");
+    }
+    if (((reinterpret_cast<uintptr_t>(K.data) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(V.data) & 63u) != 0)) {
+        throw AurexException("sdpa_gqa_splitk_bf16 requires 64B-aligned K and V");
+    }
+    if (sliding_window < 0 || (sliding_window > 0 && kv_stride < sliding_window)) {
+        throw AurexException("sdpa_gqa_splitk_bf16 invalid sliding_window / kv_stride");
+    }
+    if (gate && gate->valid() && (gate->dtype != DType::BF16 || gate->numel() != Q.numel())) {
+        throw AurexException("sdpa_gqa_splitk_bf16 gate must be BF16 matching Q numel");
+    }
+}
+
+template <int QGroups>
+void append_splitk_pass1_full_l0(Context& ctx, ze_command_list_handle_t cl,
+                                 const bf16* Q, const bf16* K, const bf16* V,
+                                 float* part_o, float* part_m, float* part_l,
+                                 const int32_t* d_start_pos, int start_pos_imm,
+                                 int num_heads, int num_kv_heads, int seq_len_q,
+                                 int kv_stride, int num_splits, float scale,
+                                 uint32_t num_wgs) {
+    using KT = EsimdSdpaSplitKPass1FullKernel<QGroups>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(KT::kWg), sycl::range<1>(KT::kWg)),
+            KT{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+               nullptr, 0, 0, 0, 0, 0, 0, 0.0f});
+    }
+    const std::string key = "esimd_sdpa_splitk_p1_full_qg" + std::to_string(QGroups);
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 14).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(Q), &Q), "sk_p1f arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(K), &K), "sk_p1f arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(V), &V), "sk_p1f arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(part_o), &part_o), "sk_p1f arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(part_m), &part_m), "sk_p1f arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(part_l), &part_l), "sk_p1f arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_start_pos), &d_start_pos), "sk_p1f arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(start_pos_imm), &start_pos_imm), "sk_p1f arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads), &num_heads), "sk_p1f arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_kv_heads), &num_kv_heads), "sk_p1f arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(seq_len_q), &seq_len_q), "sk_p1f arg10");
+    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(kv_stride), &kv_stride), "sk_p1f arg11");
+    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_splits), &num_splits), "sk_p1f arg12");
+    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(scale), &scale), "sk_p1f arg13");
+    ze_check(zeKernelSetGroupSize(zk, KT::kWg, 1, 1), "setGroupSize(sk_p1f)");
+    ze_group_count_t d{num_wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(sk_p1f)");
+}
+
+template <int QGroups>
+void append_splitk_pass1_sw_l0(Context& ctx, ze_command_list_handle_t cl,
+                               const bf16* Q, const bf16* K, const bf16* V,
+                               float* part_o, float* part_m, float* part_l,
+                               const int32_t* d_start_pos, int start_pos_imm,
+                               int num_heads, int num_kv_heads, int seq_len_q,
+                               int kv_stride, int num_splits, int sliding_window,
+                               float scale, uint32_t num_wgs) {
+    using KT = EsimdSdpaSplitKPass1SwKernel<QGroups>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(KT::kWg), sycl::range<1>(KT::kWg)),
+            KT{nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+               nullptr, 0, 0, 0, 0, 0, 0, 0, 0.0f});
+    }
+    const std::string key = "esimd_sdpa_splitk_p1_sw_qg" + std::to_string(QGroups);
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 15).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(Q), &Q), "sk_p1s arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(K), &K), "sk_p1s arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(V), &V), "sk_p1s arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(part_o), &part_o), "sk_p1s arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(part_m), &part_m), "sk_p1s arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(part_l), &part_l), "sk_p1s arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_start_pos), &d_start_pos), "sk_p1s arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(start_pos_imm), &start_pos_imm), "sk_p1s arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads), &num_heads), "sk_p1s arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_kv_heads), &num_kv_heads), "sk_p1s arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(seq_len_q), &seq_len_q), "sk_p1s arg10");
+    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(kv_stride), &kv_stride), "sk_p1s arg11");
+    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_splits), &num_splits), "sk_p1s arg12");
+    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(sliding_window), &sliding_window), "sk_p1s arg13");
+    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(scale), &scale), "sk_p1s arg14");
+    ze_check(zeKernelSetGroupSize(zk, KT::kWg, 1, 1), "setGroupSize(sk_p1s)");
+    ze_group_count_t d{num_wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(sk_p1s)");
+}
+
 // --- bf16 Decode SDPA (Q=1, SDPA_ORDER=1 round-robin K/V scan near 403 GB/s DRAM roof) ---
 // Ported from Arc-ISA-Research/bench/bf16_sdpa.cpp with:
 //   - group_local_memory_for_overwrite (ZERO local_accessor hidden L0 ABI args)
@@ -1329,7 +1905,205 @@ void sdpa_prefill_bshd_bf16(Context& ctx, const TensorView& Q,
     }
 }
 
+void sdpa_gqa_splitk_bf16(Context& ctx, const TensorView& Q,
+                          const TensorView& K_cache, const TensorView& V_cache,
+                          const TensorView& Out,
+                          int num_heads, int num_kv_heads,
+                          int seq_len_q, int start_pos, int kv_stride,
+                          float scale, int sliding_window,
+                          const TensorView* gate) {
+    validate_sdpa_gqa_splitk(Q, K_cache, V_cache, Out, num_heads, num_kv_heads,
+                             seq_len_q, kv_stride, sliding_window, gate);
+    const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
+    const bool has_gate = (gate != nullptr && gate->valid());
+    const int num_splits = detail::sdpa_gqa_splitk_num_splits(seq_len_q, sliding_window);
+    const int qgroups = select_splitk_qgroups(num_heads, num_kv_heads, seq_len_q);
+    const int heads_per_kv = num_heads / num_kv_heads;
+    const int m_total = seq_len_q * heads_per_kv;
+    const int num_m_blocks = (m_total + qgroups * 8 - 1) / (qgroups * 8);
+    const size_t num_wgs = static_cast<size_t>(num_kv_heads) * num_splits * num_m_blocks;
+
+    const size_t scratch_bytes = detail::sdpa_gqa_splitk_scratch_bytes(num_heads, seq_len_q, num_splits);
+    void* scratch = ctx.scratch_buffer(scratch_bytes);
+    float* part_o = nullptr;
+    float* part_m = nullptr;
+    float* part_l = nullptr;
+    splitk_scratch_ptrs(scratch, num_heads, seq_len_q, num_splits, part_o, part_m, part_l);
+
+    auto launch_p1_full = [&]<int QG>() {
+        using KT = EsimdSdpaSplitKPass1FullKernel<QG>;
+        const std::string key = "esimd_sdpa_splitk_p1_full_qg" + std::to_string(QG);
+        (void)ctx.kernel_registry().get_or_load<KT>(ctx, key, 14);
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_wgs * KT::kWg), sycl::range<1>(KT::kWg)),
+            KT{Q.ptr<bf16>(), K_cache.ptr<bf16>(), V_cache.ptr<bf16>(),
+               part_o, part_m, part_l, nullptr, start_pos,
+               num_heads, num_kv_heads, seq_len_q, kv_stride, num_splits, sc});
+    };
+    auto launch_p1_sw = [&]<int QG>() {
+        using KT = EsimdSdpaSplitKPass1SwKernel<QG>;
+        const std::string key = "esimd_sdpa_splitk_p1_sw_qg" + std::to_string(QG);
+        (void)ctx.kernel_registry().get_or_load<KT>(ctx, key, 15);
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_wgs * KT::kWg), sycl::range<1>(KT::kWg)),
+            KT{Q.ptr<bf16>(), K_cache.ptr<bf16>(), V_cache.ptr<bf16>(),
+               part_o, part_m, part_l, nullptr, start_pos,
+               num_heads, num_kv_heads, seq_len_q, kv_stride, num_splits, sliding_window, sc});
+    };
+
+    if (sliding_window > 0) {
+        if (qgroups == 2) launch_p1_sw.template operator()<2>();
+        else if (qgroups == 8) launch_p1_sw.template operator()<8>();
+        else launch_p1_sw.template operator()<16>();
+    } else {
+        if (qgroups == 2) launch_p1_full.template operator()<2>();
+        else if (qgroups == 8) launch_p1_full.template operator()<8>();
+        else launch_p1_full.template operator()<16>();
+    }
+
+    const int total_qh = seq_len_q * num_heads;
+    const size_t red_wgs = static_cast<size_t>((total_qh + 15) / 16);
+    if (has_gate) {
+        using RK = EsimdSdpaSplitKReduceGatedKernel;
+        (void)ctx.kernel_registry().get_or_load<RK>(ctx, "esimd_sdpa_splitk_p2_gated", 7);
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(red_wgs * RK::kWg), sycl::range<1>(RK::kWg)),
+            RK{part_o, part_m, part_l, gate->ptr<bf16>(), Out.ptr<bf16>(), total_qh, num_splits});
+    } else {
+        using RK = EsimdSdpaSplitKReduceKernel;
+        (void)ctx.kernel_registry().get_or_load<RK>(ctx, "esimd_sdpa_splitk_p2", 6);
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(red_wgs * RK::kWg), sycl::range<1>(RK::kWg)),
+            RK{part_o, part_m, part_l, Out.ptr<bf16>(), total_qh, num_splits});
+    }
+}
+
 namespace detail {
+
+int sdpa_gqa_splitk_num_splits(int seq_len_q, int sliding_window) {
+    if (sliding_window > 0) {
+        return (seq_len_q <= 4) ? 16 : 8;
+    }
+    if (seq_len_q <= 1) return 64;
+    if (seq_len_q <= 4) return 32;
+    return 16;
+}
+
+size_t sdpa_gqa_splitk_scratch_bytes(int num_heads, int seq_len_q, int num_splits) {
+    const size_t total_slots = static_cast<size_t>(seq_len_q) * num_heads * num_splits;
+    const size_t o_bytes = sdpa_align_up(total_slots * 128u * sizeof(float), 256);
+    const size_t m_bytes = sdpa_align_up(total_slots * sizeof(float), 256);
+    const size_t l_bytes = sdpa_align_up(total_slots * sizeof(float), 256);
+    return o_bytes + m_bytes + l_bytes;
+}
+
+std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& Q, const TensorView& K_cache, const TensorView& V_cache,
+    const TensorView& Out, const int32_t* d_start_pos,
+    int num_heads, int num_kv_heads, int seq_len_q, int kv_stride,
+    float scale, int sliding_window,
+    const TensorView* gate,
+    void* scratch_ptr) {
+    validate_sdpa_gqa_splitk(Q, K_cache, V_cache, Out, num_heads, num_kv_heads,
+                             seq_len_q, kv_stride, sliding_window, gate);
+    const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
+    const bool has_gate = (gate != nullptr && gate->valid());
+    const int num_splits = sdpa_gqa_splitk_num_splits(seq_len_q, sliding_window);
+    const int qgroups = select_splitk_qgroups(num_heads, num_kv_heads, seq_len_q);
+    const int heads_per_kv = num_heads / num_kv_heads;
+    const int m_total = seq_len_q * heads_per_kv;
+    const int num_m_blocks = (m_total + qgroups * 8 - 1) / (qgroups * 8);
+    const uint32_t num_wgs = static_cast<uint32_t>(num_kv_heads * num_splits * num_m_blocks);
+
+    const size_t scratch_bytes = sdpa_gqa_splitk_scratch_bytes(num_heads, seq_len_q, num_splits);
+    void* scratch = scratch_ptr ? scratch_ptr : ctx.scratch_buffer(scratch_bytes);
+    float* part_o = nullptr;
+    float* part_m = nullptr;
+    float* part_l = nullptr;
+    splitk_scratch_ptrs(scratch, num_heads, seq_len_q, num_splits, part_o, part_m, part_l);
+
+    const bf16* qp = Q.ptr<bf16>();
+    const bf16* kp = K_cache.ptr<bf16>();
+    const bf16* vp = V_cache.ptr<bf16>();
+    bf16* op = Out.ptr<bf16>();
+
+    if (sliding_window > 0) {
+        if (qgroups == 2) {
+            append_splitk_pass1_sw_l0<2>(ctx, cmd_list, qp, kp, vp, part_o, part_m, part_l,
+                                         d_start_pos, 0, num_heads, num_kv_heads, seq_len_q,
+                                         kv_stride, num_splits, sliding_window, sc, num_wgs);
+        } else if (qgroups == 8) {
+            append_splitk_pass1_sw_l0<8>(ctx, cmd_list, qp, kp, vp, part_o, part_m, part_l,
+                                         d_start_pos, 0, num_heads, num_kv_heads, seq_len_q,
+                                         kv_stride, num_splits, sliding_window, sc, num_wgs);
+        } else {
+            append_splitk_pass1_sw_l0<16>(ctx, cmd_list, qp, kp, vp, part_o, part_m, part_l,
+                                          d_start_pos, 0, num_heads, num_kv_heads, seq_len_q,
+                                          kv_stride, num_splits, sliding_window, sc, num_wgs);
+        }
+    } else {
+        if (qgroups == 2) {
+            append_splitk_pass1_full_l0<2>(ctx, cmd_list, qp, kp, vp, part_o, part_m, part_l,
+                                           d_start_pos, 0, num_heads, num_kv_heads, seq_len_q,
+                                           kv_stride, num_splits, sc, num_wgs);
+        } else if (qgroups == 8) {
+            append_splitk_pass1_full_l0<8>(ctx, cmd_list, qp, kp, vp, part_o, part_m, part_l,
+                                           d_start_pos, 0, num_heads, num_kv_heads, seq_len_q,
+                                           kv_stride, num_splits, sc, num_wgs);
+        } else {
+            append_splitk_pass1_full_l0<16>(ctx, cmd_list, qp, kp, vp, part_o, part_m, part_l,
+                                            d_start_pos, 0, num_heads, num_kv_heads, seq_len_q,
+                                            kv_stride, num_splits, sc, num_wgs);
+        }
+    }
+
+    ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(sdpa_splitk)");
+
+    const int total_qh = seq_len_q * num_heads;
+    const uint32_t red_wgs = static_cast<uint32_t>((total_qh + 15) / 16);
+    if (has_gate) {
+        using RK = EsimdSdpaSplitKReduceGatedKernel;
+        if (false) {
+            ctx.sycl_queue().parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(RK::kWg), sycl::range<1>(RK::kWg)),
+                RK{nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0});
+        }
+        const bf16* gp = gate->ptr<bf16>();
+        ze_kernel_handle_t zk =
+            ctx.kernel_registry().get_or_load<RK>(ctx, "esimd_sdpa_splitk_p2_gated", 7).ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(part_o), &part_o), "sk_p2g arg0");
+        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(part_m), &part_m), "sk_p2g arg1");
+        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(part_l), &part_l), "sk_p2g arg2");
+        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(gp), &gp), "sk_p2g arg3");
+        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(op), &op), "sk_p2g arg4");
+        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(total_qh), &total_qh), "sk_p2g arg5");
+        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(num_splits), &num_splits), "sk_p2g arg6");
+        ze_check(zeKernelSetGroupSize(zk, RK::kWg, 1, 1), "setGroupSize(sk_p2g)");
+        ze_group_count_t d{red_wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(sk_p2g)");
+    } else {
+        using RK = EsimdSdpaSplitKReduceKernel;
+        if (false) {
+            ctx.sycl_queue().parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(RK::kWg), sycl::range<1>(RK::kWg)),
+                RK{nullptr, nullptr, nullptr, nullptr, 0, 0});
+        }
+        ze_kernel_handle_t zk =
+            ctx.kernel_registry().get_or_load<RK>(ctx, "esimd_sdpa_splitk_p2", 6).ze_kernel;
+        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(part_o), &part_o), "sk_p2 arg0");
+        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(part_m), &part_m), "sk_p2 arg1");
+        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(part_l), &part_l), "sk_p2 arg2");
+        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sk_p2 arg3");
+        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(total_qh), &total_qh), "sk_p2 arg4");
+        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_splits), &num_splits), "sk_p2 arg5");
+        ze_check(zeKernelSetGroupSize(zk, RK::kWg, 1, 1), "setGroupSize(sk_p2)");
+        ze_group_count_t d{red_wgs, 1, 1};
+        ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(sk_p2)");
+    }
+    return std::string(sliding_window > 0 ? "esimd_sdpa_splitk_sw_qg" : "esimd_sdpa_splitk_full_qg") +
+           std::to_string(qgroups);
+}
 
 std::string append_sdpa_decode_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                        const TensorView& Q,

@@ -264,6 +264,200 @@ void test_a2_sdpa_prefill(Context& ctx) {
     std::printf("  [PASS] Test A2 (Prefill Causal & Bidi + GQA D=64/128/256 + ESIMD D128 sw/gate: 0 errors)\n");
 }
 
+// --- Test A2b: ESIMD XMX Split-K GQA FlashDecoding (Eager + L0 d_start_pos + Microbench) ---
+void test_a2b_sdpa_gqa_splitk(Context& ctx) {
+    std::printf("[Test A2b] ESIMD XMX Split-K GQA FlashDecoding (Eager + L0 ctrl + 16K bench)...\n");
+    constexpr int D = 128;
+    struct Case {
+        int seq_q, Hq, Hkv, start_pos, kv_stride, sw;
+        bool has_gate;
+        const char* name;
+    };
+    const Case cases[] = {
+        {1,  32, 2,    5,  128,    0, false, "seq1_sp5_full_nogate"},
+        {1,  32, 2, 2047, 2064,    0,  true, "seq1_sp2047_full_gate"},
+        {4,  32, 2, 4096, 4128,    0,  true, "seq4_sp4096_full_gate"},
+        {8,  32, 2,  600,  288,  256,  true, "seq8_sp600_sw256_gate"},
+        {12, 32, 2, 1024, 1056,    0,  true, "seq12_sp1024_full_gate"},
+        {16, 32, 2, 2040, 2080, 2048,  true, "seq16_sp2040_sw2048_gate"},
+    };
+
+    auto verify_cpu = [&](const std::vector<bf16>& hQ, const std::vector<bf16>& hK,
+                          const std::vector<bf16>& hV, const std::vector<bf16>& hG,
+                          const std::vector<bf16>& hO,
+                          int seq_q, int Hq, int Hkv, int start_pos, int kv_stride,
+                          int sw, bool has_gate, double& max_err_out) -> int {
+        const int gqa = Hq / Hkv;
+        const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+        int errs = 0;
+        double max_err = 0.0;
+        for (int q = 0; q < seq_q; ++q) {
+            const int q_abs = start_pos + q;
+            const int t_begin = (sw > 0) ? std::max(0, q_abs - sw + 1) : 0;
+            const int t_end = q_abs + 1;
+            const int n_tok = t_end - t_begin;
+            for (int h = 0; h < Hq; ++h) {
+                const int kvh = h / gqa;
+                std::vector<double> sc(static_cast<size_t>(n_tok));
+                double mx = -1e30;
+                for (int i = 0; i < n_tok; ++i) {
+                    const int slot = (sw > 0) ? ((t_begin + i) % kv_stride) : (t_begin + i);
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(static_cast<float>(hQ[(q * Hq + h) * D + d])) *
+                               static_cast<double>(static_cast<float>(hK[(kvh * kv_stride + slot) * D + d]));
+                    }
+                    sc[static_cast<size_t>(i)] = dot * scale;
+                    mx = std::max(mx, sc[static_cast<size_t>(i)]);
+                }
+                double denom = 0.0;
+                for (auto& x : sc) { x = std::exp(x - mx); denom += x; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int i = 0; i < n_tok; ++i) {
+                        const int slot = (sw > 0) ? ((t_begin + i) % kv_stride) : (t_begin + i);
+                        acc += (sc[static_cast<size_t>(i)] / denom) *
+                               static_cast<double>(static_cast<float>(hV[(kvh * kv_stride + slot) * D + d]));
+                    }
+                    float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                    if (has_gate) {
+                        const float gv = static_cast<float>(hG[(q * Hq + h) * D + d]);
+                        const float sig = 1.0f / (1.0f + std::exp(-gv));
+                        ref = static_cast<float>(bf16(ref * sig));
+                    }
+                    const float got = static_cast<float>(hO[(q * Hq + h) * D + d]);
+                    const double err = std::abs(got - ref);
+                    max_err = std::max(max_err, err);
+                    if (!(err <= 3e-2 + 3e-2 * std::abs(ref)) || std::isnan(got) || std::isinf(got)) ++errs;
+                }
+            }
+        }
+        max_err_out = max_err;
+        return errs;
+    };
+
+    DeviceArena arena(ctx, 64 * 1024 * 1024);
+    for (int ci = 0; ci < static_cast<int>(sizeof(cases) / sizeof(cases[0])); ++ci) {
+        const auto& c = cases[ci];
+        arena.reset();
+        std::vector<bf16> hQ(static_cast<size_t>(c.seq_q) * c.Hq * D);
+        std::vector<bf16> hG(c.has_gate ? hQ.size() : 0);
+        std::vector<bf16> hK(static_cast<size_t>(c.Hkv) * c.kv_stride * D);
+        std::vector<bf16> hV(hK.size());
+        std::vector<bf16> hO(hQ.size());
+        fill_bf16(hQ, 910 + ci * 7);
+        fill_bf16(hK, 911 + ci * 7);
+        fill_bf16(hV, 912 + ci * 7);
+        if (c.has_gate) fill_bf16(hG, 913 + ci * 7);
+
+        auto dQ = TensorView::make_2d(arena.allocate(hQ.size() * 2, 256), c.seq_q, c.Hq * D, DType::BF16);
+        auto dK = TensorView::make_3d(arena.allocate(hK.size() * 2, 256), c.Hkv, c.kv_stride, D, DType::BF16);
+        auto dV = TensorView::make_3d(arena.allocate(hV.size() * 2, 256), c.Hkv, c.kv_stride, D, DType::BF16);
+        auto dO = TensorView::make_2d(arena.allocate(hO.size() * 2, 256), c.seq_q, c.Hq * D, DType::BF16);
+        TensorView dG{};
+        if (c.has_gate) {
+            dG = TensorView::make_2d(arena.allocate(hG.size() * 2, 256), c.seq_q, c.Hq * D, DType::BF16);
+            ctx.copy_sync(dG.data, hG.data(), dG.nbytes());
+        }
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+
+        sdpa_gqa_splitk_bf16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, c.seq_q, c.start_pos, c.kv_stride,
+                             0.0f, c.sw, c.has_gate ? &dG : nullptr);
+        ctx.sync_compute();
+        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+
+        double max_err = 0.0;
+        const int errs = verify_cpu(hQ, hK, hV, hG, hO, c.seq_q, c.Hq, c.Hkv,
+                                    c.start_pos, c.kv_stride, c.sw, c.has_gate, max_err);
+        std::printf("  [Check] %s errs=%d max_err=%.4e\n", c.name, errs, max_err);
+        check_true(errs == 0, (std::string("splitk eager ") + c.name + " 0 errors").c_str());
+    }
+
+    // Native L0 d_start_pos indirect replay test (record once, replay at 3, 300, 2500)
+    {
+        arena.reset();
+        constexpr int seq_q = 4, Hq = 32, Hkv = 2, kv_stride = 3072;
+        std::vector<bf16> hQ(seq_q * Hq * D), hG(hQ.size()), hK(Hkv * kv_stride * D), hV(hK.size()), hO(hQ.size());
+        fill_bf16(hQ, 1201); fill_bf16(hG, 1202); fill_bf16(hK, 1203); fill_bf16(hV, 1204);
+        auto dQ = TensorView::make_2d(arena.allocate(hQ.size() * 2, 256), seq_q, Hq * D, DType::BF16);
+        auto dG = TensorView::make_2d(arena.allocate(hG.size() * 2, 256), seq_q, Hq * D, DType::BF16);
+        auto dK = TensorView::make_3d(arena.allocate(hK.size() * 2, 256), Hkv, kv_stride, D, DType::BF16);
+        auto dV = TensorView::make_3d(arena.allocate(hV.size() * 2, 256), Hkv, kv_stride, D, DType::BF16);
+        auto dO = TensorView::make_2d(arena.allocate(hO.size() * 2, 256), seq_q, Hq * D, DType::BF16);
+        const int num_splits = detail::sdpa_gqa_splitk_num_splits(seq_q, 0);
+        const size_t scratch_bytes = detail::sdpa_gqa_splitk_scratch_bytes(Hq, seq_q, num_splits);
+        void* dScratch = arena.allocate(scratch_bytes, 256);
+        int32_t* d_pos = static_cast<int32_t*>(arena.allocate(sizeof(int32_t), 256));
+
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dG.data, hG.data(), dG.nbytes());
+        ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+
+        DeviceArena work(ctx, 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tQ = gb.bind_external(dQ);
+        auto tK = gb.bind_external(dK);
+        auto tV = gb.bind_external(dV);
+        auto tG = gb.bind_external(dG);
+        auto tO = gb.bind_external(dO);
+        gb.custom_l0_node({tQ, tK, tV, tG}, {tO},
+                          [&](ze_command_list_handle_t cl, const std::vector<void*>&, const std::vector<void*>&) {
+                              (void)detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(
+                                  ctx, cl, dQ, dK, dV, dO, d_pos, Hq, Hkv, seq_q, kv_stride,
+                                  0.0f, 0, &dG, dScratch);
+                          },
+                          "sdpa_splitk_ctrl");
+        ExecutableGraph g = gb.compile(true);
+        for (int sp : {3, 300, 2500}) {
+            ctx.copy_sync(d_pos, &sp, sizeof(int32_t));
+            g.replay(true);
+            ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+            double max_err = 0.0;
+            const int errs = verify_cpu(hQ, hK, hV, hG, hO, seq_q, Hq, Hkv, sp, kv_stride, 0, true, max_err);
+            std::printf("  [Check] l0_ctrl_sp%d errs=%d max_err=%.4e\n", sp, errs, max_err);
+            check_true(errs == 0, "splitk L0 d_start_pos replay 0 errors");
+        }
+    }
+
+    // 16K single-layer microbench (seq=4, Hq=32, Hkv=2, start_pos=16384, kv_stride=16400)
+    {
+        arena.reset();
+        constexpr int seq_q = 4, Hq = 32, Hkv = 2, start_pos = 16384, kv_stride = 16400;
+        std::vector<bf16> hQ(seq_q * Hq * D, bf16(0.05f));
+        std::vector<bf16> hG(hQ.size(), bf16(0.25f));
+        std::vector<bf16> hK(static_cast<size_t>(Hkv) * kv_stride * D, bf16(0.02f));
+        std::vector<bf16> hV(hK.size(), bf16(0.03f));
+        auto dQ = TensorView::make_2d(arena.allocate(hQ.size() * 2, 256), seq_q, Hq * D, DType::BF16);
+        auto dG = TensorView::make_2d(arena.allocate(hG.size() * 2, 256), seq_q, Hq * D, DType::BF16);
+        auto dK = TensorView::make_3d(arena.allocate(hK.size() * 2, 256), Hkv, kv_stride, D, DType::BF16);
+        auto dV = TensorView::make_3d(arena.allocate(hV.size() * 2, 256), Hkv, kv_stride, D, DType::BF16);
+        auto dO = TensorView::make_2d(arena.allocate(hQ.size() * 2, 256), seq_q, Hq * D, DType::BF16);
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dG.data, hG.data(), dG.nbytes());
+        ctx.copy_sync(dK.data, hK.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hV.data(), dV.nbytes());
+        for (int w = 0; w < 5; ++w) {
+            sdpa_gqa_splitk_bf16(ctx, dQ, dK, dV, dO, Hq, Hkv, seq_q, start_pos, kv_stride, 0.0f, 0, &dG);
+        }
+        ctx.sync_compute();
+        const int iters = 20;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            sdpa_gqa_splitk_bf16(ctx, dQ, dK, dV, dO, Hq, Hkv, seq_q, start_pos, kv_stride, 0.0f, 0, &dG);
+        }
+        ctx.sync_compute();
+        const auto t1 = std::chrono::steady_clock::now();
+        const double avg_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+        const double kv_mb = static_cast<double>(2ULL * Hkv * (start_pos + seq_q) * D * 2ULL) / (1024.0 * 1024.0);
+        std::printf("  [Bench] seq=4 pos=16384 (%.2f MB KV): %.4f ms/layer (%.1f GB/s eff)\n",
+                    kv_mb, avg_ms, (kv_mb / 1024.0) / (avg_ms * 1e-3));
+    }
+    std::printf("  [PASS] Test A2b (ESIMD XMX Split-K GQA FlashDecoding: 0 errors)\n");
+}
+
 // --- Test A3: bf16 RMSNorm / FusedAddRMSNorm / RoPE / GEMV ---
 void test_a3_bf16_domain1(Context& ctx) {
     std::printf("[Test A3] bf16 RMSNorm, FusedAddRMSNorm, RoPE (full + partial), GEMV (rows=1,2,4 + odd)...\n");
@@ -2684,6 +2878,7 @@ int main() {
                     info.name.c_str(), info.num_eus, info.compute_ordinal, info.copy_ordinal);
         test_a1_sdpa_decode(ctx);
         test_a2_sdpa_prefill(ctx);
+        test_a2b_sdpa_gqa_splitk(ctx);
         test_a3_bf16_domain1(ctx);
         test_a4_int4_nf4(ctx);
         test_b1_swiglu_gemm(ctx);

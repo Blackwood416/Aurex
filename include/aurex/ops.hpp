@@ -4,7 +4,10 @@
 #include "aurex/memory.hpp"
 #include "aurex/types.hpp"
 
+#include <level_zero/ze_api.h>
+
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace aurex {
@@ -99,6 +102,19 @@ void sdpa_prefill_bshd_bf16(Context& ctx, const TensorView& Q,
                             bool causal = false, int start_pos = 0,
                             float scale = 0.0f,
                             const TensorView* mask = nullptr);
+
+// Split-K ESIMD XMX dpas<8,8> GQA SDPA for head_dim == 128, gqa % 4 == 0
+// (optimized for decode / speculative verify seq_len_q in 1..16).
+// Q, gate, Out: [seq_len_q, num_heads * 128] BF16
+// K_cache, V_cache: [num_kv_heads, kv_stride, 128] BF16 (64B-aligned)
+void sdpa_gqa_splitk_bf16(Context& ctx, const TensorView& Q,
+                          const TensorView& K_cache, const TensorView& V_cache,
+                          const TensorView& Out,
+                          int num_heads, int num_kv_heads,
+                          int seq_len_q, int start_pos, int kv_stride,
+                          float scale = 0.0f,
+                          int sliding_window = 0,
+                          const TensorView* gate = nullptr);
 
 // bf16 RMSNorm & Fused ResidualAdd + RMSNorm (Aila semantics: f32 reduction, bf16 IO).
 void rmsnorm_bf16(Context& ctx, const TensorView& x, const TensorView& weight,
@@ -264,6 +280,19 @@ void scale_f32(Context& ctx, const TensorView& x, float alpha, float beta,
 // Launches a single-thread TDR-calibrated GPU doorbell echo kernel over UncachedHostBuffer.
 sycl::event launch_doorbell_pingpong(Context& ctx, DoorbellBlock* doorbell,
                                      uint32_t rounds, uint32_t max_spins);
+
+namespace detail {
+int sdpa_gqa_splitk_num_splits(int seq_len_q, int sliding_window);
+size_t sdpa_gqa_splitk_scratch_bytes(int num_heads, int seq_len_q, int num_splits);
+std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& Q, const TensorView& K_cache, const TensorView& V_cache,
+    const TensorView& Out, const int32_t* d_start_pos,
+    int num_heads, int num_kv_heads, int seq_len_q, int kv_stride,
+    float scale = 0.0f, int sliding_window = 0,
+    const TensorView* gate = nullptr,
+    void* scratch_ptr = nullptr);
+} // namespace detail
 
 } // namespace aurex
 
