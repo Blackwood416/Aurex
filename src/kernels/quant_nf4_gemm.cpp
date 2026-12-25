@@ -2796,7 +2796,7 @@ bool append_gemm_int4_16x128_splitk_l0(Context& ctx,
         ((reinterpret_cast<uintptr_t>(yp) & 15u) != 0)) {
         return false;
     }
-    // C1m/C9-4: Single-barrier BK=256 (128B W burst) with optional SplitK=2/4 for narrow-N, large-K shapes.
+    // C1m/C9-4b: Single-barrier BK=256 (128B W burst) with optional SplitK=2/4 for narrow-N, large-K shapes.
     if (((K & 255) == 0) && (K >= 256) && ((reinterpret_cast<uintptr_t>(scales.data) & 15u) == 0)) {
         static const int s_b256_sk = []() {
             const char* v = std::getenv("AILA_I4_16X256_SK");
@@ -2804,10 +2804,16 @@ bool append_gemm_int4_16x128_splitk_l0(Context& ctx,
             const int n = std::atoi(v);
             return (n == 2 || n == 4) ? n : 1;
         }();
+        static const int s_b256_sk_min_k = []() {
+            const char* v = std::getenv("AILA_I4_16X256_SK_MIN_K");
+            if (!v || !*v) return 16384;
+            const int n = std::atoi(v);
+            return (n >= 256) ? n : 16384;
+        }();
         const int grid_n_256 = (N + 127) / 128;
         const size_t need_sk = static_cast<size_t>(s_b256_sk) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
         if (s_b256_sk > 1 && part_scratch && part_scratch_bytes >= need_sk &&
-            grid_n_256 <= 64 && (K >= 4096) && (((M * N) & 7) == 0)) {
+            grid_n_256 <= 64 && (K >= s_b256_sk_min_k) && (((M * N) & 7) == 0)) {
             if (s_b256_sk == 2) {
                 if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 2>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
                 if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 2>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
