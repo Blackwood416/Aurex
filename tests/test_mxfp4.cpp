@@ -607,6 +607,120 @@ void test_l0_appenders(Context& ctx) {
     eq_u16("l0_moe_w1_routed",   d_hr_l0, d_h_ref, 2 * Eh);
     eq_u32("l0_moe_w2_explicit", d_o_l0, d_o_ref, 2 * L);
     eq_u32("l0_moe_w2_routed",   d_or_l0, d_o_ref, 2 * L);
+
+    // Also verify L=768 specialized 4-row W1 path in L0 (explicit + routed).
+    {
+        const int L768 = 768, Eh256 = 256;
+        std::vector<MoeMxfp4SlotDesc> s768(2);
+        for (int e = 0; e < 2; ++e) {
+            std::vector<float> w1(static_cast<size_t>(Eh256) * L768), w2(static_cast<size_t>(L768) * Eh256);
+            for (auto& v : w1) v = dist(rng);
+            for (auto& v : w2) v = dist(rng);
+            std::vector<uint32_t> p1, p2; std::vector<uint8_t> sc1, sc2;
+            quantize_mxfp4_host(w1.data(), Eh256, L768, p1, sc1);
+            quantize_mxfp4_host(w2.data(), L768, Eh256, p2, sc2);
+            auto* dw1 = arena.allocate(p1.size() * 4, 64);
+            auto* ds1 = arena.allocate(sc1.size(), 64);
+            auto* dw2 = arena.allocate(p2.size() * 4, 64);
+            auto* ds2 = arena.allocate(sc2.size(), 64);
+            ctx.copy_sync(dw1, p1.data(), p1.size() * 4);
+            ctx.copy_sync(ds1, sc1.data(), sc1.size());
+            ctx.copy_sync(dw2, p2.data(), p2.size() * 4);
+            ctx.copy_sync(ds2, sc2.data(), sc2.size());
+            s768[e] = {static_cast<const uint32_t*>(dw1), static_cast<const uint8_t*>(ds1),
+                       static_cast<const uint32_t*>(dw2), static_cast<const uint8_t*>(ds2)};
+        }
+        auto* d_s768 = static_cast<MoeMxfp4SlotDesc*>(arena.allocate(2 * sizeof(MoeMxfp4SlotDesc), 64));
+        ctx.copy_sync(d_s768, s768.data(), 2 * sizeof(MoeMxfp4SlotDesc));
+        auto* d_h768_ref = static_cast<bf16*>(arena.allocate(2 * Eh256 * 2, 64));
+        auto* d_h768_l0  = static_cast<bf16*>(arena.allocate(2 * Eh256 * 2, 64));
+        auto* d_hr768_l0 = static_cast<bf16*>(arena.allocate(2 * Eh256 * 2, 64));
+        moe_mxfp4_w1_clamped_relu2_bf16(ctx, d_s768, d_sel, d_tok, static_cast<const bf16*>(d_a), d_h768_ref, 2, L768, Eh256, 16.0f);
+        ctx.sync_compute();
+
+        ze_command_list_handle_t cl768 = nullptr;
+        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl768), "zeCommandListCreate(768)");
+        detail::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl768, d_s768, d_sel, d_tok, static_cast<const bf16*>(d_a), d_h768_l0, 2, L768, Eh256, 16.0f);
+        detail::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, cl768, d_s768, d_map, d_rid, static_cast<const bf16*>(d_a), d_hr768_l0, 1, top_k, L768, Eh256, 16.0f);
+        ze_check(zeCommandListClose(cl768), "zeCommandListClose(768)");
+        ctx.execute_command_list(cl768, true);
+        zeCommandListDestroy(cl768);
+        eq_u16("l0_moe_w1_768_explicit", d_h768_l0, d_h768_ref, 2 * Eh256);
+        eq_u16("l0_moe_w1_768_routed",   d_hr768_l0, d_h768_ref, 2 * Eh256);
+    }
+}
+
+void test_moe_w2_ks4_d1(Context& ctx) {
+    // num_disp=1, L=768, Eh=4096 triggers W2 ks=4 (explicit + routed) and W1 4-row d=1.
+    const int L = 768, Eh = 4096, top_k = 1;
+    const float clamp_scale = 16.0f;
+    std::mt19937 rng(9001);
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+    std::vector<float> w1(static_cast<size_t>(Eh) * L), w2(static_cast<size_t>(L) * Eh);
+    for (auto& v : w1) v = dist(rng);
+    for (auto& v : w2) v = dist(rng);
+    std::vector<uint32_t> p1, p2; std::vector<uint8_t> s1, s2;
+    quantize_mxfp4_host(w1.data(), Eh, L, p1, s1);
+    quantize_mxfp4_host(w2.data(), L, Eh, p2, s2);
+    const auto w1r = ref_dequant(p1, s1, Eh, L);
+    const auto w2r = ref_dequant(p2, s2, L, Eh);
+    std::vector<bf16> x_h(L);
+    for (auto& v : x_h) v = bf16(dist(rng) * 2.0f);
+
+    std::vector<float> h_ref(Eh), o_ref(L);
+    std::vector<bf16> h_q(Eh);
+    for (int i = 0; i < Eh; ++i) {
+        float dot = 0.0f;
+        for (int k = 0; k < L; ++k) dot += static_cast<float>(x_h[k]) * w1r[i * L + k];
+        const float v = ref_clamped_relu2(dot, clamp_scale);
+        h_ref[i] = v;
+        h_q[i] = bf16(v);
+    }
+    for (int l = 0; l < L; ++l) {
+        float dot = 0.0f;
+        for (int k = 0; k < Eh; ++k) dot += static_cast<float>(h_q[k]) * w2r[l * Eh + k];
+        o_ref[l] = dot;
+    }
+
+    DeviceArena arena(ctx, 32 * 1024 * 1024);
+    auto* dw1 = arena.allocate(p1.size() * 4, 64);
+    auto* ds1 = arena.allocate(s1.size(), 64);
+    auto* dw2 = arena.allocate(p2.size() * 4, 64);
+    auto* ds2 = arena.allocate(s2.size(), 64);
+    ctx.copy_sync(dw1, p1.data(), p1.size() * 4);
+    ctx.copy_sync(ds1, s1.data(), s1.size());
+    ctx.copy_sync(dw2, p2.data(), p2.size() * 4);
+    ctx.copy_sync(ds2, s2.data(), s2.size());
+    MoeMxfp4SlotDesc sh{static_cast<const uint32_t*>(dw1), static_cast<const uint8_t*>(ds1),
+                        static_cast<const uint32_t*>(dw2), static_cast<const uint8_t*>(ds2)};
+    auto* d_slots = static_cast<MoeMxfp4SlotDesc*>(arena.allocate(sizeof(MoeMxfp4SlotDesc), 64));
+    ctx.copy_sync(d_slots, &sh, sizeof(sh));
+    int zero = 0;
+    auto* d_zero = static_cast<int*>(arena.allocate(4, 64));
+    ctx.copy_sync(d_zero, &zero, 4);
+    auto* d_x = static_cast<bf16*>(arena.allocate(L * 2, 64));
+    ctx.copy_sync(d_x, x_h.data(), L * 2);
+    auto* d_h = static_cast<bf16*>(arena.allocate(Eh * 2, 64));
+    auto* d_o = static_cast<float*>(arena.allocate(L * 4, 64));
+    auto* d_hr = static_cast<bf16*>(arena.allocate(Eh * 2, 64));
+    auto* d_or = static_cast<float*>(arena.allocate(L * 4, 64));
+
+    moe_mxfp4_w1_clamped_relu2_bf16(ctx, d_slots, d_zero, d_zero, d_x, d_h, 1, L, Eh, clamp_scale);
+    moe_mxfp4_w2_to_rank_f32(ctx, d_slots, d_zero, d_zero, d_zero, d_h, d_o, 1, top_k, Eh, L);
+    moe_mxfp4_w1_clamped_relu2_routed_bf16(ctx, d_slots, d_zero, d_zero, d_x, d_hr, 1, top_k, L, Eh, clamp_scale);
+    moe_mxfp4_w2_to_rank_routed_f32(ctx, d_slots, d_zero, d_zero, d_hr, d_or, 1, top_k, Eh, L);
+    ctx.sync_compute();
+
+    std::vector<bf16> got_h(Eh), got_hr(Eh);
+    std::vector<float> got_o(L), got_or(L);
+    ctx.copy_sync(got_h.data(), d_h, Eh * 2);
+    ctx.copy_sync(got_hr.data(), d_hr, Eh * 2);
+    ctx.copy_sync(got_o.data(), d_o, L * 4);
+    ctx.copy_sync(got_or.data(), d_or, L * 4);
+    check_close_bf16("moe_d1_w1_768x4096_exp", got_h, h_ref, 5e-2f, 3e-2f);
+    check_close_bf16("moe_d1_w1_768x4096_rtd", got_hr, h_ref, 5e-2f, 3e-2f);
+    check_close_f32("moe_d1_w2_ks4_exp", got_o, o_ref, 5e-2f, 3e-2f);
+    check_close_f32("moe_d1_w2_ks4_rtd", got_or, o_ref, 5e-2f, 3e-2f);
 }
 
 void run_inferref_export(Context& ctx, const char* dir) {
@@ -1054,16 +1168,22 @@ int main(int argc, char** argv) {
         test_gemv_gemm(ctx, 3, 128, 256, "gemv_r3_128x256");
         test_gemv_gemm(ctx, 4, 256, 768, "gemv_r4_256x768");
         test_gemv_gemm(ctx, 4, 768, 4096, "gemv_w2_r4_768x4096");
+        test_gemv_gemm(ctx, 1, 2048, 2048, "gemv_rw4_ks4_r1_2048x2048");
+        test_gemv_gemm(ctx, 1, 4096, 2048, "gemv_rw4_ks2_r1_4096x2048");
         test_gemv_gemm(ctx, 1, 128, 96,  "gemv_fb_r1_128x96");
         test_gemv_gemm(ctx, 17, 128, 768, "gemm_m17_128x768");
         test_gemv_gemm(ctx, 64, 256, 256, "gemm_m64_256x256");
-        test_gemv_gemm(ctx, 65, 1088, 128, "gemm_64x128_m65_1088x128");
-        test_gemv_gemm(ctx, 193, 192, 256, "gemm_128x128_m193_192x256");
-        test_gemv_gemm(ctx, 256, 1024, 256, "gemm_128x128_m256_1024x256");
+        test_gemv_gemm(ctx, 65, 136, 128, "gemm_64x64_unaligned_m65_136x128");
+        test_gemv_gemm(ctx, 128, 4096, 128, "gemm_64x128_m128_4096x128");
+        test_gemv_gemm(ctx, 129, 2696, 128, "gemm_64x128_unaligned_m129_2696x128");
+        test_gemv_gemm(ctx, 256, 4096, 128, "gemm_128x128_m256_4096x128");
+        test_gemv_gemm(ctx, 257, 2696, 128, "gemm_128x128_unaligned_m257_2696x128");
         test_gemv_gemm(ctx, 128, 128, 96, "gemm_fb_m128_128x96");
         test_gemm_extreme_scales(ctx);
         test_moe_mxfp4(ctx, 128, 256, "moe_128x256");
+        test_moe_mxfp4(ctx, 192, 192, "moe_grp64_192x192");
         test_moe_mxfp4(ctx, 768, 4096, "moe_nano_768x4096");
+        test_moe_w2_ks4_d1(ctx);
         test_l0_appenders(ctx);
 
         std::printf("\n--- Kernel Diagnostics (spill/private gate) ---\n");

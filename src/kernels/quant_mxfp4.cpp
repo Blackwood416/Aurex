@@ -736,8 +736,11 @@ SYCL_ESIMD_FUNCTION inline void esimd_mxfp4_xmx_128x128_tile(
     const int row0 = m_base + tid_m * 16;
     const int col0 = n_base + tid_n * 32;
     if (col0 >= N) return;
-    const bool c_aligned = ((reinterpret_cast<uintptr_t>(C) & 63u) == 0);
-    const bool vec_ok = ((N & 7) == 0) && (col0 + 32 <= N) && c_aligned;
+    const bool c_aligned64 = ((reinterpret_cast<uintptr_t>(C) & 63u) == 0);
+    const bool c_aligned_epi = (EpilogueMode == 1)
+        ? c_aligned64
+        : ((reinterpret_cast<uintptr_t>(C) & 31u) == 0);
+    const bool vec_ok_bf16_32 = ((N & 31) == 0) && (col0 + 32 <= N) && c_aligned64;
 
     auto store_block8 = [&](int r_base,
                             esimd_simd<float, 64>& c0, esimd_simd<float, 64>& c1,
@@ -753,7 +756,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_mxfp4_xmx_128x128_tile(
                 out32.template select<8, 1>(16) = esimd::convert<bf16>(c2.template select<8, 1>(m * 8).read());
                 out32.template select<8, 1>(24) = esimd::convert<bf16>(c3.template select<8, 1>(m * 8).read());
                 bf16* Cb = static_cast<bf16*>(C);
-                if (vec_ok) {
+                if (vec_ok_bf16_32) {
                     constexpr esimd::properties props_st64{
                         esimd::alignment<64>,
                         esimd::cache_hint_L1<esimd::cache_hint::write_back>,
@@ -770,8 +773,8 @@ SYCL_ESIMD_FUNCTION inline void esimd_mxfp4_xmx_128x128_tile(
                 lo.template select<8, 1>(8) = c1.template select<8, 1>(m * 8);
                 hi.template select<8, 1>(0) = c2.template select<8, 1>(m * 8);
                 hi.template select<8, 1>(8) = c3.template select<8, 1>(m * 8);
-                store_mxfp4_row_epi<EpilogueMode>(C, r, col0,      N, lo, ((N & 7) == 0) && (col0 + 16 <= N) && c_aligned, clamp_scale);
-                store_mxfp4_row_epi<EpilogueMode>(C, r, col0 + 16, N, hi, ((N & 7) == 0) && (col0 + 32 <= N) && c_aligned, clamp_scale);
+                store_mxfp4_row_epi<EpilogueMode>(C, r, col0,      N, lo, ((N & 15) == 0) && (col0 + 16 <= N) && c_aligned_epi, clamp_scale);
+                store_mxfp4_row_epi<EpilogueMode>(C, r, col0 + 16, N, hi, ((N & 15) == 0) && (col0 + 32 <= N) && c_aligned_epi, clamp_scale);
             }
         }
     };
@@ -972,8 +975,10 @@ SYCL_ESIMD_FUNCTION inline void esimd_mxfp4_xmx_64x128_tile(
     const int out_row0 = m_base + tid_m * 16;
     const int out_col0 = n_base + tid_n * 16;
     if (out_col0 >= N) return;
-    const bool c_aligned = ((reinterpret_cast<uintptr_t>(C) & 31u) == 0);
-    const bool vec_ok = ((N & 7) == 0) && (out_col0 + 16 <= N) && c_aligned;
+    const bool c_aligned = (EpilogueMode == 1)
+        ? ((reinterpret_cast<uintptr_t>(C) & 63u) == 0)
+        : ((reinterpret_cast<uintptr_t>(C) & 31u) == 0);
+    const bool vec_ok = ((N & 15) == 0) && (out_col0 + 16 <= N) && c_aligned;
 
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -1169,8 +1174,10 @@ SYCL_ESIMD_FUNCTION inline void esimd_mxfp4_xmx_64x64_tile(
     const int out_row0 = m_base + tid_m * 8;
     const int out_col0 = n_base + tid_n * 16;
     if (out_col0 >= N) return;
-    const bool c_aligned = ((reinterpret_cast<uintptr_t>(C) & 31u) == 0);
-    const bool vec_ok = ((N & 7) == 0) && (out_col0 + 16 <= N) && c_aligned;
+    const bool c_aligned = (EpilogueMode == 1)
+        ? ((reinterpret_cast<uintptr_t>(C) & 63u) == 0)
+        : ((reinterpret_cast<uintptr_t>(C) & 31u) == 0);
+    const bool vec_ok = ((N & 15) == 0) && (out_col0 + 16 <= N) && c_aligned;
 
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
