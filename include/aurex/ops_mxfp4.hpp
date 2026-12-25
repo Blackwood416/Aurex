@@ -140,4 +140,83 @@ sycl::event grouped_mxfp4_w2_f32(
     int Eh,
     const sycl::event* dep_event = nullptr);
 
+// Device-routed MXFP4 MoE W1 + clamped_relu2 (avoids host D2H/H2D round-trip).
+// For d in [0, num_tokens * top_k):
+//   exp_id = router_ids[d]; slot = (exp_id >= 0) ? layer_slot_map[exp_id] : -1;
+//   If slot < 0, skips row d (leaving h[d, :] untouched).
+//   Otherwise h[d, e] = clamped_relu2(dot(x[d / top_k, :], dequant(resident_slots[slot].w1[e, :])), clamp_scale).
+// Requires L % 64 == 0, Eh % 64 == 0.
+sycl::event moe_mxfp4_w1_clamped_relu2_routed_bf16(
+    Context& ctx,
+    const MoeMxfp4SlotDesc* resident_slots,
+    const int* layer_slot_map,
+    const int* router_ids,
+    const bf16* x,
+    bf16* h,
+    int num_tokens,
+    int top_k,
+    int L,
+    int Eh,
+    float clamp_scale = 16.0f,
+    const sycl::event* dep_event = nullptr);
+
+// Device-routed MXFP4 MoE W2 projection to FP32 rank accumulator (avoids host round-trip).
+// For d in [0, num_tokens * top_k):
+//   exp_id = router_ids[d]; slot = (exp_id >= 0) ? layer_slot_map[exp_id] : -1;
+//   If slot < 0, skips row d (leaving out_acc[d, :] untouched for CPU/cold-stage merge).
+//   Otherwise out_acc[d * L + l] = dot(h[d, :], dequant(resident_slots[slot].w2[l, :])).
+// Requires Eh % 64 == 0, L % 64 == 0.
+sycl::event moe_mxfp4_w2_to_rank_routed_f32(
+    Context& ctx,
+    const MoeMxfp4SlotDesc* resident_slots,
+    const int* layer_slot_map,
+    const int* router_ids,
+    const bf16* h,
+    float* out_acc,
+    int num_tokens,
+    int top_k,
+    int Eh,
+    int L,
+    const sycl::event* dep_event = nullptr);
+
+namespace detail {
+
+// Native Level Zero Regular Command List kernel appenders (strict numKernelArgs ABI).
+std::string append_gemv_mxfp4_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y);
+
+std::string append_gemm_mxfp4_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& A, const TensorView& W_packed,
+    const TensorView& scales, const TensorView& C);
+
+std::string append_moe_mxfp4_w1_clamped_relu2_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeMxfp4SlotDesc* slots, const int* selected_slots, const int* token_ids,
+    const bf16* x, bf16* h,
+    int num_dispatches, int L, int Eh, float clamp_scale = 16.0f);
+
+std::string append_moe_mxfp4_w2_to_rank_f32_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeMxfp4SlotDesc* slots, const int* selected_slots,
+    const int* ranks, const int* token_ids,
+    const bf16* h, float* out_acc,
+    int num_dispatches, int top_k, int Eh, int L);
+
+std::string append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeMxfp4SlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const bf16* x, bf16* h,
+    int num_tokens, int top_k, int L, int Eh, float clamp_scale = 16.0f);
+
+std::string append_moe_mxfp4_w2_to_rank_routed_f32_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeMxfp4SlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const bf16* h, float* out_acc,
+    int num_tokens, int top_k, int Eh, int L);
+
+} // namespace detail
+
 } // namespace aurex

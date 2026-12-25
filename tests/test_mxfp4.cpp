@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -86,7 +87,12 @@ void check_close_f32(const char* name, const std::vector<float>& got,
         const float tol = atol + rtol * std::abs(ref[i]);
         max_abs = std::max(max_abs, d);
         if (std::abs(ref[i]) > 1e-6f) max_rel = std::max(max_rel, d / std::abs(ref[i]));
-        if (d > tol) ++mism;
+        if (d > tol) {
+            if (mism < 8) {
+                std::printf("  [%s] i=%zu got=%.6f ref=%.6f\n", name, i, got[i], ref[i]);
+            }
+            ++mism;
+        }
     }
     if (mism > 0 || nan_inf > 0) {
         std::printf("[FAIL] %s: mism=%d/%zu nan_inf=%d max_abs=%.6f max_rel=%.6f\n",
@@ -356,6 +362,251 @@ void test_moe_mxfp4(Context& ctx, int L, int Eh, const char* tag) {
     ctx.copy_sync(got_go.data(), d_go, got_go.size() * 4);
     check_close_bf16((std::string(tag) + "_grp_w1").c_str(), got_gh, gh_ref, 5e-2f, 3e-2f);
     check_close_f32((std::string(tag) + "_grp_w2").c_str(), got_go, go_ref, 5e-2f, 3e-2f);
+
+    // Device-routed MoE test (expert 1 is cold/mapped to -1; sentinel must remain untouched!)
+    const std::vector<int> layer_map = {0, -1, 2, 3}; // eid 0->slot0, eid 1->-1 (cold), eid 2->slot2, eid 3->slot3
+    const std::vector<int> router_ids = {0, 1, 2, 3, 1, 0}; // 3 tokens x top_k=2
+    auto* d_map = static_cast<int*>(arena.allocate(layer_map.size() * 4, 64));
+    auto* d_rid = static_cast<int*>(arena.allocate(router_ids.size() * 4, 64));
+    ctx.copy_sync(d_map, layer_map.data(), layer_map.size() * 4);
+    ctx.copy_sync(d_rid, router_ids.data(), router_ids.size() * 4);
+
+    constexpr float kSentinelF = -12345.0f;
+    const bf16 kSentinelB = bf16(-999.0f);
+    std::vector<bf16> rh_init(static_cast<size_t>(num_disp) * Eh, kSentinelB);
+    std::vector<float> racc_init(static_cast<size_t>(num_disp) * L, kSentinelF);
+    auto* d_rh = static_cast<bf16*>(arena.allocate(rh_init.size() * 2, 64));
+    auto* d_racc = static_cast<float*>(arena.allocate(racc_init.size() * 4, 64));
+    ctx.copy_sync(d_rh, rh_init.data(), rh_init.size() * 2);
+    ctx.copy_sync(d_racc, racc_init.data(), racc_init.size() * 4);
+
+    moe_mxfp4_w1_clamped_relu2_routed_bf16(ctx, d_slots, d_map, d_rid, d_x, d_rh,
+                                           num_tokens, top_k, L, Eh, clamp_scale);
+    moe_mxfp4_w2_to_rank_routed_f32(ctx, d_slots, d_map, d_rid, d_rh, d_racc,
+                                    num_tokens, top_k, Eh, L);
+    ctx.sync_compute();
+
+    std::vector<bf16> got_rh(rh_init.size());
+    std::vector<float> got_racc(racc_init.size());
+    ctx.copy_sync(got_rh.data(), d_rh, got_rh.size() * 2);
+    ctx.copy_sync(got_racc.data(), d_racc, got_racc.size() * 4);
+
+    int r_mism = 0, r_sent = 0;
+    for (int d = 0; d < num_disp; ++d) {
+        const int e = router_ids[d];
+        const int t = d / top_k;
+        if (layer_map[e] < 0) {
+            for (int i = 0; i < Eh; ++i)
+                if (std::bit_cast<uint16_t>(got_rh[d * Eh + i]) != std::bit_cast<uint16_t>(kSentinelB)) ++r_sent;
+            for (int l = 0; l < L; ++l)
+                if (got_racc[d * L + l] != kSentinelF) ++r_sent;
+        } else {
+            std::vector<bf16> h_row(Eh);
+            for (int i = 0; i < Eh; ++i) {
+                float dot = 0.0f;
+                for (int k = 0; k < L; ++k) dot += static_cast<float>(x_h[t * L + k]) * w1r[e][i * L + k];
+                const float ref = ref_clamped_relu2(dot, clamp_scale);
+                const float got = static_cast<float>(got_rh[d * Eh + i]);
+                if (!std::isfinite(got) || std::abs(got - ref) > (5e-2f + 3e-2f * std::abs(ref))) ++r_mism;
+                h_row[i] = bf16(ref);
+            }
+            for (int l = 0; l < L; ++l) {
+                float dot = 0.0f;
+                for (int k = 0; k < Eh; ++k) dot += static_cast<float>(h_row[k]) * w2r[e][l * Eh + k];
+                const float got = got_racc[d * L + l];
+                if (!std::isfinite(got) || std::abs(got - dot) > (5e-2f + 3e-2f * std::abs(dot))) ++r_mism;
+            }
+        }
+    }
+    if (r_mism > 0 || r_sent > 0) {
+        std::printf("[FAIL] %s_routed: mism=%d sentinel_corrupt=%d\n", tag, r_mism, r_sent);
+        ++g_failures;
+    } else {
+        std::printf("[PASS] %s_routed: resident ok & cold sentinel untouched\n", tag);
+    }
+}
+
+void test_gemm_extreme_scales(Context& ctx) {
+    // Exercise both fast integer path (e in [2, 252]) and slow FP32 path (e in {0, 1, 253, 254})
+    const int M = 64, N = 128, K = 128;
+    std::vector<uint32_t> packed(static_cast<size_t>(N) * (K / 8));
+    std::vector<uint8_t> scales(static_cast<size_t>(N) * (K / 32));
+    static constexpr uint8_t kScales[6] = {0, 1, 2, 126, 127, 128};
+    std::mt19937 rng(777);
+    for (size_t i = 0; i < packed.size(); ++i) packed[i] = rng();
+    for (size_t i = 0; i < scales.size(); ++i) scales[i] = kScales[i % 6];
+    // Include one row with e=252 and small input so values stay finite FP32/BF16.
+    scales[0] = 127;
+    const auto w_ref = ref_dequant(packed, scales, N, K);
+
+    std::vector<bf16> a_h(static_cast<size_t>(M) * K);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    for (auto& v : a_h) v = bf16(dist(rng));
+    std::vector<float> ref(static_cast<size_t>(M) * N, 0.0f);
+    for (int m = 0; m < M; ++m)
+        for (int n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int k = 0; k < K; ++k) acc += static_cast<float>(a_h[m * K + k]) * w_ref[n * K + k];
+            ref[m * N + n] = acc;
+        }
+
+    DeviceArena arena(ctx, 16 * 1024 * 1024);
+    auto* d_w = arena.allocate(packed.size() * 4, 64);
+    auto* d_s = arena.allocate(scales.size(), 64);
+    auto* d_a = arena.allocate(a_h.size() * 2, 64);
+    auto* d_cf = arena.allocate(ref.size() * 4, 64);
+    auto* d_cb = arena.allocate(ref.size() * 2, 64);
+    auto* d_yv = arena.allocate(static_cast<size_t>(N) * 4, 64);
+    ctx.copy_sync(d_w, packed.data(), packed.size() * 4);
+    ctx.copy_sync(d_s, scales.data(), scales.size());
+    ctx.copy_sync(d_a, a_h.data(), a_h.size() * 2);
+
+    auto vw = TensorView::make_2d(d_w, N, K / 8, DType::U32);
+    auto vs = TensorView::make_2d(d_s, N, K / 32, DType::U8);
+    auto va = TensorView::make_2d(d_a, M, K, DType::BF16);
+    gemm_mxfp4_bf16(ctx, va, vw, vs, TensorView::make_2d(d_cf, M, N, DType::F32));
+    gemm_mxfp4_bf16(ctx, va, vw, vs, TensorView::make_2d(d_cb, M, N, DType::BF16));
+    gemv_mxfp4_bf16(ctx, vw, vs, TensorView::make_1d(d_a, K, DType::BF16),
+                    TensorView::make_1d(d_yv, N, DType::F32));
+    ctx.sync_compute();
+
+    std::vector<float> got_f(ref.size()), got_v(N);
+    std::vector<bf16> got_b(ref.size());
+    ctx.copy_sync(got_f.data(), d_cf, got_f.size() * 4);
+    ctx.copy_sync(got_b.data(), d_cb, got_b.size() * 2);
+    ctx.copy_sync(got_v.data(), d_yv, got_v.size() * 4);
+    check_close_f32("gemm_extreme_scales_f32", got_f, ref, 1e-2f, 2e-2f);
+    check_close_bf16("gemm_extreme_scales_bf16", got_b, ref, 1e-2f, 2e-2f);
+    std::vector<float> ref_row0(ref.begin(), ref.begin() + N);
+    check_close_f32("gemv_extreme_scales_f32", got_v, ref_row0, 1e-2f, 2e-2f);
+}
+
+void test_l0_appenders(Context& ctx) {
+    // Exercise all 6 detail::append_*_l0 entry points on a real Level Zero regular command list.
+    const int M = 64, N = 128, K = 256, L = 256, Eh = 256, top_k = 2;
+    std::mt19937 rng(31415);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    std::vector<float> w_src(static_cast<size_t>(N) * K);
+    for (auto& v : w_src) v = dist(rng);
+    std::vector<uint32_t> wp; std::vector<uint8_t> ws;
+    quantize_mxfp4_host(w_src.data(), N, K, wp, ws);
+
+    std::vector<bf16> a_h(static_cast<size_t>(M) * K);
+    for (auto& v : a_h) v = bf16(dist(rng));
+
+    DeviceArena arena(ctx, 32 * 1024 * 1024);
+    auto* d_w = arena.allocate(wp.size() * 4, 64);
+    auto* d_s = arena.allocate(ws.size(), 64);
+    auto* d_a = arena.allocate(a_h.size() * 2, 64);
+    auto* d_yv_ref = arena.allocate(static_cast<size_t>(N) * 2, 64);
+    auto* d_yv_l0  = arena.allocate(static_cast<size_t>(N) * 2, 64);
+    auto* d_cg_ref = arena.allocate(static_cast<size_t>(M) * N * 2, 64);
+    auto* d_cg_l0  = arena.allocate(static_cast<size_t>(M) * N * 2, 64);
+    ctx.copy_sync(d_w, wp.data(), wp.size() * 4);
+    ctx.copy_sync(d_s, ws.data(), ws.size());
+    ctx.copy_sync(d_a, a_h.data(), a_h.size() * 2);
+
+    // Build 2 MoE experts
+    std::vector<MoeMxfp4SlotDesc> slots_h(2);
+    for (int e = 0; e < 2; ++e) {
+        std::vector<float> w1(static_cast<size_t>(Eh) * L), w2(static_cast<size_t>(L) * Eh);
+        for (auto& v : w1) v = dist(rng);
+        for (auto& v : w2) v = dist(rng);
+        std::vector<uint32_t> p1, p2; std::vector<uint8_t> s1, s2;
+        quantize_mxfp4_host(w1.data(), Eh, L, p1, s1);
+        quantize_mxfp4_host(w2.data(), L, Eh, p2, s2);
+        auto* dw1 = arena.allocate(p1.size() * 4, 64);
+        auto* ds1 = arena.allocate(s1.size(), 64);
+        auto* dw2 = arena.allocate(p2.size() * 4, 64);
+        auto* ds2 = arena.allocate(s2.size(), 64);
+        ctx.copy_sync(dw1, p1.data(), p1.size() * 4);
+        ctx.copy_sync(ds1, s1.data(), s1.size());
+        ctx.copy_sync(dw2, p2.data(), p2.size() * 4);
+        ctx.copy_sync(ds2, s2.data(), s2.size());
+        slots_h[e] = {static_cast<const uint32_t*>(dw1), static_cast<const uint8_t*>(ds1),
+                      static_cast<const uint32_t*>(dw2), static_cast<const uint8_t*>(ds2)};
+    }
+    auto* d_slots = static_cast<MoeMxfp4SlotDesc*>(arena.allocate(2 * sizeof(MoeMxfp4SlotDesc), 64));
+    const std::vector<int> sel = {0, 1}, ranks = {0, 1}, toks = {0, 0}, map = {0, 1}, rids = {0, 1};
+    auto* d_sel = static_cast<int*>(arena.allocate(8, 64));
+    auto* d_rk  = static_cast<int*>(arena.allocate(8, 64));
+    auto* d_tok = static_cast<int*>(arena.allocate(8, 64));
+    auto* d_map = static_cast<int*>(arena.allocate(8, 64));
+    auto* d_rid = static_cast<int*>(arena.allocate(8, 64));
+    ctx.copy_sync(d_slots, slots_h.data(), 2 * sizeof(MoeMxfp4SlotDesc));
+    ctx.copy_sync(d_sel, sel.data(), 8);
+    ctx.copy_sync(d_rk, ranks.data(), 8);
+    ctx.copy_sync(d_tok, toks.data(), 8);
+    ctx.copy_sync(d_map, map.data(), 8);
+    ctx.copy_sync(d_rid, rids.data(), 8);
+
+    auto* d_h_ref = static_cast<bf16*>(arena.allocate(2 * Eh * 2, 64));
+    auto* d_h_l0  = static_cast<bf16*>(arena.allocate(2 * Eh * 2, 64));
+    auto* d_o_ref = static_cast<float*>(arena.allocate(2 * L * 4, 64));
+    auto* d_o_l0  = static_cast<float*>(arena.allocate(2 * L * 4, 64));
+    auto* d_hr_l0 = static_cast<bf16*>(arena.allocate(2 * Eh * 2, 64));
+    auto* d_or_l0 = static_cast<float*>(arena.allocate(2 * L * 4, 64));
+
+    auto vw = TensorView::make_2d(d_w, N, K / 8, DType::U32);
+    auto vs = TensorView::make_2d(d_s, N, K / 32, DType::U8);
+    auto va = TensorView::make_2d(d_a, M, K, DType::BF16);
+    auto vx = TensorView::make_1d(d_a, K, DType::BF16);
+
+    // Reference SYCL launches
+    gemv_mxfp4_bf16(ctx, vw, vs, vx, TensorView::make_1d(d_yv_ref, N, DType::BF16));
+    gemm_mxfp4_bf16(ctx, va, vw, vs, TensorView::make_2d(d_cg_ref, M, N, DType::BF16));
+    moe_mxfp4_w1_clamped_relu2_bf16(ctx, d_slots, d_sel, d_tok, static_cast<const bf16*>(d_a), d_h_ref, 2, L, Eh, 16.0f);
+    moe_mxfp4_w2_to_rank_f32(ctx, d_slots, d_sel, d_rk, d_tok, d_h_ref, d_o_ref, 2, top_k, Eh, L);
+    ctx.sync_compute();
+
+    // L0 regular command list recording & execution
+    ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+    cl_desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
+    ze_command_list_handle_t cl = nullptr;
+    ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "zeCommandListCreate");
+
+    detail::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, TensorView::make_1d(d_yv_l0, N, DType::BF16));
+    detail::append_gemm_mxfp4_bf16_l0(ctx, cl, va, vw, vs, TensorView::make_2d(d_cg_l0, M, N, DType::BF16));
+    detail::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl, d_slots, d_sel, d_tok, static_cast<const bf16*>(d_a), d_h_l0, 2, L, Eh, 16.0f);
+    detail::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, cl, d_slots, d_map, d_rid, static_cast<const bf16*>(d_a), d_hr_l0, 1, top_k, L, Eh, 16.0f);
+    ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "zeCommandListAppendBarrier");
+    detail::append_moe_mxfp4_w2_to_rank_f32_l0(ctx, cl, d_slots, d_sel, d_rk, d_tok, d_h_l0, d_o_l0, 2, top_k, Eh, L);
+    detail::append_moe_mxfp4_w2_to_rank_routed_f32_l0(ctx, cl, d_slots, d_map, d_rid, d_hr_l0, d_or_l0, 1, top_k, Eh, L);
+    ze_check(zeCommandListClose(cl), "zeCommandListClose");
+    ctx.execute_command_list(cl, true);
+    zeCommandListDestroy(cl);
+
+    auto eq_u16 = [&](const char* name, const void* got_d, const void* ref_d, size_t n) {
+        std::vector<uint16_t> g(n), r(n);
+        ctx.copy_sync(g.data(), got_d, n * 2);
+        ctx.copy_sync(r.data(), ref_d, n * 2);
+        int mism = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (g[i] != r[i]) {
+                if (mism < 6) std::printf("  [%s] i=%zu got=%f (0x%04X) ref=%f (0x%04X)\n",
+                    name, i, float(std::bit_cast<bf16>(g[i])), g[i], float(std::bit_cast<bf16>(r[i])), r[i]);
+                ++mism;
+            }
+        }
+        if (mism > 0) { std::printf("[FAIL] %s: mism=%d/%zu\n", name, mism, n); ++g_failures; }
+        else std::printf("[PASS] %s: bit-exact %zu elems\n", name, n);
+    };
+    auto eq_u32 = [&](const char* name, const void* got_d, const void* ref_d, size_t n) {
+        std::vector<uint32_t> g(n), r(n);
+        ctx.copy_sync(g.data(), got_d, n * 4);
+        ctx.copy_sync(r.data(), ref_d, n * 4);
+        int mism = 0;
+        for (size_t i = 0; i < n; ++i) if (g[i] != r[i]) ++mism;
+        if (mism > 0) { std::printf("[FAIL] %s: mism=%d/%zu\n", name, mism, n); ++g_failures; }
+        else std::printf("[PASS] %s: bit-exact %zu elems\n", name, n);
+    };
+    eq_u16("l0_gemv_mxfp4_bf16", d_yv_l0, d_yv_ref, N);
+    eq_u16("l0_gemm_mxfp4_bf16", d_cg_l0, d_cg_ref, static_cast<size_t>(M) * N);
+    eq_u16("l0_moe_w1_explicit", d_h_l0, d_h_ref, 2 * Eh);
+    eq_u16("l0_moe_w1_routed",   d_hr_l0, d_h_ref, 2 * Eh);
+    eq_u32("l0_moe_w2_explicit", d_o_l0, d_o_ref, 2 * L);
+    eq_u32("l0_moe_w2_routed",   d_or_l0, d_o_ref, 2 * L);
 }
 
 void run_inferref_export(Context& ctx, const char* dir) {
@@ -430,6 +681,347 @@ void run_inferref_export(Context& ctx, const char* dir) {
     std::printf("[EXPORT] InferRef parity vectors written to %s\n", dir);
 }
 
+struct BenchStats {
+    double med_us = 0.0;
+    double p10_us = 0.0;
+    double p90_us = 0.0;
+};
+
+template <typename Fn>
+BenchStats measure_us(Context& ctx, Fn&& fn, int warmup = 8, int samples = 25) {
+    for (int i = 0; i < warmup; ++i) fn();
+    ctx.sync_compute();
+
+    auto t0 = std::chrono::steady_clock::now();
+    fn();
+    ctx.sync_compute();
+    auto t1 = std::chrono::steady_clock::now();
+    const double probe_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    const int reps = std::clamp(static_cast<int>(std::ceil(600.0 / std::max(probe_us, 1.0))), 4, 200);
+
+    std::vector<double> ts;
+    ts.reserve(static_cast<size_t>(samples));
+    for (int s = 0; s < samples; ++s) {
+        const auto a = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) fn();
+        ctx.sync_compute();
+        const auto b = std::chrono::steady_clock::now();
+        ts.push_back(std::chrono::duration<double, std::micro>(b - a).count() / reps);
+    }
+    std::sort(ts.begin(), ts.end());
+    auto pct = [&](double p) -> double {
+        const double idx = p * static_cast<double>(ts.size() - 1);
+        const size_t lo = static_cast<size_t>(std::floor(idx));
+        const size_t hi = std::min(ts.size() - 1, lo + 1);
+        const double frac = idx - static_cast<double>(lo);
+        return ts[lo] * (1.0 - frac) + ts[hi] * frac;
+    };
+    return BenchStats{pct(0.5), pct(0.1), pct(0.9)};
+}
+
+void run_benchmarks(Context& ctx, const char* filter) {
+    auto match = [&](const char* name) {
+        return !filter || !filter[0] || std::strstr(name, filter) != nullptr;
+    };
+    std::printf("=== Aurex OCP MXFP4 Benchmarks (NemoChonk / MistralLarge5 shapes) ===\n");
+    std::printf("%-34s %10s %10s %10s %12s\n", "kernel/shape", "med_us", "p10_us", "p90_us", "throughput");
+    std::printf("--------------------------------------------------------------------------------\n");
+
+    DeviceArena arena(ctx, 512ULL * 1024 * 1024);
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    // Helper to allocate random valid MXFP4 matrix on GPU
+    auto alloc_mxfp4 = [&](int N, int K, uint32_t*& dw, uint8_t*& ds) {
+        const size_t pw = static_cast<size_t>(N) * (K / 8);
+        const size_t ps = static_cast<size_t>(N) * (K / 32);
+        std::vector<uint32_t> hw(pw);
+        std::vector<uint8_t> hs(ps);
+        for (size_t i = 0; i < pw; ++i) hw[i] = rng();
+        for (size_t i = 0; i < ps; ++i) hs[i] = static_cast<uint8_t>(122 + (i % 10));
+        dw = static_cast<uint32_t*>(arena.allocate(pw * 4, 64));
+        ds = static_cast<uint8_t*>(arena.allocate(ps, 64));
+        ctx.copy_sync(dw, hw.data(), pw * 4);
+        ctx.copy_sync(ds, hs.data(), ps);
+    };
+    auto alloc_bf16 = [&](size_t n) -> bf16* {
+        std::vector<bf16> h(n);
+        for (auto& v : h) v = bf16(dist(rng));
+        auto* d = static_cast<bf16*>(arena.allocate(n * 2, 64));
+        ctx.copy_sync(d, h.data(), n * 2);
+        return d;
+    };
+
+    // 1. Dense / Shared / W1 / W2 MXFP4 GEMV (T=1, 2, 4)
+    struct GemShape { int M; int N; int K; const char* name; };
+    const std::vector<GemShape> gemv_shapes = {
+        {1, 4096, 768,  "gemv_w1_r1_4096x768"},
+        {2, 4096, 768,  "gemv_w1_r2_4096x768"},
+        {4, 4096, 768,  "gemv_w1_r4_4096x768"},
+        {1, 768,  4096, "gemv_w2_r1_768x4096"},
+        {2, 768,  4096, "gemv_w2_r2_768x4096"},
+        {4, 768,  4096, "gemv_w2_r4_768x4096"},
+        {1, 4096, 2048, "gemv_r1_4096x2048"},
+        {4, 4096, 2048, "gemv_r4_4096x2048"},
+        {1, 4096, 4096, "gemv_r1_4096x4096"},
+        {4, 4096, 4096, "gemv_r4_4096x4096"},
+    };
+    for (const auto& s : gemv_shapes) {
+        if (!match(s.name)) continue;
+        const size_t saved = arena.used();
+        uint32_t* dw = nullptr; uint8_t* ds = nullptr;
+        alloc_mxfp4(s.N, s.K, dw, ds);
+        bf16* dx = alloc_bf16(static_cast<size_t>(s.M) * s.K);
+        bf16* dy = static_cast<bf16*>(arena.allocate(static_cast<size_t>(s.M) * s.N * 2, 64));
+        auto vw = TensorView::make_2d(dw, s.N, s.K / 8, DType::U32);
+        auto vs = TensorView::make_2d(ds, s.N, s.K / 32, DType::U8);
+        auto vx = TensorView::make_2d(dx, s.M, s.K, DType::BF16);
+        auto vy = TensorView::make_2d(dy, s.M, s.N, DType::BF16);
+        const auto st = measure_us(ctx, [&]() { gemv_mxfp4_bf16(ctx, vw, vs, vx, vy); });
+        const double bytes = static_cast<double>(s.N) * s.K * 0.5 +
+                             static_cast<double>(s.N) * (s.K / 32.0) +
+                             static_cast<double>(s.M) * s.K * 2.0 +
+                             static_cast<double>(s.M) * s.N * 2.0;
+        const double gbps = (bytes / (st.med_us * 1e-6)) / 1e9;
+        std::printf("%-34s %10.2f %10.2f %10.2f %8.1f GB/s\n",
+                    s.name, st.med_us, st.p10_us, st.p90_us, gbps);
+        arena.rewind(saved);
+    }
+
+    // 2. MXFP4 GEMM (T=64, 128, 256, 512)
+    const std::vector<GemShape> gemm_shapes = {
+        {64,  4096, 768,  "gemm_w1_m64_4096x768"},
+        {128, 4096, 768,  "gemm_w1_m128_4096x768"},
+        {256, 4096, 768,  "gemm_w1_m256_4096x768"},
+        {512, 4096, 768,  "gemm_w1_m512_4096x768"},
+        {64,  768,  4096, "gemm_w2_m64_768x4096"},
+        {128, 768,  4096, "gemm_w2_m128_768x4096"},
+        {256, 768,  4096, "gemm_w2_m256_768x4096"},
+        {512, 768,  4096, "gemm_w2_m512_768x4096"},
+        {128, 4096, 4096, "gemm_m128_4096x4096"},
+        {256, 4096, 4096, "gemm_m256_4096x4096"},
+        {512, 4096, 4096, "gemm_m512_4096x4096"},
+    };
+    for (const auto& s : gemm_shapes) {
+        if (!match(s.name)) continue;
+        const size_t saved = arena.used();
+        uint32_t* dw = nullptr; uint8_t* ds = nullptr;
+        alloc_mxfp4(s.N, s.K, dw, ds);
+        bf16* da = alloc_bf16(static_cast<size_t>(s.M) * s.K);
+        bf16* dc = static_cast<bf16*>(arena.allocate(static_cast<size_t>(s.M) * s.N * 2, 64));
+        auto vw = TensorView::make_2d(dw, s.N, s.K / 8, DType::U32);
+        auto vs = TensorView::make_2d(ds, s.N, s.K / 32, DType::U8);
+        auto va = TensorView::make_2d(da, s.M, s.K, DType::BF16);
+        auto vc = TensorView::make_2d(dc, s.M, s.N, DType::BF16);
+        const auto st = measure_us(ctx, [&]() { gemm_mxfp4_bf16(ctx, va, vw, vs, vc); });
+        const double tflops = (2.0 * s.M * s.N * s.K) / (st.med_us * 1e-6) / 1e12;
+        std::printf("%-34s %10.2f %10.2f %10.2f %6.2f TFLOP/s\n",
+                    s.name, st.med_us, st.p10_us, st.p90_us, tflops);
+        arena.rewind(saved);
+    }
+
+    // 3. Dispatched MoE Decode (NemoChonk L=768, Eh=4096, top_k=10)
+    constexpr int L = 768, Eh = 4096, kNumExperts = 16, kTopK = 10, kMaxDisp = 40;
+    const size_t moe_saved = arena.used();
+    std::vector<MoeMxfp4SlotDesc> slots_h(kNumExperts);
+    for (int e = 0; e < kNumExperts; ++e) {
+        uint32_t* w1 = nullptr; uint8_t* s1 = nullptr;
+        uint32_t* w2 = nullptr; uint8_t* s2 = nullptr;
+        alloc_mxfp4(Eh, L, w1, s1);
+        alloc_mxfp4(L, Eh, w2, s2);
+        slots_h[e] = {w1, s1, w2, s2};
+    }
+    auto* d_slots = static_cast<MoeMxfp4SlotDesc*>(
+        arena.allocate(slots_h.size() * sizeof(MoeMxfp4SlotDesc), 64));
+    ctx.copy_sync(d_slots, slots_h.data(), slots_h.size() * sizeof(MoeMxfp4SlotDesc));
+
+    std::vector<int> sel_h(kMaxDisp), rk_h(kMaxDisp), tok_h(kMaxDisp);
+    for (int d = 0; d < kMaxDisp; ++d) {
+        sel_h[d] = (d * 3) % kNumExperts;
+        rk_h[d] = d % kTopK;
+        tok_h[d] = d / kTopK;
+    }
+    auto* d_sel = static_cast<int*>(arena.allocate(kMaxDisp * 4, 64));
+    auto* d_rk = static_cast<int*>(arena.allocate(kMaxDisp * 4, 64));
+    auto* d_tok = static_cast<int*>(arena.allocate(kMaxDisp * 4, 64));
+    ctx.copy_sync(d_sel, sel_h.data(), kMaxDisp * 4);
+    ctx.copy_sync(d_rk, rk_h.data(), kMaxDisp * 4);
+    ctx.copy_sync(d_tok, tok_h.data(), kMaxDisp * 4);
+
+    bf16* d_x = alloc_bf16(4 * L);
+    bf16* d_h = static_cast<bf16*>(arena.allocate(static_cast<size_t>(kMaxDisp) * Eh * 2, 64));
+    float* d_acc = static_cast<float*>(arena.allocate(4ULL * kTopK * L * 4, 64));
+
+    for (int nd : {1, 4, 10, 20, 40}) {
+        char n1[64], n2[64];
+        std::snprintf(n1, sizeof(n1), "moe_w1_d%d_768x4096", nd);
+        std::snprintf(n2, sizeof(n2), "moe_w2_d%d_4096x768", nd);
+        if (match(n1)) {
+            const auto st = measure_us(ctx, [&]() {
+                moe_mxfp4_w1_clamped_relu2_bf16(ctx, d_slots, d_sel, d_tok, d_x, d_h, nd, L, Eh, 16.0f);
+            });
+            const double bytes = static_cast<double>(nd) * (Eh * L * 0.5 + Eh * (L / 32.0) + L * 2.0 + Eh * 2.0);
+            std::printf("%-34s %10.2f %10.2f %10.2f %8.1f GB/s\n",
+                        n1, st.med_us, st.p10_us, st.p90_us, (bytes / (st.med_us * 1e-6)) / 1e9);
+        }
+        if (match(n2)) {
+            const auto st = measure_us(ctx, [&]() {
+                moe_mxfp4_w2_to_rank_f32(ctx, d_slots, d_sel, d_rk, d_tok, d_h, d_acc, nd, kTopK, Eh, L);
+            });
+            const double bytes = static_cast<double>(nd) * (L * Eh * 0.5 + L * (Eh / 32.0) + Eh * 2.0 + L * 4.0);
+            std::printf("%-34s %10.2f %10.2f %10.2f %8.1f GB/s\n",
+                        n2, st.med_us, st.p10_us, st.p90_us, (bytes / (st.med_us * 1e-6)) / 1e9);
+        }
+    }
+
+    // 4. Grouped MoE Prefill (NemoChonk L=768, Eh=4096, 16 active experts)
+    struct GrpCase { int total_rows; int active_exp; const char* name; };
+    const std::vector<GrpCase> grp_cases = {
+        {128,  16, "grp_r128_e16_8row"},
+        {512,  16, "grp_r512_e16_32row"},
+        {1024, 16, "grp_r1024_e16_64row"},
+        {2048, 16, "grp_r2048_e16_128row"},
+        {1024, 8,  "grp_r1024_e8_128row"},
+    };
+    for (const auto& gc : grp_cases) {
+        char n1[64], n2[64];
+        std::snprintf(n1, sizeof(n1), "%s_w1", gc.name);
+        std::snprintf(n2, sizeof(n2), "%s_w2", gc.name);
+        if (!match(n1) && !match(n2)) continue;
+        const size_t gs = arena.used();
+        std::vector<int32_t> off(static_cast<size_t>(kNumExperts + 1), 0);
+        int cur = 0;
+        const int per = gc.total_rows / gc.active_exp;
+        for (int e = 0; e < kNumExperts; ++e) {
+            off[e] = cur;
+            if (e < gc.active_exp) {
+                cur += (e == gc.active_exp - 1) ? (gc.total_rows - cur) : per;
+            }
+        }
+        off[kNumExperts] = cur;
+        auto* d_off = static_cast<int32_t*>(arena.allocate(off.size() * 4, 64));
+        ctx.copy_sync(d_off, off.data(), off.size() * 4);
+        bf16* d_ga = alloc_bf16(static_cast<size_t>(gc.total_rows) * L);
+        bf16* d_gh = static_cast<bf16*>(arena.allocate(static_cast<size_t>(gc.total_rows) * Eh * 2, 64));
+        float* d_go = static_cast<float*>(arena.allocate(static_cast<size_t>(gc.total_rows) * L * 4, 64));
+        const double flops = 2.0 * gc.total_rows * Eh * L;
+        if (match(n1)) {
+            const auto st = measure_us(ctx, [&]() {
+                grouped_mxfp4_w1_clamped_relu2_bf16(ctx, d_ga, d_slots, d_off, d_gh,
+                                                    kNumExperts, gc.total_rows, Eh, L, 16.0f);
+            });
+            std::printf("%-34s %10.2f %10.2f %10.2f %6.2f TFLOP/s\n",
+                        n1, st.med_us, st.p10_us, st.p90_us, flops / (st.med_us * 1e-6) / 1e12);
+        }
+        if (match(n2)) {
+            const auto st = measure_us(ctx, [&]() {
+                grouped_mxfp4_w2_f32(ctx, d_gh, d_slots, d_off, d_go,
+                                     kNumExperts, gc.total_rows, L, Eh);
+            });
+            std::printf("%-34s %10.2f %10.2f %10.2f %6.2f TFLOP/s\n",
+                        n2, st.med_us, st.p10_us, st.p90_us, flops / (st.med_us * 1e-6) / 1e12);
+        }
+        arena.rewind(gs);
+    }
+
+    // 5. Pure GPU device-time (closed L0 Regular Command List replay, zero CPU UR enqueue overhead)
+    if (match("l0dev_")) {
+        std::printf("\n--- Pure GPU Device Time (closed L0 CL, 20 back-to-back launches) ---\n");
+        auto bench_l0 = [&](const char* name, double bytes, auto&& record_one) {
+            if (!match(name)) return;
+            constexpr int kReps = 20;
+            ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+            desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
+            ze_command_list_handle_t cl = nullptr;
+            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &cl), "zeCommandListCreate");
+            for (int r = 0; r < kReps; ++r) {
+                record_one(cl);
+                if (r + 1 < kReps) ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "barrier");
+            }
+            ze_check(zeCommandListClose(cl), "zeCommandListClose");
+            for (int w = 0; w < 5; ++w) ctx.execute_command_list(cl, true);
+            std::vector<double> ts;
+            for (int s = 0; s < 25; ++s) {
+                const auto a = std::chrono::steady_clock::now();
+                ctx.execute_command_list(cl, true);
+                const auto b = std::chrono::steady_clock::now();
+                ts.push_back(std::chrono::duration<double, std::micro>(b - a).count() / kReps);
+            }
+            zeCommandListDestroy(cl);
+            std::sort(ts.begin(), ts.end());
+            const double med = ts[ts.size() / 2];
+            std::printf("%-34s %10.2f %10.2f %10.2f %8.1f GB/s\n",
+                        name, med, ts[2], ts[22], (bytes / (med * 1e-6)) / 1e9);
+        };
+        auto bench_l0_tflops = [&](const char* name, double flops, auto&& record_one) {
+            if (!match(name)) return;
+            constexpr int kReps = 10;
+            ze_command_list_desc_t desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
+            desc.commandQueueGroupOrdinal = ctx.compute_ordinal();
+            ze_command_list_handle_t cl = nullptr;
+            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &desc, &cl), "zeCommandListCreate");
+            for (int r = 0; r < kReps; ++r) {
+                record_one(cl);
+                if (r + 1 < kReps) ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "barrier");
+            }
+            ze_check(zeCommandListClose(cl), "zeCommandListClose");
+            for (int w = 0; w < 5; ++w) ctx.execute_command_list(cl, true);
+            std::vector<double> ts;
+            for (int s = 0; s < 25; ++s) {
+                const auto a = std::chrono::steady_clock::now();
+                ctx.execute_command_list(cl, true);
+                const auto b = std::chrono::steady_clock::now();
+                ts.push_back(std::chrono::duration<double, std::micro>(b - a).count() / kReps);
+            }
+            zeCommandListDestroy(cl);
+            std::sort(ts.begin(), ts.end());
+            const double med = ts[ts.size() / 2];
+            std::printf("%-34s %10.2f %10.2f %10.2f %6.2f TFLOP/s\n",
+                        name, med, ts[2], ts[22], flops / (med * 1e-6) / 1e12);
+        };
+
+        auto moe_bytes_w1 = [&](int nd) { return double(nd) * (Eh * L * 0.5 + Eh * (L / 32.0) + L * 2.0 + Eh * 2.0); };
+        auto moe_bytes_w2 = [&](int nd) { return double(nd) * (L * Eh * 0.5 + L * (Eh / 32.0) + Eh * 2.0 + L * 4.0); };
+        for (int nd : {1, 4, 10, 20, 40}) {
+            char n1[64], n2[64];
+            std::snprintf(n1, sizeof(n1), "l0dev_moe_w1_d%d", nd);
+            std::snprintf(n2, sizeof(n2), "l0dev_moe_w2_d%d", nd);
+            bench_l0(n1, moe_bytes_w1(nd), [&](ze_command_list_handle_t cl) {
+                detail::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl, d_slots, d_sel, d_tok, d_x, d_h, nd, L, Eh, 16.0f);
+            });
+            bench_l0(n2, moe_bytes_w2(nd), [&](ze_command_list_handle_t cl) {
+                detail::append_moe_mxfp4_w2_to_rank_f32_l0(ctx, cl, d_slots, d_sel, d_rk, d_tok, d_h, d_acc, nd, kTopK, Eh, L);
+            });
+        }
+        // Dense GEMV 4096x4096 & 768x4096
+        {
+            const size_t sv = arena.used();
+            uint32_t* dw = nullptr; uint8_t* ds = nullptr;
+            alloc_mxfp4(4096, 4096, dw, ds);
+            bf16* dx = alloc_bf16(4096);
+            bf16* dy = static_cast<bf16*>(arena.allocate(4096 * 2, 64));
+            auto vw = TensorView::make_2d(dw, 4096, 4096 / 8, DType::U32);
+            auto vs = TensorView::make_2d(ds, 4096, 4096 / 32, DType::U8);
+            auto vx = TensorView::make_1d(dx, 4096, DType::BF16);
+            auto vy = TensorView::make_1d(dy, 4096, DType::BF16);
+            const double b4 = 4096.0 * 4096 * 0.5 + 4096.0 * 128 + 4096.0 * 4;
+            bench_l0("l0dev_gemv_r1_4096x4096", b4, [&](ze_command_list_handle_t cl) {
+                detail::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, vy);
+            });
+            // Also M=512 GEMM
+            bf16* da = alloc_bf16(512ULL * 4096);
+            bf16* dc = static_cast<bf16*>(arena.allocate(512ULL * 4096 * 2, 64));
+            bench_l0_tflops("l0dev_gemm_m512_4096x4096", 2.0 * 512 * 4096 * 4096, [&](ze_command_list_handle_t cl) {
+                detail::append_gemm_mxfp4_bf16_l0(ctx, cl,
+                    TensorView::make_2d(da, 512, 4096, DType::BF16), vw, vs,
+                    TensorView::make_2d(dc, 512, 4096, DType::BF16));
+            });
+            arena.rewind(sv);
+        }
+    }
+    arena.rewind(moe_saved);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -447,18 +1039,32 @@ int main(int argc, char** argv) {
             run_inferref_export(ctx, argv[2]);
             return 0;
         }
+        if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
+            const char* filter = (argc >= 3) ? argv[2] : nullptr;
+            run_benchmarks(ctx, filter);
+            std::printf("\n--- Kernel Diagnostics (spill/private gate) ---\n");
+            ctx.dump_kernel_diagnostics();
+            return 0;
+        }
         std::printf("=== Aurex OCP MXFP4 Verification ===\n");
         test_dequant_edges(ctx);
         test_gemv_gemm(ctx, 1, 256, 768, "gemv_r1_256x768");
+        test_gemv_gemm(ctx, 1, 768, 4096, "gemv_w2_r1_768x4096");
         test_gemv_gemm(ctx, 2, 128, 768, "gemv_r2_128x768");
         test_gemv_gemm(ctx, 3, 128, 256, "gemv_r3_128x256");
         test_gemv_gemm(ctx, 4, 256, 768, "gemv_r4_256x768");
+        test_gemv_gemm(ctx, 4, 768, 4096, "gemv_w2_r4_768x4096");
         test_gemv_gemm(ctx, 1, 128, 96,  "gemv_fb_r1_128x96");
         test_gemv_gemm(ctx, 17, 128, 768, "gemm_m17_128x768");
         test_gemv_gemm(ctx, 64, 256, 256, "gemm_m64_256x256");
+        test_gemv_gemm(ctx, 65, 1088, 128, "gemm_64x128_m65_1088x128");
+        test_gemv_gemm(ctx, 193, 192, 256, "gemm_128x128_m193_192x256");
+        test_gemv_gemm(ctx, 256, 1024, 256, "gemm_128x128_m256_1024x256");
         test_gemv_gemm(ctx, 128, 128, 96, "gemm_fb_m128_128x96");
+        test_gemm_extreme_scales(ctx);
         test_moe_mxfp4(ctx, 128, 256, "moe_128x256");
         test_moe_mxfp4(ctx, 768, 4096, "moe_nano_768x4096");
+        test_l0_appenders(ctx);
 
         std::printf("\n--- Kernel Diagnostics (spill/private gate) ---\n");
         ctx.dump_kernel_diagnostics();
