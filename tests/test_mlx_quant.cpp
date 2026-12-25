@@ -1,10 +1,13 @@
 #include "aurex/aurex.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace aurex;
@@ -832,10 +835,392 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
         check_close((std::string(tag) + "_l0").c_str(), got, sw_ref, 5e-2f, 3e-2f);
     }
 
+    void test_gate_up_swiglu_m16_one(Context& ctx, int bits, bool param_bf16,
+                                     int M, int ff_dim, int K, const char* tag) {
+        const int N2 = ff_dim * 2;
+        std::mt19937 rng(7321 + bits * 137 + M * 29 + ff_dim + K);
+        std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+        std::vector<float> w_f32(static_cast<size_t>(N2) * K);
+        for (auto& v : w_f32) v = dist(rng);
+        std::vector<uint32_t> packed;
+        std::vector<float> scales_f32, biases_f32;
+        quantize_mlx_affine_host(w_f32.data(), N2, K, bits, 64, packed, scales_f32, biases_f32);
+        std::vector<bf16> scales_b(scales_f32.size()), biases_b(biases_f32.size());
+        std::vector<float> scales_e(scales_f32.size()), biases_e(biases_f32.size());
+        for (size_t i = 0; i < scales_f32.size(); ++i) {
+            scales_b[i] = bf16(scales_f32[i]); biases_b[i] = bf16(biases_f32[i]);
+            scales_e[i] = param_bf16 ? static_cast<float>(scales_b[i]) : scales_f32[i];
+            biases_e[i] = param_bf16 ? static_cast<float>(biases_b[i]) : biases_f32[i];
+        }
+        auto w_ref = ref_dequant_mlx(packed, scales_e, biases_e, N2, K, bits, 64);
+        std::vector<bf16> x_h(static_cast<size_t>(M) * K);
+        std::vector<float> x_e(x_h.size());
+        for (size_t i = 0; i < x_h.size(); ++i) { x_h[i] = bf16(dist(rng)); x_e[i] = static_cast<float>(x_h[i]); }
+        std::vector<float> sw_ref(static_cast<size_t>(M) * ff_dim, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            const float* xr = x_e.data() + static_cast<size_t>(m) * K;
+            for (int f = 0; f < ff_dim; ++f) {
+                float g = 0.0f, u = 0.0f;
+                const float* gr = w_ref.data() + static_cast<size_t>(f) * K;
+                const float* ur = w_ref.data() + static_cast<size_t>(f + ff_dim) * K;
+                for (int k = 0; k < K; ++k) { g += xr[k] * gr[k]; u += xr[k] * ur[k]; }
+                sw_ref[static_cast<size_t>(m) * ff_dim + f] = (g / (1.0f + std::exp(-g))) * u;
+            }
+        }
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
+        const int ng = K / 64;
+        DeviceArena arena(ctx, 128 * 1024 * 1024);
+        auto* d_w = arena.allocate(packed.size() * sizeof(uint32_t), 64);
+        const size_t p_sz = scales_f32.size() * (param_bf16 ? sizeof(bf16) : sizeof(float));
+        auto* d_s = arena.allocate(p_sz, 64);
+        auto* d_b = arena.allocate(p_sz, 64);
+        auto* d_x = arena.allocate(x_h.size() * sizeof(bf16), 64);
+        auto* d_y = arena.allocate(static_cast<size_t>(M) * ff_dim * sizeof(bf16), 64);
+        ctx.copy_sync(d_w, packed.data(), packed.size() * sizeof(uint32_t));
+        if (param_bf16) {
+            ctx.copy_sync(d_s, scales_b.data(), p_sz);
+            ctx.copy_sync(d_b, biases_b.data(), p_sz);
+        } else {
+            ctx.copy_sync(d_s, scales_f32.data(), p_sz);
+            ctx.copy_sync(d_b, biases_f32.data(), p_sz);
+        }
+        ctx.copy_sync(d_x, x_h.data(), x_h.size() * sizeof(bf16));
+        const DType p_dt = param_bf16 ? DType::BF16 : DType::F32;
+        auto vw = TensorView::make_2d(d_w, N2, packed_cols, DType::U32);
+        auto vs = TensorView::make_2d(d_s, N2, ng, p_dt);
+        auto vb = TensorView::make_2d(d_b, N2, ng, p_dt);
+        auto vx = TensorView::make_2d(d_x, M, K, DType::BF16);
+        auto vy = TensorView::make_2d(d_y, M, ff_dim, DType::BF16);
+
+        gemm_mlx_affine_gate_up_swiglu_bf16(ctx, vx, vw, vs, vb, vy, bits, 64);
+        ctx.sync_compute();
+        std::vector<bf16> got(static_cast<size_t>(M) * ff_dim);
+        ctx.copy_sync(got.data(), d_y, got.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_eager").c_str(), got, sw_ref, 5e-2f, 3e-2f);
+
+        ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
+        detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, 64);
+        zeCommandListClose(cl);
+        zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
+        ctx.sync_compute();
+        zeCommandListDestroy(cl);
+        ctx.copy_sync(got.data(), d_y, got.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_l0").c_str(), got, sw_ref, 5e-2f, 3e-2f);
+    }
+
+    void test_smallm_gemm_one(Context& ctx, int bits, bool param_bf16,
+                              int M, int N, int K, const char* tag) {
+        std::mt19937 rng(9321 + bits * 151 + M * 31 + N * 3 + K);
+        std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+        std::vector<float> w_f32(static_cast<size_t>(N) * K);
+        for (auto& v : w_f32) v = dist(rng);
+        std::vector<uint32_t> packed;
+        std::vector<float> scales_f32, biases_f32;
+        quantize_mlx_affine_host(w_f32.data(), N, K, bits, 64, packed, scales_f32, biases_f32);
+        std::vector<bf16> scales_b(scales_f32.size()), biases_b(biases_f32.size());
+        std::vector<float> scales_e(scales_f32.size()), biases_e(biases_f32.size());
+        for (size_t i = 0; i < scales_f32.size(); ++i) {
+            scales_b[i] = bf16(scales_f32[i]); biases_b[i] = bf16(biases_f32[i]);
+            scales_e[i] = param_bf16 ? static_cast<float>(scales_b[i]) : scales_f32[i];
+            biases_e[i] = param_bf16 ? static_cast<float>(biases_b[i]) : biases_f32[i];
+        }
+        auto w_ref = ref_dequant_mlx(packed, scales_e, biases_e, N, K, bits, 64);
+        std::vector<bf16> x_h(static_cast<size_t>(M) * K);
+        std::vector<float> x_e(x_h.size());
+        for (size_t i = 0; i < x_h.size(); ++i) { x_h[i] = bf16(dist(rng)); x_e[i] = static_cast<float>(x_h[i]); }
+        std::vector<float> y_ref(static_cast<size_t>(M) * N, 0.0f);
+        for (int m = 0; m < M; ++m) {
+            const float* xr = x_e.data() + static_cast<size_t>(m) * K;
+            for (int n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                const float* wr = w_ref.data() + static_cast<size_t>(n) * K;
+                for (int k = 0; k < K; ++k) acc += xr[k] * wr[k];
+                y_ref[static_cast<size_t>(m) * N + n] = acc;
+            }
+        }
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
+        const int ng = K / 64;
+        DeviceArena arena(ctx, 128 * 1024 * 1024);
+        auto* d_w = arena.allocate(packed.size() * sizeof(uint32_t), 64);
+        const size_t p_sz = scales_f32.size() * (param_bf16 ? sizeof(bf16) : sizeof(float));
+        auto* d_s = arena.allocate(p_sz, 64);
+        auto* d_b = arena.allocate(p_sz, 64);
+        auto* d_x = arena.allocate(x_h.size() * sizeof(bf16), 64);
+        auto* d_y = arena.allocate(static_cast<size_t>(M) * N * sizeof(bf16), 64);
+        ctx.copy_sync(d_w, packed.data(), packed.size() * sizeof(uint32_t));
+        if (param_bf16) {
+            ctx.copy_sync(d_s, scales_b.data(), p_sz);
+            ctx.copy_sync(d_b, biases_b.data(), p_sz);
+        } else {
+            ctx.copy_sync(d_s, scales_f32.data(), p_sz);
+            ctx.copy_sync(d_b, biases_f32.data(), p_sz);
+        }
+        ctx.copy_sync(d_x, x_h.data(), x_h.size() * sizeof(bf16));
+        const DType p_dt = param_bf16 ? DType::BF16 : DType::F32;
+        auto vw = TensorView::make_2d(d_w, N, packed_cols, DType::U32);
+        auto vs = TensorView::make_2d(d_s, N, ng, p_dt);
+        auto vb = TensorView::make_2d(d_b, N, ng, p_dt);
+        auto vx = TensorView::make_2d(d_x, M, K, DType::BF16);
+        auto vy = TensorView::make_2d(d_y, M, N, DType::BF16);
+
+        gemm_mlx_affine_bf16(ctx, vx, vw, vs, vb, vy, bits, 64);
+        ctx.sync_compute();
+        std::vector<bf16> got(static_cast<size_t>(M) * N);
+        ctx.copy_sync(got.data(), d_y, got.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_gemm_eager").c_str(), got, y_ref, 5e-2f, 2e-2f);
+
+        gemv_mlx_affine_bf16(ctx, vw, vs, vb, vx, vy, bits, 64);
+        ctx.sync_compute();
+        ctx.copy_sync(got.data(), d_y, got.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_gemv_eager").c_str(), got, y_ref, 5e-2f, 2e-2f);
+
+        ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
+        detail::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, 64);
+        zeCommandListClose(cl);
+        zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
+        ctx.sync_compute();
+        zeCommandListDestroy(cl);
+        ctx.copy_sync(got.data(), d_y, got.size() * sizeof(bf16));
+        check_close((std::string(tag) + "_gemm_l0").c_str(), got, y_ref, 5e-2f, 2e-2f);
+    }
+
+    // ============================================================
+    // Benchmark Harness (L0 Regular Command List Replay)
+    // ============================================================
+
+    struct BenchStats {
+        double median_us = 0.0;
+        double p10_us = 0.0;
+        double p90_us = 0.0;
+    };
+
+    template <typename AppendFn>
+    BenchStats bench_l0_op(Context& ctx, int warmup, int iters, int batch, AppendFn&& append_fn) {
+        ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        ze_command_list_handle_t cl_check = nullptr;
+        if (zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl) != ZE_RESULT_SUCCESS) {
+            std::printf("[ERR] zeCommandListCreate failed\n");
+            return {};
+        }
+        for (int b = 0; b < batch; ++b) {
+            append_fn(cl);
+            if (b + 1 < batch) {
+                zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
+            }
+        }
+        zeCommandListClose(cl);
+
+        for (int i = 0; i < warmup; ++i) {
+            zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
+            ctx.sync_compute();
+        }
+        std::vector<double> samples;
+        samples.reserve(static_cast<size_t>(iters));
+        for (int i = 0; i < iters; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
+            ctx.sync_compute();
+            const auto t1 = std::chrono::steady_clock::now();
+            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / batch;
+            samples.push_back(us);
+        }
+        zeCommandListDestroy(cl);
+        (void)cl_check;
+        std::sort(samples.begin(), samples.end());
+        auto pct = [&](double p) -> double {
+            const size_t idx = std::min(samples.size() - 1,
+                                        static_cast<size_t>(std::round(p * (samples.size() - 1))));
+            return samples[idx];
+        };
+        return BenchStats{pct(0.5), pct(0.1), pct(0.9)};
+    }
+
+    struct BenchBufs {
+        DeviceArena arena;
+        void* d_w = nullptr;
+        void* d_s = nullptr;
+        void* d_b = nullptr;
+        void* d_x = nullptr;
+        void* d_y = nullptr;
+        explicit BenchBufs(Context& ctx, size_t max_bytes) : arena(ctx, max_bytes) {}
+    };
+
+    void run_bench_case(Context& ctx, BenchBufs& bufs, const char* name,
+                        int bits, bool param_bf16, int M, int N, int K,
+                        int mode, /*0=gemv, 1=gemm, 2=split4_gemv, 3=gu_swiglu_gemv, 4=split4_gu_swiglu*/
+                        int iters, const std::string& filter) {
+        if (!filter.empty() && std::string(name).find(filter) == std::string::npos) {
+            return;
+        }
+        const int gs = 64;
+        const bool is_gu = (mode == 3 || mode == 4);
+        const int w_rows = is_gu ? (2 * N) : N;
+        const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
+        const int ng = K / gs;
+        const size_t w_bytes = static_cast<size_t>(w_rows) * packed_cols * sizeof(uint32_t);
+        const size_t p_elem = param_bf16 ? sizeof(bf16) : sizeof(float);
+        const size_t p_bytes = static_cast<size_t>(w_rows) * ng * p_elem;
+        const size_t x_bytes = static_cast<size_t>(M) * K * sizeof(bf16);
+        const size_t y_bytes = static_cast<size_t>(M) * N * sizeof(bf16);
+
+        bufs.arena.reset();
+        void* d_w = bufs.arena.allocate(w_bytes, 256);
+        void* d_s = bufs.arena.allocate(p_bytes, 256);
+        void* d_b = bufs.arena.allocate(p_bytes, 256);
+        void* d_x = bufs.arena.allocate(x_bytes, 256);
+        void* d_y = bufs.arena.allocate(y_bytes, 256);
+
+        const DType p_dt = param_bf16 ? DType::BF16 : DType::F32;
+        auto vw = TensorView::make_2d(d_w, w_rows, packed_cols, DType::U32);
+        auto vs = TensorView::make_2d(d_s, w_rows, ng, p_dt);
+        auto vb = TensorView::make_2d(d_b, w_rows, ng, p_dt);
+        auto vx = TensorView::make_2d(d_x, M, K, DType::BF16);
+        auto vy = TensorView::make_2d(d_y, M, N, DType::BF16);
+
+        const int batch = (w_bytes > (256u << 20) || M >= 128) ? 2 : 5;
+        const int warmup = (w_bytes > (256u << 20)) ? 3 : 5;
+        std::string kname;
+
+        BenchStats st = bench_l0_op(ctx, warmup, iters, batch, [&](ze_command_list_handle_t cl) {
+            if (mode == 0) {
+                kname = detail::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs, vb, vx, vy, bits, gs);
+            } else if (mode == 1) {
+                kname = detail::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, gs);
+            } else if (mode == 2) {
+                for (int off = 0; off < M; off += 4) {
+                    const int chunk = std::min(4, M - off);
+                    auto cx = TensorView::make_2d(
+                        static_cast<bf16*>(d_x) + static_cast<size_t>(off) * K, chunk, K, DType::BF16);
+                    auto cy = TensorView::make_2d(
+                        static_cast<bf16*>(d_y) + static_cast<size_t>(off) * N, chunk, N, DType::BF16);
+                    kname = detail::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs, vb, cx, cy, bits, gs);
+                }
+            } else if (mode == 3) {
+                kname = detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vw, vs, vb, vx, vy, bits, gs);
+            } else if (mode == 4) {
+                for (int off = 0; off < M; off += 4) {
+                    const int chunk = std::min(4, M - off);
+                    auto cx = TensorView::make_2d(
+                        static_cast<bf16*>(d_x) + static_cast<size_t>(off) * K, chunk, K, DType::BF16);
+                    auto cy = TensorView::make_2d(
+                        static_cast<bf16*>(d_y) + static_cast<size_t>(off) * N, chunk, N, DType::BF16);
+                    kname = detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vw, vs, vb, cx, cy, bits, gs);
+                }
+            }
+        });
+
+        // Total DRAM weight+param+activation+out bytes (minimum theoretical once-read)
+        const double total_bytes = static_cast<double>(w_bytes + 2 * p_bytes + x_bytes + y_bytes);
+        const double gb_s = (st.median_us > 0.0) ? (total_bytes / (st.median_us * 1e3)) : 0.0;
+        const double flops = 2.0 * static_cast<double>(M) * static_cast<double>(w_rows) * static_cast<double>(K);
+        const double tflops = (st.median_us > 0.0) ? (flops / (st.median_us * 1e6)) : 0.0;
+        std::printf("%-42s %7.2f us [%6.2f,%6.2f]  %6.1f GB/s  %6.2f TF/s  (%s)\n",
+                    name, st.median_us, st.p10_us, st.p90_us, gb_s, tflops, kname.c_str());
+    }
+
+    void run_benchmarks(Context& ctx, int iters, const std::string& filter) {
+        std::printf("\n=== Aurex MLX Affine Benchmark (Muse-Glimmer-1.5 + DFlash2 + Regression) ===\n");
+        std::printf("%-42s %10s %16s  %11s  %11s  %s\n",
+                    "Case", "Median", "[p10,p90]", "Eff BW", "Eff TF/s", "Kernel");
+        std::printf("----------------------------------------------------------------------------------------------------\n");
+
+        // Largest single shape: lm_head [202048, 6656] 4-bit ~= 756 MB + M=512 C ~= 207 MB -> ~1.1 GB arena
+        BenchBufs bufs(ctx, static_cast<size_t>(1400) * 1024 * 1024);
+
+        // Zero-init once isn't needed for random-free throughput, but initialize small regions to avoid NaNs/denorms
+        {
+            const size_t init_bytes = bufs.arena.capacity();
+            void* p = bufs.arena.allocate(init_bytes, 256);
+            ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+            ze_command_list_handle_t cl = nullptr;
+            zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
+            const uint8_t pat = 0x3C;
+            zeCommandListAppendMemoryFill(cl, p, &pat, 1, init_bytes, nullptr, 0, nullptr);
+            zeCommandListClose(cl);
+            zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
+            ctx.sync_compute();
+            zeCommandListDestroy(cl);
+            bufs.arena.reset();
+        }
+
+        // 1. Muse-Glimmer-1.5 Target M=1 Decode (4-bit, gs=64, BF16 params)
+        run_bench_case(ctx, bufs, "mg_m1_qkvg_8704x6656",        4, true, 1,   8704,  6656, 0, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_o_6656x4096",           4, true, 1,   6656,  4096, 0, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_gu_swiglu_19968x6656",  4, true, 1,  19968,  6656, 3, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_down_6656x19968",       4, true, 1,   6656, 19968, 0, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_lmhead_202048x6656",    4, true, 1, 202048,  6656, 0, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m1_fc_6656x33280",        4, true, 1,   6656, 33280, 0, iters, filter);
+
+        // 2. DFlash2 Draft M=15 (proposals) & Target/Draft M=16 (block_size)
+        run_bench_case(ctx, bufs, "df2_m15_sel_256x6656_s4",     4, true, 15,    256,  6656, 2, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_sel_256x6656_gemm",   4, true, 15,    256,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_lmh_202048x6656_s4",  4, true, 15, 202048,  6656, 2, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_lmh_202048x6656_gemm",4, true, 15, 202048,  6656, 1, iters, filter);
+
+        run_bench_case(ctx, bufs, "mg_m16_qkvg_8704x6656_s4",    4, true, 16,   8704,  6656, 2, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_qkvg_8704x6656_gemm",  4, true, 16,   8704,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m16_q_4096x6656_gemm",    4, true, 16,   4096,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m16_kv_1024x6656_gemm",   4, true, 16,   1024,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_o_6656x4096_gemm",     4, true, 16,   6656,  4096, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_gu_39936x6656_gemm",   4, true, 16,  39936,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_gu_sw_19968x6656_s4",  4, true, 16,  19968,  6656, 4, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_gu_sw_19968x6656_1p",  4, true, 16,  19968,  6656, 3, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_down_6656x19968_gemm", 4, true, 16,   6656, 19968, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m16_fc_6656x33280_gemm",  4, true, 16,   6656, 33280, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_lmh_202048x6656_gemm", 4, true, 16, 202048,  6656, 1, iters, filter);
+        // F32 scales/biases checks (fractional_q4 assistant)
+        run_bench_case(ctx, bufs, "df2_m16_fc_f32_gemm",         4, false, 16,  6656, 33280, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_sel_f32_gemm",        4, false, 15,   256,  6656, 1, iters, filter);
+
+        // 3. Muse-Glimmer-1.5 Prefill M=64, 128, 256, 512
+        for (int M : {64, 128, 256, 512}) {
+            const std::string p = "mg_m" + std::to_string(M) + "_";
+            run_bench_case(ctx, bufs, (p + "qkvg_8704x6656").c_str(),  4, true, M,  8704,  6656, 1, iters, filter);
+            run_bench_case(ctx, bufs, (p + "o_6656x4096").c_str(),     4, true, M,  6656,  4096, 1, iters, filter);
+            run_bench_case(ctx, bufs, (p + "gu_39936x6656").c_str(),   4, true, M, 39936,  6656, 1, iters, filter);
+            run_bench_case(ctx, bufs, (p + "down_6656x19968").c_str(), 4, true, M,  6656, 19968, 1, iters, filter);
+        }
+        run_bench_case(ctx, bufs, "mg_m512_lmh_202048x6656",      4, true, 512, 202048, 6656, 1, iters, filter);
+
+        // 4. Regression guard shapes (Qwen3/3.5/4, 3/4/6/8-bit)
+        run_bench_case(ctx, bufs, "reg_4b_m1_6144x1024",   4, true,   1, 6144, 1024, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m1_1024x3584",   4, true,   1, 1024, 3584, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m8_2048x6144",   4, true,   8, 2048, 6144, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m8_gu_6144x2048",4, true,   8, 6144, 2048, 3, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m128_3584x1024", 4, true, 128, 3584, 1024, 1, iters, filter);
+        run_bench_case(ctx, bufs, "reg_3b_m1_1024x3072",   3, true,   1, 1024, 3072, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_6b_m1_1024x3584",   6, true,   1, 1024, 3584, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_8b_m1_1024x3584",   8, true,   1, 1024, 3584, 0, iters, filter);
+    }
+
     } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool do_bench = false;
+    bool bench_only = false;
+    int bench_iters = 20;
+    std::string filter;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            do_bench = true;
+        } else if (std::strcmp(argv[i], "--bench-only") == 0) {
+            do_bench = true;
+            bench_only = true;
+        } else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+            bench_iters = std::max(5, std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--filter") == 0 && i + 1 < argc) {
+            filter = argv[++i];
+        }
+    }
+
+    try {
     Context ctx;
+    if (!bench_only) {
     std::printf("=== Aurex MLX Affine 4-bit / 8-bit Kernel & L0 Graph Tests ===\n");
 
     // 4-bit BF16 params (native Qwen3-0.6B / Qwen3.5-0.8B shapes)
@@ -922,6 +1307,35 @@ int main() {
         test_gate_up_swiglu_r8_one(ctx, bits, 6144, 2048, (p + "_r8_gu_6144x2048").c_str());
     }
 
+    std::printf("\n=== Small-M (M=15/16) Direct-Register XMX dpas<8,8> & Fused SwiGLU Tests ===\n");
+    for (int bits : {2, 3, 4, 5, 6, 8}) {
+        const std::string p = "mlx" + std::to_string(bits);
+        test_smallm_gemm_one(ctx, bits, true, 15,  256, 2048, (p + "_m15_ks16_256x2048").c_str());
+        test_smallm_gemm_one(ctx, bits, true, 16, 1024, 1024, (p + "_m16_ks4_1024x1024").c_str());
+        test_smallm_gemm_one(ctx, bits, true, 16, 4101, 1024, (p + "_m16_ks1_unalign_4101x1024").c_str());
+        test_gate_up_swiglu_m16_one(ctx, bits, true, 16, 1029, 1024, (p + "_m16_gu_unalign_1029x1024").c_str());
+    }
+    test_smallm_gemm_one(ctx, 4, false, 15,  256, 2048, "mlx4_f32_m15_ks16_256x2048");
+    test_smallm_gemm_one(ctx, 4, false, 16, 1024, 1024, "mlx4_f32_m16_ks4_1024x1024");
+    test_smallm_gemm_one(ctx, 4, false, 16, 4096, 1024, "mlx4_f32_m16_ks1_4096x1024");
+    test_gate_up_swiglu_m16_one(ctx, 4, false, 16, 1024, 1024, "mlx4_f32_m16_gu_1024x1024");
+    test_smallm_gemm_one(ctx, 4, true, 13, 1024, 1024, "mlx4_m13_ks4_1024x1024");
+    test_smallm_gemm_one(ctx, 4, true, 5, 4096, 1024, "mlx4_m5_ks1_4096x1024");
+    // Explicit coverage for 4-bit Direct-Register Burst KSplit={1,2,4} and BurstGu (BF16 & F32,
+    // both scalar K=128 and vectorized K=512 S/B paths, plus unaligned M/N tails).
+    test_smallm_gemm_one(ctx, 4, true,  15, 16389, 128, "mlx4_bf16_m15_b_k1_unalign_16389x128");
+    test_smallm_gemm_one(ctx, 4, false, 16, 16384, 128, "mlx4_f32_m16_b_k1_16384x128");
+    test_smallm_gemm_one(ctx, 4, true,  16,  6656, 512, "mlx4_bf16_m16_b_k2_6656x512");
+    test_smallm_gemm_one(ctx, 4, false, 15,  6661, 512, "mlx4_f32_m15_b_k2_unalign_6661x512");
+    test_gate_up_swiglu_m16_one(ctx, 4, true,  15, 4101, 128, "mlx4_bf16_m15_b_gu_unalign_4101x128");
+    test_gate_up_swiglu_m16_one(ctx, 4, false, 16, 4096, 512, "mlx4_f32_m16_b_gu_4096x512");
+    test_gate_up_swiglu_m16_one(ctx, 4, true,  16, 4096, 512, "mlx4_bf16_m16_b_gu_4096x512");
+    } // !bench_only
+
+    if (do_bench) {
+        run_benchmarks(ctx, bench_iters, filter);
+    }
+
     std::printf("\n=== Kernel Diagnostics (Spill & Private Mem Gate) ===\n");
     ctx.dump_kernel_diagnostics();
 
@@ -931,4 +1345,8 @@ int main() {
     }
     std::printf("\nALL MLX QUANT TESTS PASSED!\n");
     return 0;
+    } catch (const std::exception& e) {
+        std::printf("\n[EXCEPTION] %s\n", e.what());
+        return 2;
+    }
 }

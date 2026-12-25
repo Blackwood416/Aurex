@@ -58,7 +58,8 @@ void embedding_lookup_mlx_affine_bf16(Context& ctx,
 // Weight-only MLX affine GEMV:
 //   Y[rows, N] = X[rows, K] @ dequant(W_packed, scales, biases)^T
 // Supports 1D x[K]/y[N] (rows=1) or 2D X[rows, K]/Y[rows, N] (ESIMD fast path for
-// rows in {1, 2, 3, 4, 7, 8}, group_size == 64, K % 256 == 0).
+// rows in {1..4, 7, 8} with group_size == 64, K % 256 == 0, and XMX dpas<8,8>
+// single-pass small-M path for rows in {5, 6, 9..16} with group_size == 64, K % 64 == 0).
 void gemv_mlx_affine_bf16(Context& ctx,
                           const TensorView& W_packed,
                           const TensorView& scales,
@@ -67,7 +68,7 @@ void gemv_mlx_affine_bf16(Context& ctx,
                           const TensorView& y,
                           int bits, int group_size = 64);
 
-// Fused MLX affine Gate+Up GEMV + SwiGLU (rows in {1, 2, 3, 4, 7, 8}):
+// Fused MLX affine Gate+Up GEMV + SwiGLU (rows in {1..16}):
 //   W_packed: [2*ff_dim, K_packed], scales/biases: [2*ff_dim, K/group_size]
 //   x: [rows, K] or [K] BF16, y: [rows, ff_dim] or [ff_dim] BF16
 void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
@@ -81,7 +82,8 @@ void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
 // Weight-only MLX affine GEMM:
 //   C[M, N] = A[M, K] @ dequant(W_packed, scales, biases)^T
 // Uses ESIMD XMX dpasw<8,8> on-the-fly dequantization in SLM staging (zero extra buffer)
-// for group_size == 64 and K % 64 == 0; dispatches GEMV for M <= 4.
+// for group_size == 64 and K % 64 == 0; dispatches GEMV for M <= 4 and dedicated
+// small-M direct-register XMX dpas<8,8> for 5 <= M <= 16.
 void gemm_mlx_affine_bf16(Context& ctx,
                           const TensorView& A,
                           const TensorView& W_packed,
@@ -89,6 +91,18 @@ void gemm_mlx_affine_bf16(Context& ctx,
                           const TensorView& biases,
                           const TensorView& C,
                           int bits, int group_size = 64);
+
+// Fused weight-only MLX affine Gate+Up GEMM + SwiGLU:
+//   W_packed: [2*ff_dim, K_packed], scales/biases: [2*ff_dim, K/group_size]
+//   A: [M, K] BF16, C: [M, ff_dim] BF16
+// Uses single-pass XMX dpas<8,8> for 5 <= M <= 16 and fused tiled XMX for M > 16.
+void gemm_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
+                                         const TensorView& A,
+                                         const TensorView& W_packed,
+                                         const TensorView& scales,
+                                         const TensorView& biases,
+                                         const TensorView& C,
+                                         int bits, int group_size = 64);
 
 // =========================================================================
 // MLX 4-bit (group_size=64, BF16 scales/biases) Hyper-Connection & MoE Ops
@@ -251,6 +265,12 @@ std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
     int bits, int group_size = 64);
 
 std::string append_gemm_mlx_affine_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& A, const TensorView& W_packed,
+    const TensorView& scales, const TensorView& biases,
+    const TensorView& C, int bits, int group_size = 64);
+
+std::string append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& A, const TensorView& W_packed,
     const TensorView& scales, const TensorView& biases,
