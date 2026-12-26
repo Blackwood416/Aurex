@@ -426,6 +426,140 @@ void test_moe_mxfp4(Context& ctx, int L, int Eh, const char* tag) {
     }
 }
 
+void pack_w2_row_to_col_ref(const std::vector<uint32_t>& w_row_u32,
+                            const std::vector<uint8_t>& s_row,
+                            std::vector<uint32_t>& w_col_u32,
+                            std::vector<uint8_t>& s_col,
+                            int L, int Eh) {
+    const auto* src_w = reinterpret_cast<const uint8_t*>(w_row_u32.data());
+    w_col_u32.assign(static_cast<size_t>(Eh) * (L / 8), 0u);
+    auto* dst_w = reinterpret_cast<uint8_t*>(w_col_u32.data());
+    const int src_stride = Eh / 2;
+    const int dst_stride = L / 2;
+    for (int l = 0; l < L; ++l) {
+        for (int k = 0; k < Eh; ++k) {
+            const uint8_t sb = src_w[static_cast<size_t>(l) * src_stride + (k >> 1)];
+            const uint8_t code = (k & 1) ? (sb >> 4) : (sb & 0xFu);
+            uint8_t& db = dst_w[static_cast<size_t>(k) * dst_stride + (l >> 1)];
+            if (l & 1) db = static_cast<uint8_t>((db & 0x0Fu) | (code << 4));
+            else       db = static_cast<uint8_t>((db & 0xF0u) | code);
+        }
+    }
+    const int groups = Eh / 32;
+    s_col.assign(static_cast<size_t>(groups) * L, 0u);
+    for (int l = 0; l < L; ++l) {
+        for (int g = 0; g < groups; ++g) {
+            s_col[static_cast<size_t>(g) * L + l] = s_row[static_cast<size_t>(l) * groups + g];
+        }
+    }
+}
+
+void test_grouped_mxfp4_w2_col(Context& ctx, int L, int Eh, const char* tag, bool extreme_scales) {
+    constexpr int num_experts = 4;
+    // Empty bucket at e=1, non-64 row count (67) at e=2, small count (3) at e=0, 2 rows at e=3
+    const std::vector<int32_t> offsets = {0, 3, 3, 70, 72};
+    const int total_rows = offsets.back();
+    std::mt19937 rng(extreme_scales ? 9991u : (1337u + static_cast<unsigned>(L)));
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    DeviceArena arena(ctx, 192 * 1024 * 1024);
+    std::vector<std::vector<float>> w2r(num_experts);
+    std::vector<MoeMxfp4SlotDesc> slots_h(num_experts);
+    static constexpr uint8_t kEdgeScales[7] = {0, 1, 2, 127, 252, 253, 254};
+
+    for (int e = 0; e < num_experts; ++e) {
+        std::vector<uint32_t> wp;
+        std::vector<uint8_t> ws;
+        if (extreme_scales) {
+            wp.resize(static_cast<size_t>(L) * (Eh / 8));
+            ws.resize(static_cast<size_t>(L) * (Eh / 32));
+            for (auto& v : wp) v = rng();
+            for (size_t i = 0; i < ws.size(); ++i) {
+                const uint8_t sc = kEdgeScales[i % 7];
+                ws[i] = sc;
+                if (sc >= 253) {
+                    // Keep E2M1 magnitude <= 1.0 (codes 0,1,2,8,9,10) so e=253/254 remain finite FP32 (<= 2^127 < FLT_MAX).
+                    const size_t n_row = i / static_cast<size_t>(Eh / 32);
+                    const size_t grp = i % static_cast<size_t>(Eh / 32);
+                    for (size_t w = 0; w < 4; ++w) {
+                        uint32_t word = 0u;
+                        for (int j = 0; j < 8; ++j) {
+                            const uint32_t c = (rng() & 8u) | (rng() % 3u); // {0, 0.5, 1.0} with sign
+                            word |= (c << (j * 4));
+                        }
+                        wp[n_row * static_cast<size_t>(Eh / 8) + grp * 4 + w] = word;
+                    }
+                }
+            }
+            if (e == 2 && ws.size() >= 64) {
+                // Force exact edge scales in expert 2's first tile with safe codes
+                for (size_t i = 0; i < ws.size(); ++i) {
+                    const uint8_t sc = (i % 4 == 0) ? uint8_t(0) : ((i % 4 == 1) ? uint8_t(1) : ((i % 4 == 2) ? uint8_t(2) : uint8_t(126)));
+                    ws[i] = sc;
+                }
+                for (int idx : {3, 17, 31}) {
+                    ws[idx] = (idx == 3) ? uint8_t(253) : ((idx == 17) ? uint8_t(254) : uint8_t(252));
+                    const size_t n_row = static_cast<size_t>(idx) / static_cast<size_t>(Eh / 32);
+                    const size_t grp = static_cast<size_t>(idx) % static_cast<size_t>(Eh / 32);
+                    for (size_t w = 0; w < 4; ++w) {
+                        wp[n_row * static_cast<size_t>(Eh / 8) + grp * 4 + w] = 0x21029810u; // magnitudes <= 1.0
+                    }
+                }
+            }
+        } else {
+            std::vector<float> wf(static_cast<size_t>(L) * Eh);
+            for (auto& v : wf) v = dist(rng);
+            quantize_mxfp4_host(wf.data(), L, Eh, wp, ws);
+        }
+        w2r[e] = ref_dequant(wp, ws, L, Eh);
+        std::vector<uint32_t> w_col;
+        std::vector<uint8_t> s_col;
+        pack_w2_row_to_col_ref(wp, ws, w_col, s_col, L, Eh);
+        auto* dw = arena.allocate(w_col.size() * 4, 64);
+        auto* ds = arena.allocate(s_col.size(), 64);
+        ctx.copy_sync(dw, w_col.data(), w_col.size() * 4);
+        ctx.copy_sync(ds, s_col.data(), s_col.size());
+        slots_h[e] = {nullptr, nullptr, static_cast<const uint32_t*>(dw), static_cast<const uint8_t*>(ds)};
+    }
+
+    std::vector<bf16> a_h(static_cast<size_t>(total_rows) * Eh);
+    for (auto& v : a_h) v = bf16(extreme_scales ? (dist(rng) * 1e-6f) : (dist(rng) * 2.0f));
+    if (extreme_scales) {
+        // Make expert 2 inputs tiny so e=253/254 remain finite FP32
+        for (int r = offsets[2]; r < offsets[3]; ++r)
+            for (int k = 0; k < Eh; ++k) a_h[static_cast<size_t>(r) * Eh + k] = bf16(dist(rng) * 1e-20f);
+    }
+
+    std::vector<float> ref(static_cast<size_t>(total_rows) * L, 0.0f);
+    for (int e = 0; e < num_experts; ++e) {
+        for (int r = offsets[e]; r < offsets[e + 1]; ++r) {
+            for (int l = 0; l < L; ++l) {
+                double dot = 0.0;
+                for (int k = 0; k < Eh; ++k) {
+                    dot += static_cast<double>(static_cast<float>(a_h[static_cast<size_t>(r) * Eh + k])) *
+                           static_cast<double>(w2r[e][static_cast<size_t>(l) * Eh + k]);
+                }
+                ref[static_cast<size_t>(r) * L + l] = static_cast<float>(dot);
+            }
+        }
+    }
+
+    auto* d_slots = static_cast<MoeMxfp4SlotDesc*>(arena.allocate(slots_h.size() * sizeof(MoeMxfp4SlotDesc), 64));
+    auto* d_off = static_cast<int32_t*>(arena.allocate(offsets.size() * 4, 64));
+    auto* d_a = static_cast<bf16*>(arena.allocate(a_h.size() * 2, 64));
+    auto* d_o = static_cast<float*>(arena.allocate(ref.size() * 4, 64));
+    ctx.copy_sync(d_slots, slots_h.data(), slots_h.size() * sizeof(MoeMxfp4SlotDesc));
+    ctx.copy_sync(d_off, offsets.data(), offsets.size() * 4);
+    ctx.copy_sync(d_a, a_h.data(), a_h.size() * 2);
+
+    grouped_mxfp4_w2_col_f32(ctx, d_a, d_slots, d_off, d_o, num_experts, total_rows, L, Eh);
+    ctx.sync_compute();
+
+    std::vector<float> got(ref.size());
+    ctx.copy_sync(got.data(), d_o, got.size() * 4);
+    check_close_f32(tag, got, ref, extreme_scales ? 1e-4f : 5e-2f, 2e-2f);
+}
+
 void test_gemm_extreme_scales(Context& ctx) {
     // Exercise both fast integer path (e in [2, 252]) and slow FP32 path (e in {0, 1, 253, 254})
     const int M = 64, N = 128, K = 128;
@@ -998,10 +1132,11 @@ void run_benchmarks(Context& ctx, const char* filter) {
         {1024, 8,  "grp_r1024_e8_128row"},
     };
     for (const auto& gc : grp_cases) {
-        char n1[64], n2[64];
+        char n1[64], n2[64], n3[64];
         std::snprintf(n1, sizeof(n1), "%s_w1", gc.name);
         std::snprintf(n2, sizeof(n2), "%s_w2", gc.name);
-        if (!match(n1) && !match(n2)) continue;
+        std::snprintf(n3, sizeof(n3), "%s_w2col", gc.name);
+        if (!match(n1) && !match(n2) && !match(n3)) continue;
         const size_t gs = arena.used();
         std::vector<int32_t> off(static_cast<size_t>(kNumExperts + 1), 0);
         int cur = 0;
@@ -1034,6 +1169,14 @@ void run_benchmarks(Context& ctx, const char* filter) {
             });
             std::printf("%-34s %10.2f %10.2f %10.2f %6.2f TFLOP/s\n",
                         n2, st.med_us, st.p10_us, st.p90_us, flops / (st.med_us * 1e-6) / 1e12);
+        }
+        if (match(n3)) {
+            const auto st = measure_us(ctx, [&]() {
+                grouped_mxfp4_w2_col_f32(ctx, d_gh, d_slots, d_off, d_go,
+                                         kNumExperts, gc.total_rows, L, Eh);
+            });
+            std::printf("%-34s %10.2f %10.2f %10.2f %6.2f TFLOP/s\n",
+                        n3, st.med_us, st.p10_us, st.p90_us, flops / (st.med_us * 1e-6) / 1e12);
         }
         arena.rewind(gs);
     }
@@ -1183,6 +1326,10 @@ int main(int argc, char** argv) {
         test_moe_mxfp4(ctx, 128, 256, "moe_128x256");
         test_moe_mxfp4(ctx, 192, 192, "moe_grp64_192x192");
         test_moe_mxfp4(ctx, 768, 4096, "moe_nano_768x4096");
+        test_grouped_mxfp4_w2_col(ctx, 192, 128, "grp_w2col_64_192x128", false);
+        test_grouped_mxfp4_w2_col(ctx, 768, 4096, "grp_w2col_128_768x4096", false);
+        test_grouped_mxfp4_w2_col(ctx, 192, 128, "grp_w2col_64_edges", true);
+        test_grouped_mxfp4_w2_col(ctx, 256, 128, "grp_w2col_128_edges", true);
         test_moe_w2_ks4_d1(ctx);
         test_l0_appenders(ctx);
 

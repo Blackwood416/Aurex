@@ -140,6 +140,25 @@ sycl::event grouped_mxfp4_w2_f32(
     int Eh,
     const sycl::event* dep_event = nullptr);
 
+// Zero-transpose column-major OCP MXFP4 Grouped W2 GEMM (BF16 x MXFP4_col -> F32):
+//   slots[e].w2_weight is column-major [Eh, L/8] u32 (i.e. [K, N/2] bytes, LSB-first:
+//     low nibble = col 2j, high nibble = col 2j+1).
+//   slots[e].w2_scales is column-major [Eh/32, L] u8 (i.e. [K/32, N] E8M0 scales).
+//   For each expert e in [0, num_experts), rows [offsets[e], offsets[e+1]):
+//     Out[row, l] = dot(A[row, :], dequant(slots[e].w2_col[:, l]))
+// Requires L % 64 == 0, Eh % 64 == 0.
+sycl::event grouped_mxfp4_w2_col_f32(
+    Context& ctx,
+    const bf16* A,
+    const MoeMxfp4SlotDesc* slots,
+    const int32_t* offsets,
+    float* Out,
+    int num_experts,
+    int total_rows,
+    int L,
+    int Eh,
+    const sycl::event* dep_event = nullptr);
+
 // Device-routed MXFP4 MoE W1 + clamped_relu2 (avoids host D2H/H2D round-trip).
 // For d in [0, num_tokens * top_k):
 //   exp_id = router_ids[d]; slot = (exp_id >= 0) ? layer_slot_map[exp_id] : -1;

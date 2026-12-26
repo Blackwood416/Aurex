@@ -1804,6 +1804,333 @@ struct EsimdGroupedMxfp4W2Kernel {
 };
 
 // ============================================================
+// 5b. Zero-Transpose Column-Major W2_col Grouped MXFP4 XMX
+//     w2_weight: [K=Eh, N/2=L/2] bytes (LSB-first: low nibble=col 2j, high nibble=col 2j+1)
+//     w2_scales: [K/32=Eh/32, N=L] bytes (OCP E8M0 per column)
+// ============================================================
+
+template <int N>
+SYCL_ESIMD_FUNCTION inline esimd_simd<uint16_t, N> dequant_mxfp4_col_to_bf16_u16(
+    esimd_simd<uint8_t, N / 2> raw,
+    esimd_simd<uint8_t, N> sc) {
+    static_assert(N == 16 || N == 32);
+    esimd_simd<uint16_t, N> sc16 = esimd::convert<uint16_t>(sc);
+    esimd_simd<uint16_t, N> diff = sc16 - uint16_t(2);
+    esimd_simd<uint16_t, N / 2> dmax = esimd::max(
+        diff.template select<N / 2, 1>(0).read(),
+        diff.template select<N / 2, 1>(N / 2).read());
+    esimd_simd<uint16_t, N / 4> dmax2 = esimd::max(
+        dmax.template select<N / 4, 1>(0).read(),
+        dmax.template select<N / 4, 1>(N / 4).read());
+    esimd_simd<uint16_t, N / 8> dmax4 = esimd::max(
+        dmax2.template select<N / 8, 1>(0).read(),
+        dmax2.template select<N / 8, 1>(N / 8).read());
+    uint16_t bad = 0;
+    if constexpr (N == 32) {
+        bad = std::max(std::max<uint16_t>(dmax4[0], dmax4[1]),
+                       std::max<uint16_t>(dmax4[2], dmax4[3]));
+    } else {
+        bad = std::max<uint16_t>(dmax4[0], dmax4[1]);
+    }
+    esimd_simd<uint16_t, N> res;
+    if (bad < uint16_t(251)) {
+        esimd_simd<uint16_t, N> base = (sc16 - uint16_t(1)) << uint16_t(7);
+        esimd_simd<uint16_t, N / 2> be = base.template select<N / 2, 2>(0).read();
+        esimd_simd<uint16_t, N / 2> bo = base.template select<N / 2, 2>(1).read();
+        res.template select<N / 2, 2>(0) = decode_e2m1_bf16_u16_fast<N / 2>(raw & uint8_t(0xFu), be);
+        res.template select<N / 2, 2>(1) = decode_e2m1_bf16_u16_fast<N / 2>(raw >> uint8_t(4), bo);
+        return res;
+    }
+    esimd_simd<uint32_t, N> se = esimd::convert<uint32_t>(sc);
+    esimd_simd<uint32_t, N> sbits = se << uint32_t(23u);
+    sbits.merge(esimd_simd<uint32_t, N>(0x00400000u), se == uint32_t(0u));
+    esimd_simd<float, N> scf = sbits.template bit_cast_view<float>().read();
+    esimd_simd<bf16, N / 2> fe = esimd::convert<bf16>(
+        decode_fp4_e2m1_vec<N / 2>(raw & uint8_t(0xFu)) * scf.template select<N / 2, 2>(0).read());
+    esimd_simd<bf16, N / 2> fo = esimd::convert<bf16>(
+        decode_fp4_e2m1_vec<N / 2>(raw >> uint8_t(4)) * scf.template select<N / 2, 2>(1).read());
+    res.template select<N / 2, 2>(0) = fe.template bit_cast_view<uint16_t>().read();
+    res.template select<N / 2, 2>(1) = fo.template bit_cast_view<uint16_t>().read();
+    return res;
+}
+
+template <int BN>
+SYCL_ESIMD_FUNCTION inline void esimd_mxfp4_w2_col_xmx_tile(
+    int tid,
+    const bf16* A,
+    const uint8_t* W_col,
+    const uint8_t* S_col,
+    float* C,
+    int m_base, int m_end,
+    int n_base, int N, int K) {
+    static_assert(BN == 64 || BN == 128);
+    constexpr int kBM = 64;
+    constexpr int kDpasK = 16;
+    constexpr int kBNtiles = BN / 8;                     // 16 (BN=128) or 8 (BN=64)
+    constexpr int kBOpBytes = 256;                       // 16 * 8 * 2 B
+    constexpr int kABufBytes = kBM * kDpasK * 2;         // 2048 B
+    constexpr int kBBufBytes = kBNtiles * kBOpBytes;     // 4096 B or 2048 B
+    constexpr int kStageBytes = kABufBytes + kBBufBytes; // 6144 B or 4096 B
+
+    constexpr int kNPerChunk = BN / 4;          // 32 (BN=128) or 16 (BN=64)
+    constexpr int kChunkBytes = kNPerChunk / 2; // 16 B or 8 B
+    constexpr int kChunkU32 = kChunkBytes / 4;  // 4 or 2
+    constexpr int kNTilesPerChunk = kNPerChunk / 8; // 4 or 2
+
+    const int kp = tid >> 2;      // 0..7 (k-pair inside kstep=16)
+    const int n_chunk = tid & 3;  // 0..3
+    const int col0 = n_base + n_chunk * kNPerChunk;
+    const int n_byte_off = col0 >> 1;
+
+    const int tid_m = (BN == 128) ? (tid >> 3) : (tid >> 2);
+    const int tid_n = (BN == 128) ? (tid & 7)  : (tid & 3);
+    const int lane_half = tid & 1;
+    const int a_read_off0 = (BN == 128)
+        ? (tid_m * 512 + lane_half * 128)
+        : (tid_m * 256 + lane_half * 128);
+    const int a_read_off1 = a_read_off0 + 256;
+
+    const size_t k_stride = static_cast<size_t>(K);
+    const size_t half_n = static_cast<size_t>(N >> 1);
+    const size_t n_stride = static_cast<size_t>(N);
+    const int nk = K >> 6;
+
+    const int r0 = m_base + tid * 2;
+    const int r1 = r0 + 1;
+    const bool r0_ok = (r0 < m_end);
+    const bool r1_ok = (r1 < m_end);
+    const uint16_t* a_u16 = reinterpret_cast<const uint16_t*>(A);
+    const uint16_t* a_ptr0 = a_u16 + static_cast<size_t>(r0_ok ? r0 : (m_end - 1)) * k_stride;
+    const uint16_t* a_ptr1 = a_u16 + static_cast<size_t>(r1_ok ? r1 : (m_end - 1)) * k_stride;
+
+    constexpr esimd::properties props_a{
+        esimd::alignment<16>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    constexpr esimd::properties props_w{
+        esimd::alignment<(BN == 128) ? 16 : 8>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    constexpr esimd::properties props_s{
+        esimd::alignment<16>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+    esimd_simd<uint16_t, 64> a0, a1, na0, na1;
+    esimd_simd<uint8_t, kChunkBytes> we[4], wo[4], nwe[4], nwo[4];
+    esimd_simd<uint8_t, kNPerChunk> slo, shi, nslo, nshi;
+
+    auto load_a = [&](int kt, esimd_simd<uint16_t, 64>& d0, esimd_simd<uint16_t, 64>& d1) SYCL_ESIMD_FUNCTION {
+        const size_t k_off = static_cast<size_t>(kt) << 6;
+        d0 = r0_ok ? esimd::block_load<uint16_t, 64>(a_ptr0 + k_off, props_a) : esimd_simd<uint16_t, 64>(0);
+        d1 = r1_ok ? esimd::block_load<uint16_t, 64>(a_ptr1 + k_off, props_a) : esimd_simd<uint16_t, 64>(0);
+    };
+    auto load_w = [&](int kt,
+                      esimd_simd<uint8_t, kChunkBytes> (&de)[4],
+                      esimd_simd<uint8_t, kChunkBytes> (&do_)[4],
+                      esimd_simd<uint8_t, kNPerChunk>& ds_lo,
+                      esimd_simd<uint8_t, kNPerChunk>& ds_hi) SYCL_ESIMD_FUNCTION {
+        const size_t k_base = static_cast<size_t>(kt) * 64u + static_cast<size_t>(kp) * 2u;
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const size_t ke = k_base + static_cast<size_t>(ks) * 16u;
+            auto ue = esimd::block_load<uint32_t, kChunkU32>(
+                reinterpret_cast<const uint32_t*>(W_col + ke * half_n + n_byte_off), props_w);
+            auto uo = esimd::block_load<uint32_t, kChunkU32>(
+                reinterpret_cast<const uint32_t*>(W_col + (ke + 1u) * half_n + n_byte_off), props_w);
+            de[ks] = ue.template bit_cast_view<uint8_t>().read();
+            do_[ks] = uo.template bit_cast_view<uint8_t>().read();
+        }
+        const size_t g_lo = static_cast<size_t>(kt) * 2u;
+        ds_lo = esimd::block_load<uint8_t, kNPerChunk>(S_col + g_lo * n_stride + col0, props_s);
+        ds_hi = esimd::block_load<uint8_t, kNPerChunk>(S_col + (g_lo + 1u) * n_stride + col0, props_s);
+    };
+
+    auto store_k16 = [&](int buf, int ks) SYCL_ESIMD_FUNCTION {
+        const int base = buf * kStageBytes;
+        const int ak_off = ks * 16;
+        esimd_simd<uint16_t, 32> ak;
+        ak.template select<16, 1>(0)  = a0.template select<16, 1>(ak_off);
+        ak.template select<16, 1>(16) = a1.template select<16, 1>(ak_off);
+        esimd::slm_block_store<uint16_t, 32>(base + tid * 64, ak);
+
+        const auto& sc = (ks >= 2) ? shi : slo;
+        esimd_simd<uint16_t, kNPerChunk> u16_e = dequant_mxfp4_col_to_bf16_u16<kNPerChunk>(we[ks], sc);
+        esimd_simd<uint16_t, kNPerChunk> u16_o = dequant_mxfp4_col_to_bf16_u16<kNPerChunk>(wo[ks], sc);
+        esimd_simd<uint32_t, kNPerChunk> vnni;
+        vnni.template bit_cast_view<uint16_t>().template select<kNPerChunk, 2>(0) = u16_e;
+        vnni.template bit_cast_view<uint16_t>().template select<kNPerChunk, 2>(1) = u16_o;
+#pragma unroll
+        for (int q = 0; q < kNTilesPerChunk; ++q) {
+            const int ntile = n_chunk * kNTilesPerChunk + q;
+            const int b_slm = base + kABufBytes + ntile * kBOpBytes + kp * 32;
+            esimd::slm_block_store<uint32_t, 8>(b_slm, vnni.template select<8, 1>(q * 8).read());
+        }
+    };
+
+    esimd_simd<float, 64> acc00(0.0f), acc01(0.0f);
+    esimd_simd<float, 64> acc10(0.0f), acc11(0.0f);
+    esimd_simd<bf16, 64> sa0, sa1;
+    esimd_simd<bf16, 128> sb0, sb1;
+    const int sb0_off = kABufBytes + (tid_n * 2 + 0) * kBOpBytes;
+    const int sb1_off = kABufBytes + (tid_n * 2 + 1) * kBOpBytes;
+
+    auto load_slm_ops = [&](int buf) SYCL_ESIMD_FUNCTION {
+        const int base = buf * kStageBytes;
+        sa0 = esimd::slm_block_load<bf16, 64>(base + a_read_off0);
+        if constexpr (BN == 128) {
+            sa1 = esimd::slm_block_load<bf16, 64>(base + a_read_off1);
+        }
+        sb0 = esimd::slm_block_load<bf16, 128>(base + sb0_off);
+        sb1 = esimd::slm_block_load<bf16, 128>(base + sb1_off);
+    };
+    auto compute_ops = [&]() SYCL_ESIMD_FUNCTION {
+        acc00 = esimd::xmx::dpasw<8, 8, float>(acc00, sb0, sa0);
+        if constexpr (BN == 128) {
+            acc10 = esimd::xmx::dpasw<8, 8, float>(acc10, sb0, sa1);
+        }
+        acc01 = esimd::xmx::dpasw<8, 8, float>(acc01, sb1, sa0);
+        if constexpr (BN == 128) {
+            acc11 = esimd::xmx::dpasw<8, 8, float>(acc11, sb1, sa1);
+        }
+    };
+
+    load_a(0, a0, a1);
+    load_w(0, we, wo, slo, shi);
+    store_k16(0, 0);
+    mx_slm_fence_group();
+    esimd::barrier();
+    load_slm_ops(0);
+    store_k16(1, 1);
+    mx_slm_fence_group();
+    mx_sbar_signal();
+
+    for (int kt = 0; kt < nk; ++kt) {
+        compute_ops();
+        if (kt + 1 < nk) load_a(kt + 1, na0, na1);
+        mx_sbar_wait();
+        load_slm_ops(1);
+        store_k16(0, 2);
+        mx_slm_fence_group();
+        mx_sbar_signal();
+
+        compute_ops();
+        if (kt + 1 < nk) load_w(kt + 1, nwe, nwo, nslo, nshi);
+        mx_sbar_wait();
+        load_slm_ops(0);
+        store_k16(1, 3);
+        mx_slm_fence_group();
+        mx_sbar_signal();
+
+        compute_ops();
+        if (kt + 1 < nk) {
+            a0 = na0; a1 = na1;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) { we[ks] = nwe[ks]; wo[ks] = nwo[ks]; }
+            slo = nslo; shi = nshi;
+        }
+        mx_sbar_wait();
+        load_slm_ops(1);
+        if (kt + 1 < nk) {
+            store_k16(0, 0);
+            mx_slm_fence_group();
+            mx_sbar_signal();
+            compute_ops();
+            mx_sbar_wait();
+            load_slm_ops(0);
+            store_k16(1, 1);
+            mx_slm_fence_group();
+            mx_sbar_signal();
+        } else {
+            compute_ops();
+        }
+    }
+
+    const int out_row0 = (BN == 128) ? (m_base + tid_m * 16) : (m_base + tid_m * 8);
+    const int out_col0 = n_base + tid_n * 16;
+    if (out_col0 >= N) return;
+    const bool c_aligned = ((reinterpret_cast<uintptr_t>(C) & 63u) == 0);
+    const bool vec_ok = ((N & 15) == 0) && (out_col0 + 16 <= N) && c_aligned;
+
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+        const int r_a = out_row0 + m;
+        if (r_a < m_end) {
+            esimd_simd<float, 16> row16;
+            row16.template select<8, 1>(0) = acc00.template select<8, 1>(m * 8);
+            row16.template select<8, 1>(8) = acc01.template select<8, 1>(m * 8);
+            store_mxfp4_row_epi<1>(C, r_a, out_col0, N, row16, vec_ok, 16.0f);
+        }
+        if constexpr (BN == 128) {
+            const int r_b = out_row0 + 8 + m;
+            if (r_b < m_end) {
+                esimd_simd<float, 16> row16;
+                row16.template select<8, 1>(0) = acc10.template select<8, 1>(m * 8);
+                row16.template select<8, 1>(8) = acc11.template select<8, 1>(m * 8);
+                store_mxfp4_row_epi<1>(C, r_b, out_col0, N, row16, vec_ok, 16.0f);
+            }
+        }
+    }
+}
+
+template <int BN>
+struct EsimdGroupedMxfp4W2ColKernel {
+    static constexpr int kBM = 64;
+    static constexpr int kWg = 32;
+    static constexpr int kSlmBytes = (BN == 128) ? 12288 : 8192;
+    const bf16* A;
+    const MoeMxfp4SlotDesc* slots;
+    const int32_t* offsets;
+    float* Out;
+    int num_experts;
+    int total_rows;
+    int OutDim;
+    int K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int gid = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_linear_id());
+        const int grid_n = OutDim / BN;
+        const int max_m_tiles = (total_rows / kBM) + num_experts;
+        const int m_tile_idx = gid / grid_n;
+        const int bn = gid - m_tile_idx * grid_n;
+        if (m_tile_idx >= max_m_tiles) return;
+
+        int expert_id = -1;
+        int e_start = 0;
+        int e_end = 0;
+        int local_bm = 0;
+        int tile_acc = 0;
+        for (int e = 0; e < num_experts; ++e) {
+            const int s = offsets[e];
+            const int t = offsets[e + 1];
+            const int cnt = t - s;
+            if (cnt <= 0) continue;
+            const int tiles = (cnt + kBM - 1) / kBM;
+            if (m_tile_idx < tile_acc + tiles) {
+                expert_id = e;
+                local_bm = m_tile_idx - tile_acc;
+                e_start = s;
+                e_end = t;
+                break;
+            }
+            tile_acc += tiles;
+        }
+        if (expert_id < 0) return;
+
+        const MoeMxfp4SlotDesc slot = slots[expert_id];
+        esimd_mxfp4_w2_col_xmx_tile<BN>(
+            tid, A, reinterpret_cast<const uint8_t*>(slot.w2_weight), slot.w2_scales, Out,
+            e_start + local_bm * kBM, e_end, bn * BN, OutDim, K);
+    }
+};
+
+// ============================================================
 // Dispatch helpers (shared between SYCL APIs and L0 appenders)
 // ============================================================
 
@@ -2463,6 +2790,37 @@ sycl::event grouped_mxfp4_w2_f32(
     auto launch = [&]<int BN>() {
         using KTy = EsimdGroupedMxfp4W2Kernel<BN>;
         const std::string key = "esimd_grouped_mxfp4_w2_" + std::to_string(BN) + "_f32";
+        register_diag_once<KTy>(ctx, key, 8);
+        const size_t grid_n = static_cast<size_t>(L / BN);
+        const size_t max_m_tiles = static_cast<size_t>(total_rows / KTy::kBM) + static_cast<size_t>(num_experts);
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(max_m_tiles * grid_n * KTy::kWg), sycl::range<1>(KTy::kWg));
+        return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
+            if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
+            cgh.parallel_for(ndr, KTy{A, slots, offsets, Out, num_experts, total_rows, L, Eh});
+        });
+    };
+    if ((L & 127) == 0) return launch.template operator()<128>();
+    return launch.template operator()<64>();
+}
+
+sycl::event grouped_mxfp4_w2_col_f32(
+    Context& ctx,
+    const bf16* A,
+    const MoeMxfp4SlotDesc* slots,
+    const int32_t* offsets,
+    float* Out,
+    int num_experts,
+    int total_rows,
+    int L,
+    int Eh,
+    const sycl::event* dep_event) {
+    if (!A || !slots || !offsets || !Out || num_experts <= 0 || total_rows <= 0 ||
+        L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0) {
+        throw AurexException("grouped_mxfp4_w2_col_f32: invalid args");
+    }
+    auto launch = [&]<int BN>() {
+        using KTy = EsimdGroupedMxfp4W2ColKernel<BN>;
+        const std::string key = "esimd_grouped_mxfp4_w2_col_" + std::to_string(BN) + "_f32";
         register_diag_once<KTy>(ctx, key, 8);
         const size_t grid_n = static_cast<size_t>(L / BN);
         const size_t max_m_tiles = static_cast<size_t>(total_rows / KTy::kBM) + static_cast<size_t>(num_experts);
