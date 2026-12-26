@@ -21,7 +21,8 @@ namespace aurex {
 //                 bits in {3, 5, 6} -> contiguous little-endian LSB-first bit stream across words
 //                   (3 bytes -> eight 3-bit codes, 5 bytes -> eight 5-bit codes,
 //                    3 bytes -> four 6-bit codes).
-//   - scales, biases: [N, K / group_size], both DType::BF16 or both DType::F32.
+//   - scales, biases: [N, K / group_size], both DType::BF16, both DType::F32, or
+//     (for bits == 8 in dequant/gemv/gemm) both DType::F16.
 //   - Dequantization: w = float32(q) * float32(scale) + float32(bias).
 //   - Accumulation: FP32 accumulation, single round-to-nearest-even to BF16 output.
 

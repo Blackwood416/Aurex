@@ -1363,6 +1363,107 @@ int main(int argc, char** argv) {
     test_gate_up_swiglu_m16_one(ctx, 4, true,   8, 2048, 1024, "mlx4_g256_bf16_m8_gu_2048x1024", 256);
     test_gate_up_swiglu_m16_one(ctx, 4, true,  15, 4101,  512, "mlx4_g256_bf16_m15_b_gu_unalign_4101x512", 256);
     test_gate_up_swiglu_m16_one(ctx, 4, false, 16, 4096,  512, "mlx4_g256_f32_m16_b_gu_4096x512", 256);
+    std::printf("\n=== MLX8 Native DType::F16 Scales/Biases Tests (Eager + L0) ===\n");
+    {
+        auto run_mlx8_f16 = [&](int M, int N, int K, int gs, const char* tag) {
+            std::mt19937 rng(701 + M * 13 + N * 3 + K + gs);
+            std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+            std::vector<float> w_f32(static_cast<size_t>(N) * K);
+            for (auto& v : w_f32) v = dist(rng);
+            std::vector<uint32_t> packed;
+            std::vector<float> s_f32, b_f32;
+            quantize_mlx_affine_host(w_f32.data(), N, K, 8, gs, packed, s_f32, b_f32);
+            std::vector<f16> s_f16(s_f32.size()), b_f16(b_f32.size());
+            std::vector<float> s_eff(s_f32.size()), b_eff(b_f32.size());
+            for (size_t i = 0; i < s_f32.size(); ++i) {
+                s_f16[i] = static_cast<f16>(s_f32[i]);
+                b_f16[i] = static_cast<f16>(b_f32[i]);
+                s_eff[i] = static_cast<float>(s_f16[i]);
+                b_eff[i] = static_cast<float>(b_f16[i]);
+            }
+            const auto w_ref = ref_dequant_mlx(packed, s_eff, b_eff, N, K, 8, gs);
+            std::vector<bf16> x_h(static_cast<size_t>(M) * K);
+            for (auto& v : x_h) v = bf16(dist(rng));
+
+            const int pcols = K / 4;
+            const int ngrp = K / gs;
+            const size_t arena_bytes = packed.size() * 4 + s_f16.size() * 4 + s_eff.size() * 8 +
+                                       x_h.size() * 2 + static_cast<size_t>(M) * N * 4 +
+                                       static_cast<size_t>(N) * K * 2 + 1024 * 1024;
+            DeviceArena arena(ctx, arena_bytes);
+            auto* d_w = arena.allocate(packed.size() * 4, 64);
+            auto* d_s16 = arena.allocate(s_f16.size() * 2, 64);
+            auto* d_b16 = arena.allocate(b_f16.size() * 2, 64);
+            auto* d_s32 = arena.allocate(s_eff.size() * 4, 64);
+            auto* d_b32 = arena.allocate(b_eff.size() * 4, 64);
+            auto* d_x = arena.allocate(x_h.size() * 2, 64);
+            auto* d_y16 = arena.allocate(static_cast<size_t>(M) * N * 2, 64);
+            auto* d_y32 = arena.allocate(static_cast<size_t>(M) * N * 2, 64);
+            auto* d_deq = arena.allocate(static_cast<size_t>(N) * K * 2, 64);
+            ctx.copy_sync(d_w, packed.data(), packed.size() * 4);
+            ctx.copy_sync(d_s16, s_f16.data(), s_f16.size() * 2);
+            ctx.copy_sync(d_b16, b_f16.data(), b_f16.size() * 2);
+            ctx.copy_sync(d_s32, s_eff.data(), s_eff.size() * 4);
+            ctx.copy_sync(d_b32, b_eff.data(), b_eff.size() * 4);
+            ctx.copy_sync(d_x, x_h.data(), x_h.size() * 2);
+
+            auto vw = TensorView::make_2d(d_w, N, pcols, DType::U32);
+            auto vs16 = TensorView::make_2d(d_s16, N, ngrp, DType::F16);
+            auto vb16 = TensorView::make_2d(d_b16, N, ngrp, DType::F16);
+            auto vs32 = TensorView::make_2d(d_s32, N, ngrp, DType::F32);
+            auto vb32 = TensorView::make_2d(d_b32, N, ngrp, DType::F32);
+            auto vx = TensorView::make_2d(d_x, M, K, DType::BF16);
+            auto vy16 = TensorView::make_2d(d_y16, M, N, DType::BF16);
+            auto vy32 = TensorView::make_2d(d_y32, M, N, DType::BF16);
+            auto vdeq = TensorView::make_2d(d_deq, N, K, DType::BF16);
+
+            dequant_mlx_affine_bf16(ctx, vw, vs16, vb16, vdeq, 8, gs, false);
+            if (M <= 4) {
+                gemv_mlx_affine_bf16(ctx, vw, vs16, vb16, vx, vy16, 8, gs);
+                gemv_mlx_affine_bf16(ctx, vw, vs32, vb32, vx, vy32, 8, gs);
+            } else {
+                gemm_mlx_affine_bf16(ctx, vx, vw, vs16, vb16, vy16, 8, gs);
+                gemm_mlx_affine_bf16(ctx, vx, vw, vs32, vb32, vy32, 8, gs);
+            }
+            ctx.sync_compute();
+
+            std::vector<bf16> h_deq(static_cast<size_t>(N) * K);
+            std::vector<bf16> h16(static_cast<size_t>(M) * N), h32(static_cast<size_t>(M) * N);
+            ctx.copy_sync(h_deq.data(), d_deq, h_deq.size() * 2);
+            ctx.copy_sync(h16.data(), d_y16, h16.size() * 2);
+            ctx.copy_sync(h32.data(), d_y32, h32.size() * 2);
+            std::vector<float> ref32(h32.size());
+            for (size_t i = 0; i < h32.size(); ++i) ref32[i] = static_cast<float>(h32[i]);
+            check_close((std::string(tag) + "_dequant").c_str(), h_deq, w_ref, 2e-2f, 2e-2f);
+            check_close((std::string(tag) + "_eager_vs_f32").c_str(), h16, ref32, 0.0f, 0.0f);
+
+            ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+            ze_command_list_handle_t cl = nullptr;
+            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create f16");
+            if (M <= 4) {
+                detail::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs16, vb16, vx, vy16, 8, gs);
+            } else {
+                detail::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs16, vb16, vy16, 8, gs);
+            }
+            ze_check(zeCommandListClose(cl), "cl close f16");
+            ctx.execute_command_list(cl, true);
+            zeCommandListDestroy(cl);
+            ctx.copy_sync(h16.data(), d_y16, h16.size() * 2);
+            check_close((std::string(tag) + "_l0_vs_f32").c_str(), h16, ref32, 0.0f, 0.0f);
+        };
+        run_mlx8_f16(1, 3072, 3072, 64, "mlx8_f16_m1_16k4_3072");
+        run_mlx8_f16(1, 18432, 3072, 64, "mlx8_f16_m1_32k2_18432x3072");
+        run_mlx8_f16(4, 3072, 3072, 64, "mlx8_f16_m4_3072");
+        run_mlx8_f16(16, 256, 64, 64, "mlx8_f16_m16_sm16_256x64");
+        run_mlx8_f16(16, 512, 512, 64, "mlx8_f16_m16_ks8_512x512");
+        run_mlx8_f16(15, 2048, 512, 64, "mlx8_f16_m15_ks4_2048x512");
+        run_mlx8_f16(16, 4736, 512, 64, "mlx8_f16_m16_ks2_4736x512");
+        run_mlx8_f16(16, 9216, 512, 64, "mlx8_f16_m16_16x128_9216x512");
+        run_mlx8_f16(64, 128, 256, 64, "mlx8_f16_m64_dpasw_128x256");
+        run_mlx8_f16(128, 3072, 768, 64, "mlx8_f16_m128_128x128u");
+        run_mlx8_f16(170, 512, 512, 64, "mlx8_f16_m170_128x128g");
+        run_mlx8_f16(1, 128, 192, 64, "mlx8_f16_m1_fb_128x192");
+    }
     } // !bench_only
 
     if (do_bench) {
