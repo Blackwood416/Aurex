@@ -1,4 +1,5 @@
 #include "aurex/aurex.hpp"
+#include "aurex/ops_llm_ext.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1279,6 +1280,177 @@ void run_benchmarks(Context& ctx, const char* filter) {
     arena.rewind(moe_saved);
 }
 
+void test_gdp_householder_scan_gated_norm(Context& ctx, bool bench_mode) {
+    const int H = 24, kd = 128, vd = 64;
+    const float eps = 1e-5f;
+
+    auto run_case = [&](int T, int nh, bool has_lb, float lb, const char* name) {
+        const int q_dim = H * kd, k_dim = H * nh * kd, v_dim = H * nh * vd, o_dim = H * vd;
+        const int gate_stride = q_dim + k_dim + v_dim + o_dim;
+        const int gate_off = q_dim + k_dim + v_dim;
+        std::mt19937 rng(4242 + T + (has_lb ? 100 : 0));
+        std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+        auto mk_bf16 = [&](size_t n) {
+            std::vector<bf16> v(n);
+            for (auto& x : v) x = bf16(dist(rng));
+            return v;
+        };
+        auto q_h = mk_bf16(static_cast<size_t>(T) * q_dim);
+        auto k_h = mk_bf16(static_cast<size_t>(T) * k_dim);
+        auto v_h = mk_bf16(static_cast<size_t>(T) * v_dim);
+        auto g_h = mk_bf16(static_cast<size_t>(T) * gate_stride);
+        auto alog_h = mk_bf16(H);
+        auto dtb_h = mk_bf16(H);
+        auto onw_h = mk_bf16(o_dim);
+        std::vector<float> db_h(static_cast<size_t>(T) * (H + H * nh));
+        for (auto& x : db_h) x = dist(rng) * 2.0f;
+        std::vector<float> st0(static_cast<size_t>(H) * vd * kd);
+        for (auto& x : st0) x = dist(rng) * 0.2f;
+
+        // Exact CPU reference
+        std::vector<float> st_ref = st0;
+        std::vector<float> out_ref(static_cast<size_t>(T) * o_dim, 0.0f);
+        const float q_scale = 1.0f / std::sqrt(static_cast<float>(kd));
+        auto sp = [](float x) { return (x > 20.0f) ? x : ((x < -20.0f) ? std::exp(x) : std::log1p(std::exp(x))); };
+        auto sig = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
+        for (int h = 0; h < H; ++h) {
+            const float neg_exp_a = -std::exp(static_cast<float>(alog_h[h]));
+            const float dtb = static_cast<float>(dtb_h[h]);
+            for (int t = 0; t < T; ++t) {
+                const float* db_row = db_h.data() + static_cast<size_t>(t) * (H + H * nh);
+                float g = neg_exp_a * sp(db_row[h] + dtb);
+                if (has_lb && g < lb) g = lb;
+                const float eg = std::exp(g);
+                for (int r = 0; r < vd; ++r) {
+                    float* srow = st_ref.data() + (static_cast<size_t>(h) * vd + r) * kd;
+                    for (int d = 0; d < kd; ++d) srow[d] *= eg;
+                }
+                for (int u = 0; u < nh; ++u) {
+                    const bf16* ku = k_h.data() + static_cast<size_t>(t) * k_dim + (static_cast<size_t>(h) * nh + u) * kd;
+                    float ksq = 0.0f;
+                    std::vector<float> kv(kd);
+                    for (int d = 0; d < kd; ++d) { kv[d] = static_cast<float>(ku[d]); ksq += kv[d] * kv[d]; }
+                    const float kinv = 1.0f / std::sqrt(ksq + 1e-12f);
+                    for (int d = 0; d < kd; ++d) kv[d] *= kinv;
+                    const bf16* vu = v_h.data() + static_cast<size_t>(t) * v_dim + (static_cast<size_t>(h) * nh + u) * vd;
+                    const float beta = sig(db_row[H + h * nh + u]);
+                    for (int r = 0; r < vd; ++r) {
+                        float* srow = st_ref.data() + (static_cast<size_t>(h) * vd + r) * kd;
+                        float pred = 0.0f;
+                        for (int d = 0; d < kd; ++d) pred += srow[d] * kv[d];
+                        const float delta = (static_cast<float>(vu[r]) - pred) * beta;
+                        for (int d = 0; d < kd; ++d) srow[d] += delta * kv[d];
+                    }
+                }
+                const bf16* qp = q_h.data() + static_cast<size_t>(t) * q_dim + static_cast<size_t>(h) * kd;
+                float qsq = 0.0f;
+                std::vector<float> qv(kd);
+                for (int d = 0; d < kd; ++d) { qv[d] = static_cast<float>(qp[d]); qsq += qv[d] * qv[d]; }
+                const float qinv = 1.0f / std::sqrt(qsq + 1e-12f);
+                const bf16* gr = g_h.data() + static_cast<size_t>(t) * gate_stride + gate_off + h * vd;
+                std::vector<float> xf(vd);
+                float sum_sq = 0.0f;
+                for (int r = 0; r < vd; ++r) {
+                    const float* srow = st_ref.data() + (static_cast<size_t>(h) * vd + r) * kd;
+                    float o = 0.0f;
+                    for (int d = 0; d < kd; ++d) o += srow[d] * (qv[d] * qinv);
+                    const float ob = static_cast<float>(bf16(o * q_scale));
+                    const float gv = static_cast<float>(gr[r]);
+                    xf[r] = ob * (gv / (1.0f + std::exp(-gv)));
+                    sum_sq += xf[r] * xf[r];
+                }
+                const float inv = 1.0f / std::sqrt(sum_sq / static_cast<float>(vd) + eps);
+                for (int r = 0; r < vd; ++r) {
+                    out_ref[static_cast<size_t>(t) * o_dim + h * vd + r] =
+                        static_cast<float>(bf16(xf[r] * inv * static_cast<float>(onw_h[h * vd + r])));
+                }
+            }
+        }
+
+        DeviceArena arena(ctx, 96 * 1024 * 1024);
+        auto up = [&](const void* src, size_t bytes) -> void* {
+            void* p = arena.allocate(bytes, 64);
+            ctx.copy_sync(p, src, bytes);
+            return p;
+        };
+        auto* dq = static_cast<bf16*>(up(q_h.data(), q_h.size() * 2));
+        auto* dk = static_cast<bf16*>(up(k_h.data(), k_h.size() * 2));
+        auto* dv = static_cast<bf16*>(up(v_h.data(), v_h.size() * 2));
+        auto* dg = static_cast<bf16*>(up(g_h.data(), g_h.size() * 2));
+        auto* da = static_cast<bf16*>(up(alog_h.data(), alog_h.size() * 2));
+        auto* ddt = static_cast<bf16*>(up(dtb_h.data(), dtb_h.size() * 2));
+        auto* donw = static_cast<bf16*>(up(onw_h.data(), onw_h.size() * 2));
+        auto* ddb = static_cast<float*>(up(db_h.data(), db_h.size() * 4));
+        auto* dst = static_cast<float*>(up(st0.data(), st0.size() * 4));
+        auto* dout = static_cast<bf16*>(arena.allocate(static_cast<size_t>(T) * o_dim * 2, 64));
+
+        const bool ok = gdp_householder_scan_gated_norm_bf16(
+            ctx, dq, dk, dv, ddb, da, ddt, dg, gate_stride, gate_off,
+            donw, dst, dout, T, H, nh, kd, vd, has_lb, lb, eps);
+        ctx.sync_compute();
+        if (!ok) {
+            std::printf("[FAIL] %s: fast path returned false\n", name);
+            ++g_failures;
+            return;
+        }
+        std::vector<bf16> got_out(static_cast<size_t>(T) * o_dim);
+        std::vector<float> got_st(st0.size());
+        ctx.copy_sync(got_out.data(), dout, got_out.size() * 2);
+        ctx.copy_sync(got_st.data(), dst, got_st.size() * 4);
+        check_close_bf16(name, got_out, out_ref, 2e-2f, 2e-2f);
+        check_close_f32((std::string(name) + "_state").c_str(), got_st, st_ref, 1e-3f, 1e-3f);
+    };
+
+    if (!bench_mode) {
+        run_case(1, 3, false, -10.0f, "gdp_scan_gn_nh3_T1");
+        run_case(7, 3, false, -10.0f, "gdp_scan_gn_nh3_T7");
+        run_case(16, 3, true, -0.5f, "gdp_scan_gn_nh3_T16_lb");
+        run_case(65, 3, false, -10.0f, "gdp_scan_gn_nh3_T65");
+        run_case(16, 4, false, -10.0f, "gdp_scan_gn_nh4_T16");
+        return;
+    }
+
+    // Benchmark 32x T=1024 with NemoChonk Nano exact geometry (H=24, nh=3, kd=128, vd=64)!
+    const int T = 1024, nh = 3;
+    const int q_dim = H * kd, k_dim = H * nh * kd, v_dim = H * nh * vd, o_dim = H * vd;
+    const int gate_stride = q_dim + k_dim + v_dim + o_dim;
+    const int gate_off = q_dim + k_dim + v_dim;
+    DeviceArena arena(ctx, 192 * 1024 * 1024);
+    auto* dq = static_cast<bf16*>(arena.allocate(static_cast<size_t>(T) * q_dim * 2, 64));
+    auto* dk = static_cast<bf16*>(arena.allocate(static_cast<size_t>(T) * k_dim * 2, 64));
+    auto* dv = static_cast<bf16*>(arena.allocate(static_cast<size_t>(T) * v_dim * 2, 64));
+    auto* dg = static_cast<bf16*>(arena.allocate(static_cast<size_t>(T) * gate_stride * 2, 64));
+    auto* da = static_cast<bf16*>(arena.allocate(static_cast<size_t>(H) * 2, 64));
+    auto* ddt = static_cast<bf16*>(arena.allocate(static_cast<size_t>(H) * 2, 64));
+    auto* donw = static_cast<bf16*>(arena.allocate(static_cast<size_t>(o_dim) * 2, 64));
+    auto* ddb = static_cast<float*>(arena.allocate(static_cast<size_t>(T) * (H + H * nh) * 4, 64));
+    auto* dst = static_cast<float*>(arena.allocate(static_cast<size_t>(H) * vd * kd * 4, 64));
+    auto* dout = static_cast<bf16*>(arena.allocate(static_cast<size_t>(T) * o_dim * 2, 64));
+    ctx.sycl_queue().memset(dq, 0, static_cast<size_t>(T) * q_dim * 2);
+    ctx.sycl_queue().memset(dk, 0, static_cast<size_t>(T) * k_dim * 2);
+    ctx.sycl_queue().memset(dv, 0, static_cast<size_t>(T) * v_dim * 2);
+    ctx.sycl_queue().memset(dg, 0, static_cast<size_t>(T) * gate_stride * 2);
+    ctx.sycl_queue().memset(da, 0, static_cast<size_t>(H) * 2);
+    ctx.sycl_queue().memset(ddt, 0, static_cast<size_t>(H) * 2);
+    ctx.sycl_queue().memset(donw, 0, static_cast<size_t>(o_dim) * 2);
+    ctx.sycl_queue().memset(ddb, 0, static_cast<size_t>(T) * (H + H * nh) * 4);
+    ctx.sycl_queue().memset(dst, 0, static_cast<size_t>(H) * vd * kd * 4);
+    ctx.sync_compute();
+
+    // Warmup
+    gdp_householder_scan_gated_norm_bf16(ctx, dq, dk, dv, ddb, da, ddt, dg, gate_stride, gate_off,
+                                         donw, dst, dout, T, H, nh, kd, vd, false, -10.0f, eps);
+    ctx.sync_compute();
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 32; ++i) {
+        gdp_householder_scan_gated_norm_bf16(ctx, dq, dk, dv, ddb, da, ddt, dg, gate_stride, gate_off,
+                                             donw, dst, dout, T, H, nh, kd, vd, false, -10.0f, eps);
+    }
+    ctx.sync_compute();
+    const double ms32 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[BENCH] gdp_scan_gn_128x64x4 32x (T=1024): %.2f ms (%.3f ms/layer)\n", ms32, ms32 / 32.0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1298,7 +1470,11 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
             const char* filter = (argc >= 3) ? argv[2] : nullptr;
-            run_benchmarks(ctx, filter);
+            if (filter && std::strcmp(filter, "gdp") == 0) {
+                test_gdp_householder_scan_gated_norm(ctx, /*bench_mode=*/true);
+            } else {
+                run_benchmarks(ctx, filter);
+            }
             std::printf("\n--- Kernel Diagnostics (spill/private gate) ---\n");
             ctx.dump_kernel_diagnostics();
             return 0;
@@ -1332,6 +1508,7 @@ int main(int argc, char** argv) {
         test_grouped_mxfp4_w2_col(ctx, 256, 128, "grp_w2col_128_edges", true);
         test_moe_w2_ks4_d1(ctx);
         test_l0_appenders(ctx);
+        test_gdp_householder_scan_gated_norm(ctx, /*bench_mode=*/false);
 
         std::printf("\n--- Kernel Diagnostics (spill/private gate) ---\n");
         ctx.dump_kernel_diagnostics();

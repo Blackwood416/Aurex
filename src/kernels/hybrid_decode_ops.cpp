@@ -1,5 +1,6 @@
 #include "aurex/ops.hpp"
 #include "aurex/ops_hc_moe.hpp"
+#include "aurex/ops_llm_ext.hpp"
 #include "internal/kernel_registry.hpp"
 
 #include <sycl/sycl.hpp>
@@ -2185,4 +2186,334 @@ std::string append_qsa_kv_stream_resolve_ctrl_l0(
 }
 
 } // namespace detail
+
+namespace {
+
+SYCL_ESIMD_FUNCTION inline float gdp_esimd_exp_scalar(float x) {
+    esimd_simd<float, 1> v(x);
+    return esimd::exp(v)[0];
+}
+
+SYCL_ESIMD_FUNCTION inline float gdp_esimd_log_scalar(float x) {
+    esimd_simd<float, 1> v(x);
+    return esimd::log(v)[0];
+}
+
+SYCL_ESIMD_FUNCTION inline float gdp_esimd_rsqrt_scalar(float x) {
+    esimd_simd<float, 1> v(x);
+    return esimd::rsqrt(v)[0];
+}
+
+SYCL_ESIMD_FUNCTION inline float gdp_esimd_sigmoid_scalar(float x) {
+    return 1.0f / (1.0f + gdp_esimd_exp_scalar(-x));
+}
+
+SYCL_ESIMD_FUNCTION inline float gdp_esimd_silu_scalar(float x) {
+    return x / (1.0f + gdp_esimd_exp_scalar(-x));
+}
+
+SYCL_ESIMD_FUNCTION inline float gdp_esimd_softplus_scalar(float x) {
+    if (x > 20.0f) return x;
+    if (x < -20.0f) return gdp_esimd_exp_scalar(x);
+    return gdp_esimd_log_scalar(1.0f + gdp_esimd_exp_scalar(x));
+}
+
+template <int N>
+SYCL_ESIMD_FUNCTION inline esimd_simd<float, N> gdp_bf16_u16_to_f32(esimd_simd<uint16_t, N> u16) {
+    esimd_simd<uint32_t, N> u32 = esimd::convert<uint32_t>(u16) << uint32_t(16u);
+    return u32.template bit_cast_view<float>().read();
+}
+
+SYCL_ESIMD_FUNCTION inline float gdp_bf16_u16_scalar_to_f32(uint16_t u16) {
+    esimd_simd<uint32_t, 1> u32(static_cast<uint32_t>(u16) << 16u);
+    return u32.template bit_cast_view<float>().read()[0];
+}
+
+SYCL_ESIMD_FUNCTION inline float gdp_reduce_f32_32(esimd_simd<float, 32> v) {
+    esimd_simd<float, 16> a = v.template select<16, 1>(0) + v.template select<16, 1>(16);
+    esimd_simd<float, 8>  b = a.template select<8, 1>(0)  + a.template select<8, 1>(8);
+    esimd_simd<float, 4>  c = b.template select<4, 1>(0)  + b.template select<4, 1>(4);
+    return (c[0] + c[1]) + (c[2] + c[3]);
+}
+
+// Zero-Spill ESIMD Batched-SLM GDP Householder Scan + Fused Gated RMSNorm
+// Specialized for kd=128, vd=64, NH in {1, 2, 3, 4} (NemoChonk Nano: NH=3).
+// WG=32, GRF=256 (32 HW threads/Xe-core), 1 WG per head, 2 v-rows/thread -> 2x SLM reuse!
+// BT=8 tokens per cooperative SLM batch -> 8x fewer barriers than per-token scan!
+template <int NH>
+struct EsimdGdpHouseholderScanGatedNorm128x64Kernel {
+    static_assert(NH >= 1 && NH <= 4);
+    static constexpr int kWg = 32;
+    static constexpr int kBT = 8;
+    static constexpr int kKD = 128;
+    static constexpr int kVD = 64;
+    static constexpr int kNH = NH;
+
+    static constexpr uint32_t kOffK    = 0u;                                        // 8 * NH * 128 * 4
+    static constexpr uint32_t kOffQ    = kOffK + kBT * kNH * kKD * 4u;             // 8 * 128 * 4 = 4096 B
+    static constexpr uint32_t kOffV    = kOffQ + kBT * kKD * 4u;                   // 8 * NH * 64 * 4
+    static constexpr uint32_t kOffXf   = kOffV + kBT * kNH * kVD * 4u;             // 8 * 64 * 4 = 2048 B
+    static constexpr uint32_t kOffExpG = kOffXf + kBT * kVD * 4u;                  // 8 * 4 = 32 B
+    static constexpr uint32_t kOffBeta = kOffExpG + kBT * 4u;                      // 8 * NH * 4
+    static constexpr uint32_t kSlmBytes = ((kOffBeta + kBT * kNH * 4u) + 1023u) & ~1023u;
+
+    const bf16* q_c;
+    const bf16* k_c;
+    const bf16* v_c;
+    const float* decay_beta_f32;
+    const bf16* a_log;
+    const bf16* dt_bias;
+    const bf16* gate_src_bf16;
+    int gate_row_stride;
+    int gate_col_offset;
+    const bf16* o_norm_w;
+    float* ssm_state_f32;
+    bf16* out_norm_bf16;
+    int tokens;
+    int H;
+    int has_decay_lb;
+    float decay_lb;
+    float eps;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int h = static_cast<int>(it.get_group(0));
+        if (h >= H) return;
+        const int tid = static_cast<int>(it.get_local_linear_id()); // 0..31
+
+        const size_t q_stride = static_cast<size_t>(H) * kKD;
+        const size_t k_stride = static_cast<size_t>(H) * kNH * kKD;
+        const size_t v_stride = static_cast<size_t>(H) * kNH * kVD;
+        const size_t o_stride = static_cast<size_t>(H) * kVD;
+        const size_t db_stride = static_cast<size_t>(H) * (1 + kNH);
+        const size_t base_v = static_cast<size_t>(h) * kVD;
+        constexpr float kQScale = 0.08838834764831845f; // 1.0f / sqrt(128.0f)
+
+        const uint16_t* qp_u16 = reinterpret_cast<const uint16_t*>(q_c);
+        const uint16_t* kp_u16 = reinterpret_cast<const uint16_t*>(k_c);
+        const uint16_t* vp_u16 = reinterpret_cast<const uint16_t*>(v_c);
+        const uint16_t* gp_u16 = reinterpret_cast<const uint16_t*>(gate_src_bf16);
+        const uint16_t* onw_u16 = reinterpret_cast<const uint16_t*>(o_norm_w) + base_v;
+        const uint16_t* ap_u16 = reinterpret_cast<const uint16_t*>(a_log);
+        const uint16_t* dtp_u16 = reinterpret_cast<const uint16_t*>(dt_bias);
+
+        // Load 2 rows of SSM state S[h, tid, 0..127] and S[h, tid+32, 0..127] into pure GRF!
+        float* s0_ptr = ssm_state_f32 + (static_cast<size_t>(h) * kVD + tid) * kKD;
+        float* s1_ptr = s0_ptr + static_cast<size_t>(32) * kKD;
+        esimd_simd<float, 32> s0_0 = esimd::block_load<float, 32>(s0_ptr + 0);
+        esimd_simd<float, 32> s0_1 = esimd::block_load<float, 32>(s0_ptr + 32);
+        esimd_simd<float, 32> s0_2 = esimd::block_load<float, 32>(s0_ptr + 64);
+        esimd_simd<float, 32> s0_3 = esimd::block_load<float, 32>(s0_ptr + 96);
+        esimd_simd<float, 32> s1_0 = esimd::block_load<float, 32>(s1_ptr + 0);
+        esimd_simd<float, 32> s1_1 = esimd::block_load<float, 32>(s1_ptr + 32);
+        esimd_simd<float, 32> s1_2 = esimd::block_load<float, 32>(s1_ptr + 64);
+        esimd_simd<float, 32> s1_3 = esimd::block_load<float, 32>(s1_ptr + 96);
+
+        const float neg_exp_a = -gdp_esimd_exp_scalar(gdp_bf16_u16_scalar_to_f32(ap_u16[h]));
+        const float dtb = gdp_bf16_u16_scalar_to_f32(dtp_u16[h]);
+
+        // Pre-load o_norm_w[h, 0..63] for the 8 epilogue threads.
+        esimd_simd<float, 32> onw0(0.0f), onw1(0.0f);
+        if (tid < kBT) {
+            onw0 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(onw_u16 + 0));
+            onw1 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(onw_u16 + 32));
+        }
+
+        const int my_tb = tid / kNH;
+        const int my_u  = tid - my_tb * kNH;
+
+        for (int t0 = 0; t0 < tokens; t0 += kBT) {
+            const int cnt = ((tokens - t0) < kBT) ? (tokens - t0) : kBT;
+
+            // 1. Cooperative batched load + L2-normalize k, q, v, exp_g, beta into SLM (1 barrier / 8 tokens!)
+            if (my_tb < cnt) {
+                const int t = t0 + my_tb;
+                const uint16_t* ku_p = kp_u16 + static_cast<size_t>(t) * k_stride +
+                                       (static_cast<size_t>(h) * kNH + my_u) * kKD;
+                esimd_simd<float, 32> k0 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(ku_p + 0));
+                esimd_simd<float, 32> k1 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(ku_p + 32));
+                esimd_simd<float, 32> k2 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(ku_p + 64));
+                esimd_simd<float, 32> k3 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(ku_p + 96));
+                const float k_sq = gdp_reduce_f32_32(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3);
+                const float k_inv = gdp_esimd_rsqrt_scalar(k_sq + 1e-12f);
+                const uint32_t k_slm = kOffK + static_cast<uint32_t>(tid) * 512u;
+                esimd::slm_block_store<float, 32>(k_slm + 0u,   k0 * k_inv);
+                esimd::slm_block_store<float, 32>(k_slm + 128u, k1 * k_inv);
+                esimd::slm_block_store<float, 32>(k_slm + 256u, k2 * k_inv);
+                esimd::slm_block_store<float, 32>(k_slm + 384u, k3 * k_inv);
+
+                const uint16_t* vu_p = vp_u16 + static_cast<size_t>(t) * v_stride +
+                                       (static_cast<size_t>(h) * kNH + my_u) * kVD;
+                esimd_simd<float, 32> v0 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(vu_p + 0));
+                esimd_simd<float, 32> v1 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(vu_p + 32));
+                const uint32_t v_slm = kOffV + static_cast<uint32_t>(tid) * 256u;
+                esimd::slm_block_store<float, 32>(v_slm + 0u,   v0);
+                esimd::slm_block_store<float, 32>(v_slm + 128u, v1);
+
+                const float* db_row = decay_beta_f32 + static_cast<size_t>(t) * db_stride;
+                const float beta_sig = gdp_esimd_sigmoid_scalar(db_row[H + static_cast<size_t>(h) * kNH + my_u]);
+                esimd::slm_scalar_store<float>(kOffBeta + static_cast<uint32_t>(tid) * 4u, beta_sig);
+            }
+            if (tid < cnt) {
+                const int t = t0 + tid;
+                const uint16_t* q_p = qp_u16 + static_cast<size_t>(t) * q_stride + static_cast<size_t>(h) * kKD;
+                esimd_simd<float, 32> q0 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(q_p + 0));
+                esimd_simd<float, 32> q1 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(q_p + 32));
+                esimd_simd<float, 32> q2 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(q_p + 64));
+                esimd_simd<float, 32> q3 = gdp_bf16_u16_to_f32<32>(esimd::block_load<uint16_t, 32>(q_p + 96));
+                const float q_sq = gdp_reduce_f32_32(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+                const float q_inv_s = gdp_esimd_rsqrt_scalar(q_sq + 1e-12f) * kQScale;
+                const uint32_t q_slm = kOffQ + static_cast<uint32_t>(tid) * 512u;
+                esimd::slm_block_store<float, 32>(q_slm + 0u,   q0 * q_inv_s);
+                esimd::slm_block_store<float, 32>(q_slm + 128u, q1 * q_inv_s);
+                esimd::slm_block_store<float, 32>(q_slm + 256u, q2 * q_inv_s);
+                esimd::slm_block_store<float, 32>(q_slm + 384u, q3 * q_inv_s);
+
+                const float dec_raw = decay_beta_f32[static_cast<size_t>(t) * db_stride + h];
+                float g = neg_exp_a * gdp_esimd_softplus_scalar(dec_raw + dtb);
+                if (has_decay_lb && g < decay_lb) g = decay_lb;
+                esimd::slm_scalar_store<float>(kOffExpG + static_cast<uint32_t>(tid) * 4u, gdp_esimd_exp_scalar(g));
+            }
+            esimd::barrier();
+
+            // 2. Zero-barrier inner scan over cnt tokens (pure GRF state + SLM k/q/v, 2 v-rows/thread!)
+            for (int tb = 0; tb < cnt; ++tb) {
+                const float exp_g = esimd::slm_scalar_load<float>(kOffExpG + static_cast<uint32_t>(tb) * 4u);
+                s0_0 *= exp_g; s0_1 *= exp_g; s0_2 *= exp_g; s0_3 *= exp_g;
+                s1_0 *= exp_g; s1_1 *= exp_g; s1_2 *= exp_g; s1_3 *= exp_g;
+
+#pragma unroll
+                for (int u = 0; u < kNH; ++u) {
+                    const uint32_t idx_tu = static_cast<uint32_t>(tb * kNH + u);
+                    const uint32_t k_slm = kOffK + idx_tu * 512u;
+                    esimd_simd<float, 32> k0 = esimd::slm_block_load<float, 32>(k_slm + 0u);
+                    esimd_simd<float, 32> k1 = esimd::slm_block_load<float, 32>(k_slm + 128u);
+                    esimd_simd<float, 32> k2 = esimd::slm_block_load<float, 32>(k_slm + 256u);
+                    esimd_simd<float, 32> k3 = esimd::slm_block_load<float, 32>(k_slm + 384u);
+
+                    const float pred0 = gdp_reduce_f32_32(s0_0 * k0 + s0_1 * k1 + s0_2 * k2 + s0_3 * k3);
+                    const float pred1 = gdp_reduce_f32_32(s1_0 * k0 + s1_1 * k1 + s1_2 * k2 + s1_3 * k3);
+                    const float beta = esimd::slm_scalar_load<float>(kOffBeta + idx_tu * 4u);
+                    const uint32_t v_slm = kOffV + idx_tu * 256u;
+                    const float vv0 = esimd::slm_scalar_load<float>(v_slm + static_cast<uint32_t>(tid) * 4u);
+                    const float vv1 = esimd::slm_scalar_load<float>(v_slm + static_cast<uint32_t>(tid + 32) * 4u);
+
+                    const float d0 = (vv0 - pred0) * beta;
+                    const float d1 = (vv1 - pred1) * beta;
+                    s0_0 += d0 * k0; s0_1 += d0 * k1; s0_2 += d0 * k2; s0_3 += d0 * k3;
+                    s1_0 += d1 * k0; s1_1 += d1 * k1; s1_2 += d1 * k2; s1_3 += d1 * k3;
+                }
+
+                const uint32_t q_slm = kOffQ + static_cast<uint32_t>(tb) * 512u;
+                esimd_simd<float, 32> q0 = esimd::slm_block_load<float, 32>(q_slm + 0u);
+                esimd_simd<float, 32> q1 = esimd::slm_block_load<float, 32>(q_slm + 128u);
+                esimd_simd<float, 32> q2 = esimd::slm_block_load<float, 32>(q_slm + 256u);
+                esimd_simd<float, 32> q3 = esimd::slm_block_load<float, 32>(q_slm + 384u);
+                const float o0 = gdp_reduce_f32_32(s0_0 * q0 + s0_1 * q1 + s0_2 * q2 + s0_3 * q3);
+                const float o1 = gdp_reduce_f32_32(s1_0 * q0 + s1_1 * q1 + s1_2 * q2 + s1_3 * q3);
+
+                esimd_simd<float, 2> ov;
+                ov[0] = o0; ov[1] = o1;
+                esimd_simd<bf16, 2> ob = esimd::convert<bf16>(ov);
+                esimd_simd<float, 2> of = gdp_bf16_u16_to_f32<2>(ob.template bit_cast_view<uint16_t>().read());
+
+                const uint16_t* g_row = gp_u16 + static_cast<size_t>(t0 + tb) * gate_row_stride +
+                                        gate_col_offset + base_v;
+                const float g0 = gdp_bf16_u16_scalar_to_f32(g_row[tid]);
+                const float g1 = gdp_bf16_u16_scalar_to_f32(g_row[tid + 32]);
+                const uint32_t xf_base = kOffXf + static_cast<uint32_t>(tb) * 256u;
+                esimd::slm_scalar_store<float>(xf_base + static_cast<uint32_t>(tid) * 4u,
+                                               of[0] * gdp_esimd_silu_scalar(g0));
+                esimd::slm_scalar_store<float>(xf_base + static_cast<uint32_t>(tid + 32) * 4u,
+                                               of[1] * gdp_esimd_silu_scalar(g1));
+            }
+            esimd::barrier();
+
+            // 3. Parallel Gated RMSNorm for all cnt <= 8 tokens in this batch!
+            if (tid < cnt) {
+                const uint32_t xf_base = kOffXf + static_cast<uint32_t>(tid) * 256u;
+                esimd_simd<float, 32> xf0 = esimd::slm_block_load<float, 32>(xf_base + 0u);
+                esimd_simd<float, 32> xf1 = esimd::slm_block_load<float, 32>(xf_base + 128u);
+                const float sum_sq = gdp_reduce_f32_32(xf0 * xf0 + xf1 * xf1);
+                const float inv = gdp_esimd_rsqrt_scalar(sum_sq * (1.0f / 64.0f) + eps);
+                bf16* o_dst = out_norm_bf16 + static_cast<size_t>(t0 + tid) * o_stride + base_v;
+                esimd::block_store<bf16, 32>(o_dst + 0,  esimd::convert<bf16>(xf0 * inv * onw0));
+                esimd::block_store<bf16, 32>(o_dst + 32, esimd::convert<bf16>(xf1 * inv * onw1));
+            }
+            if (t0 + kBT < tokens) {
+                esimd::barrier();
+            }
+        }
+
+        // Write updated SSM state back once at end of chunk!
+        esimd::block_store<float, 32>(s0_ptr + 0,  s0_0);
+        esimd::block_store<float, 32>(s0_ptr + 32, s0_1);
+        esimd::block_store<float, 32>(s0_ptr + 64, s0_2);
+        esimd::block_store<float, 32>(s0_ptr + 96, s0_3);
+        esimd::block_store<float, 32>(s1_ptr + 0,  s1_0);
+        esimd::block_store<float, 32>(s1_ptr + 32, s1_1);
+        esimd::block_store<float, 32>(s1_ptr + 64, s1_2);
+        esimd::block_store<float, 32>(s1_ptr + 96, s1_3);
+    }
+};
+
+} // namespace
+
+bool gdp_householder_scan_gated_norm_bf16(Context& ctx,
+                                          const bf16* q_c,
+                                          const bf16* k_c,
+                                          const bf16* v_c,
+                                          const float* decay_beta_f32,
+                                          const bf16* a_log,
+                                          const bf16* dt_bias,
+                                          const bf16* gate_src_bf16,
+                                          int gate_row_stride,
+                                          int gate_col_offset,
+                                          const bf16* o_norm_w,
+                                          float* ssm_state_f32,
+                                          bf16* out_norm_bf16,
+                                          int tokens,
+                                          int H,
+                                          int nh,
+                                          int kd,
+                                          int vd,
+                                          bool has_decay_lb,
+                                          float decay_lb,
+                                          float eps) {
+    if (!q_c || !k_c || !v_c || !decay_beta_f32 || !a_log || !dt_bias ||
+        !gate_src_bf16 || !o_norm_w || !ssm_state_f32 || !out_norm_bf16 ||
+        tokens <= 0 || H <= 0 || kd != 128 || vd != 64 || nh < 1 || nh > 4) {
+        return false;
+    }
+    auto launch = [&]<int NH>() {
+        using KTy = EsimdGdpHouseholderScanGatedNorm128x64Kernel<NH>;
+        static bool s_diag_reg = false;
+        if (!s_diag_reg) {
+            try {
+                (void)ctx.kernel_registry().get_or_load<KTy>(
+                    ctx, "esimd_gdp_scan_gn_128x64x" + std::to_string(NH), 17);
+            } catch (...) {
+            }
+            s_diag_reg = true;
+        }
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(H) * KTy::kWg), sycl::range<1>(KTy::kWg));
+        ctx.sycl_queue().parallel_for(ndr, KTy{
+            q_c, k_c, v_c, decay_beta_f32, a_log, dt_bias, gate_src_bf16,
+            gate_row_stride, gate_col_offset, o_norm_w, ssm_state_f32, out_norm_bf16,
+            tokens, H, has_decay_lb ? 1 : 0, decay_lb, eps});
+    };
+    switch (nh) {
+        case 1: launch.template operator()<1>(); return true;
+        case 2: launch.template operator()<2>(); return true;
+        case 3: launch.template operator()<3>(); return true;
+        case 4: launch.template operator()<4>(); return true;
+        default: return false;
+    }
+}
+
 } // namespace aurex

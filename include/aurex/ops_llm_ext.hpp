@@ -151,4 +151,30 @@ sycl::event sample_topk_topp_rows_bf16(Context& ctx,
                                        int32_t* out_topk_ids = nullptr,
                                        float* out_topk_probs = nullptr);
 
+// 11. Zero-Spill ESIMD Batched-SLM Gated Delta Product (Householder) Scan + Fused Gated RMSNorm:
+//     Supports NemoChonk prefill geometry (kd == 128, vd == 64, nh == 4, tokens >= 1).
+//     Updates ssm_state_f32[H, vd, kd] in-place and writes out_norm_bf16[tokens, H * vd].
+//     Returns true if dispatched on the ESIMD fast path, false if caller should fall back.
+bool gdp_householder_scan_gated_norm_bf16(Context& ctx,
+                                          const bf16* q_c,
+                                          const bf16* k_c,
+                                          const bf16* v_c,
+                                          const float* decay_beta_f32,
+                                          const bf16* a_log,
+                                          const bf16* dt_bias,
+                                          const bf16* gate_src_bf16,
+                                          int gate_row_stride,
+                                          int gate_col_offset,
+                                          const bf16* o_norm_w,
+                                          float* ssm_state_f32,
+                                          bf16* out_norm_bf16,
+                                          int tokens,
+                                          int H,
+                                          int nh,
+                                          int kd,
+                                          int vd,
+                                          bool has_decay_lb,
+                                          float decay_lb,
+                                          float eps);
+
 } // namespace aurex
