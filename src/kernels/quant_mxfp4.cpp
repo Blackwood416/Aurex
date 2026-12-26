@@ -1472,6 +1472,10 @@ SYCL_ESIMD_FUNCTION inline void run_moe_w1_768_body(
         esimd::alignment<64>,
         esimd::cache_hint_L1<esimd::cache_hint::cached>,
         esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    constexpr esimd::properties props_s8{
+        esimd::alignment<8>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
     esimd_simd<float, 32> acc[4];
 #pragma unroll
@@ -1497,14 +1501,15 @@ SYCL_ESIMD_FUNCTION inline void run_moe_w1_768_body(
             esimd_simd<uint32_t, 32> wu = esimd::block_load<uint32_t, 32>(
                 reinterpret_cast<const uint32_t*>(w_base + r * 384u + w_off), props_w64);
             esimd_simd<uint8_t, 128> wb = wu.template bit_cast_view<uint8_t>().read();
-            const uint8_t* sp = s_base + r * 24u + s_off;
+            esimd_simd<uint8_t, 8> sb = esimd::block_load<uint8_t, 8>(s_base + r * 24u + s_off, props_s8);
+            esimd_simd<float, 8> scv = decode_e8m0_vec8(sb);
 #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
                 esimd_simd<uint8_t, 32> raw = wb.template select<32, 1>(sub * 32).read();
                 esimd_simd<float, 32> p = decode_fp4_e2m1_scaled_m14<32>(raw & uint8_t(0xFu)) * xe[sub] +
                                           decode_fp4_e2m1_scaled_m14<32>(raw >> uint8_t(4)) * xo[sub];
-                const float sc0 = decode_e8m0_dev(sp[sub * 2 + 0]);
-                const float sc1 = decode_e8m0_dev(sp[sub * 2 + 1]);
+                const float sc0 = static_cast<float>(scv[sub * 2 + 0]);
+                const float sc1 = static_cast<float>(scv[sub * 2 + 1]);
                 acc[r].template select<16, 1>(0)  += p.template select<16, 1>(0) * sc0;
                 acc[r].template select<16, 1>(16) += p.template select<16, 1>(16) * sc1;
             }

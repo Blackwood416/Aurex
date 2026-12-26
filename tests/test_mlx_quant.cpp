@@ -1052,7 +1052,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
     };
 
     void run_bench_case(Context& ctx, BenchBufs& bufs, const char* name,
-                        int bits, bool param_bf16, int M, int N, int K,
+                        int bits, int param_fmt /*0=f32,1=bf16,2=f16*/, int M, int N, int K,
                         int mode, /*0=gemv, 1=gemm, 2=split4_gemv, 3=gu_swiglu_gemv, 4=split4_gu_swiglu*/
                         int iters, const std::string& filter) {
         if (!filter.empty() && std::string(name).find(filter) == std::string::npos) {
@@ -1064,7 +1064,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
         const int packed_cols = static_cast<int>((static_cast<int64_t>(K) * bits) / 32);
         const int ng = K / gs;
         const size_t w_bytes = static_cast<size_t>(w_rows) * packed_cols * sizeof(uint32_t);
-        const size_t p_elem = param_bf16 ? sizeof(bf16) : sizeof(float);
+        const size_t p_elem = (param_fmt == 0) ? sizeof(float) : sizeof(uint16_t);
         const size_t p_bytes = static_cast<size_t>(w_rows) * ng * p_elem;
         const size_t x_bytes = static_cast<size_t>(M) * K * sizeof(bf16);
         const size_t y_bytes = static_cast<size_t>(M) * N * sizeof(bf16);
@@ -1076,7 +1076,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
         void* d_x = bufs.arena.allocate(x_bytes, 256);
         void* d_y = bufs.arena.allocate(y_bytes, 256);
 
-        const DType p_dt = param_bf16 ? DType::BF16 : DType::F32;
+        const DType p_dt = (param_fmt == 1) ? DType::BF16 : ((param_fmt == 2) ? DType::F16 : DType::F32);
         auto vw = TensorView::make_2d(d_w, w_rows, packed_cols, DType::U32);
         auto vs = TensorView::make_2d(d_s, w_rows, ng, p_dt);
         auto vb = TensorView::make_2d(d_b, w_rows, ng, p_dt);
@@ -1150,53 +1150,64 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
         }
 
         // 1. Muse-Glimmer-1.5 Target M=1 Decode (4-bit, gs=64, BF16 params)
-        run_bench_case(ctx, bufs, "mg_m1_qkvg_8704x6656",        4, true, 1,   8704,  6656, 0, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m1_o_6656x4096",           4, true, 1,   6656,  4096, 0, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m1_gu_swiglu_19968x6656",  4, true, 1,  19968,  6656, 3, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m1_down_6656x19968",       4, true, 1,   6656, 19968, 0, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m1_lmhead_202048x6656",    4, true, 1, 202048,  6656, 0, iters, filter);
-        run_bench_case(ctx, bufs, "df2_m1_fc_6656x33280",        4, true, 1,   6656, 33280, 0, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_qkvg_8704x6656",        4, 1, 1,   8704,  6656, 0, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_o_6656x4096",           4, 1, 1,   6656,  4096, 0, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_gu_swiglu_19968x6656",  4, 1, 1,  19968,  6656, 3, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_down_6656x19968",       4, 1, 1,   6656, 19968, 0, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m1_lmhead_202048x6656",    4, 1, 1, 202048,  6656, 0, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m1_fc_6656x33280",        4, 1, 1,   6656, 33280, 0, iters, filter);
 
         // 2. DFlash2 Draft M=15 (proposals) & Target/Draft M=16 (block_size)
-        run_bench_case(ctx, bufs, "df2_m15_sel_256x6656_s4",     4, true, 15,    256,  6656, 2, iters, filter);
-        run_bench_case(ctx, bufs, "df2_m15_sel_256x6656_gemm",   4, true, 15,    256,  6656, 1, iters, filter);
-        run_bench_case(ctx, bufs, "df2_m15_lmh_202048x6656_s4",  4, true, 15, 202048,  6656, 2, iters, filter);
-        run_bench_case(ctx, bufs, "df2_m15_lmh_202048x6656_gemm",4, true, 15, 202048,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_sel_256x6656_s4",     4, 1, 15,    256,  6656, 2, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_sel_256x6656_gemm",   4, 1, 15,    256,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_lmh_202048x6656_s4",  4, 1, 15, 202048,  6656, 2, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_lmh_202048x6656_gemm",4, 1, 15, 202048,  6656, 1, iters, filter);
 
-        run_bench_case(ctx, bufs, "mg_m16_qkvg_8704x6656_s4",    4, true, 16,   8704,  6656, 2, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m16_qkvg_8704x6656_gemm",  4, true, 16,   8704,  6656, 1, iters, filter);
-        run_bench_case(ctx, bufs, "df2_m16_q_4096x6656_gemm",    4, true, 16,   4096,  6656, 1, iters, filter);
-        run_bench_case(ctx, bufs, "df2_m16_kv_1024x6656_gemm",   4, true, 16,   1024,  6656, 1, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m16_o_6656x4096_gemm",     4, true, 16,   6656,  4096, 1, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m16_gu_39936x6656_gemm",   4, true, 16,  39936,  6656, 1, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m16_gu_sw_19968x6656_s4",  4, true, 16,  19968,  6656, 4, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m16_gu_sw_19968x6656_1p",  4, true, 16,  19968,  6656, 3, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m16_down_6656x19968_gemm", 4, true, 16,   6656, 19968, 1, iters, filter);
-        run_bench_case(ctx, bufs, "df2_m16_fc_6656x33280_gemm",  4, true, 16,   6656, 33280, 1, iters, filter);
-        run_bench_case(ctx, bufs, "mg_m16_lmh_202048x6656_gemm", 4, true, 16, 202048,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_qkvg_8704x6656_s4",    4, 1, 16,   8704,  6656, 2, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_qkvg_8704x6656_gemm",  4, 1, 16,   8704,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m16_q_4096x6656_gemm",    4, 1, 16,   4096,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m16_kv_1024x6656_gemm",   4, 1, 16,   1024,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_o_6656x4096_gemm",     4, 1, 16,   6656,  4096, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_gu_39936x6656_gemm",   4, 1, 16,  39936,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_gu_sw_19968x6656_s4",  4, 1, 16,  19968,  6656, 4, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_gu_sw_19968x6656_1p",  4, 1, 16,  19968,  6656, 3, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_down_6656x19968_gemm", 4, 1, 16,   6656, 19968, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m16_fc_6656x33280_gemm",  4, 1, 16,   6656, 33280, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m16_lmh_202048x6656_gemm", 4, 1, 16, 202048,  6656, 1, iters, filter);
         // F32 scales/biases checks (fractional_q4 assistant)
-        run_bench_case(ctx, bufs, "df2_m16_fc_f32_gemm",         4, false, 16,  6656, 33280, 1, iters, filter);
-        run_bench_case(ctx, bufs, "df2_m15_sel_f32_gemm",        4, false, 15,   256,  6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m16_fc_f32_gemm",         4, 0, 16,  6656, 33280, 1, iters, filter);
+        run_bench_case(ctx, bufs, "df2_m15_sel_f32_gemm",        4, 0, 15,   256,  6656, 1, iters, filter);
 
         // 3. Muse-Glimmer-1.5 Prefill M=64, 128, 256, 512
         for (int M : {64, 128, 256, 512}) {
             const std::string p = "mg_m" + std::to_string(M) + "_";
-            run_bench_case(ctx, bufs, (p + "qkvg_8704x6656").c_str(),  4, true, M,  8704,  6656, 1, iters, filter);
-            run_bench_case(ctx, bufs, (p + "o_6656x4096").c_str(),     4, true, M,  6656,  4096, 1, iters, filter);
-            run_bench_case(ctx, bufs, (p + "gu_39936x6656").c_str(),   4, true, M, 39936,  6656, 1, iters, filter);
-            run_bench_case(ctx, bufs, (p + "down_6656x19968").c_str(), 4, true, M,  6656, 19968, 1, iters, filter);
+            run_bench_case(ctx, bufs, (p + "qkvg_8704x6656").c_str(),  4, 1, M,  8704,  6656, 1, iters, filter);
+            run_bench_case(ctx, bufs, (p + "o_6656x4096").c_str(),     4, 1, M,  6656,  4096, 1, iters, filter);
+            run_bench_case(ctx, bufs, (p + "gu_39936x6656").c_str(),   4, 1, M, 39936,  6656, 1, iters, filter);
+            run_bench_case(ctx, bufs, (p + "down_6656x19968").c_str(), 4, 1, M,  6656, 19968, 1, iters, filter);
         }
-        run_bench_case(ctx, bufs, "mg_m512_lmh_202048x6656",      4, true, 512, 202048, 6656, 1, iters, filter);
+        run_bench_case(ctx, bufs, "mg_m512_lmh_202048x6656",      4, 1, 512, 202048, 6656, 1, iters, filter);
 
         // 4. Regression guard shapes (Qwen3/3.5/4, 3/4/6/8-bit)
-        run_bench_case(ctx, bufs, "reg_4b_m1_6144x1024",   4, true,   1, 6144, 1024, 0, iters, filter);
-        run_bench_case(ctx, bufs, "reg_4b_m1_1024x3584",   4, true,   1, 1024, 3584, 0, iters, filter);
-        run_bench_case(ctx, bufs, "reg_4b_m8_2048x6144",   4, true,   8, 2048, 6144, 0, iters, filter);
-        run_bench_case(ctx, bufs, "reg_4b_m8_gu_6144x2048",4, true,   8, 6144, 2048, 3, iters, filter);
-        run_bench_case(ctx, bufs, "reg_4b_m128_3584x1024", 4, true, 128, 3584, 1024, 1, iters, filter);
-        run_bench_case(ctx, bufs, "reg_3b_m1_1024x3072",   3, true,   1, 1024, 3072, 0, iters, filter);
-        run_bench_case(ctx, bufs, "reg_6b_m1_1024x3584",   6, true,   1, 1024, 3584, 0, iters, filter);
-        run_bench_case(ctx, bufs, "reg_8b_m1_1024x3584",   8, true,   1, 1024, 3584, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m1_6144x1024",   4, 1,   1, 6144, 1024, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m1_1024x3584",   4, 1,   1, 1024, 3584, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m8_2048x6144",   4, 1,   8, 2048, 6144, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m8_gu_6144x2048",4, 1,   8, 6144, 2048, 3, iters, filter);
+        run_bench_case(ctx, bufs, "reg_4b_m128_3584x1024", 4, 1, 128, 3584, 1024, 1, iters, filter);
+        run_bench_case(ctx, bufs, "reg_3b_m1_1024x3072",   3, 1,   1, 1024, 3072, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_6b_m1_1024x3584",   6, 1,   1, 1024, 3584, 0, iters, filter);
+        run_bench_case(ctx, bufs, "reg_8b_m1_1024x3584",   8, 1,   1, 1024, 3584, 0, iters, filter);
+
+        // 5. NemoChonk (Mistral-Large-5 Nano) M=1 Decode (8-bit, gs=64, native F16 params)
+        run_bench_case(ctx, bufs, "ml5_m1_lmhead_262144x3072",   8, 2, 1, 262144,  3072, 0, iters, filter);
+        run_bench_case(ctx, bufs, "ml5_m1_qkvg_18432x3072",      8, 2, 1,  18432,  3072, 0, iters, filter);
+        run_bench_case(ctx, bufs, "ml5_m1_densew1_12288x3072",   8, 2, 1,  12288,  3072, 0, iters, filter);
+        run_bench_case(ctx, bufs, "ml5_m1_densew2_3072x12288",   8, 2, 1,   3072, 12288, 0, iters, filter);
+        run_bench_case(ctx, bufs, "ml5_m1_shw1_4096x3072",       8, 2, 1,   4096,  3072, 0, iters, filter);
+        run_bench_case(ctx, bufs, "ml5_m1_shw2_3072x4096",       8, 2, 1,   3072,  4096, 0, iters, filter);
+        run_bench_case(ctx, bufs, "ml5_m1_wogdp_3072x1536",      8, 2, 1,   3072,  1536, 0, iters, filter);
+        run_bench_case(ctx, bufs, "ml5_m1_down_768x3072",        8, 2, 1,    768,  3072, 0, iters, filter);
+        run_bench_case(ctx, bufs, "ml5_m1_up_3072x768",          8, 2, 1,   3072,   768, 0, iters, filter);
     }
 
     } // namespace
