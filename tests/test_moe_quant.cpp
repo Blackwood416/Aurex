@@ -3083,6 +3083,28 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             check_true(errs == 0, "sample_topk_topp_rows_bf16 mismatch");
         }
         std::printf("  [PASS] sample_topk_topp_rows_bf16 (V=248320, K=20, normal + all-ties/NaN/-inf, 0 errors)\n");
+        // All-NaN logits must return sentinel -1 (and empty topk ids/probs), never token 0.
+        {
+            std::vector<bf16> allNan(V, bf16(std::numeric_limits<float>::quiet_NaN()));
+            allNan[0] = bf16(std::numeric_limits<float>::infinity());
+            allNan[1] = bf16(-std::numeric_limits<float>::infinity());
+            ctx.copy_sync(dLogits, allNan.data(), allNan.size() * 2);
+            const float u_nan[1] = {0.5f};
+            sample_topk_topp_rows_bf16(ctx, dLogits, 1, V, inv_temp, K, top_p, u_nan, dRes, dTopIds, dTopPr);
+            ctx.sync_compute();
+            int32_t nanRes = 0;
+            std::vector<int32_t> nanIds(K, 0);
+            std::vector<float> nanPr(K, 1.0f);
+            ctx.copy_sync(&nanRes, dRes, 4);
+            ctx.copy_sync(nanIds.data(), dTopIds, K * 4);
+            ctx.copy_sync(nanPr.data(), dTopPr, K * 4);
+            check_true(nanRes == -1, "all-NaN sample_topk_topp_rows_bf16 must return -1");
+            for (int i = 0; i < K; ++i) {
+                check_true(nanIds[i] == -1 && nanPr[i] == 0.0f,
+                           "all-NaN sample_topk_topp_rows_bf16 topk outputs must be -1 / 0.0");
+            }
+            std::printf("  [PASS] sample_topk_topp_rows_bf16 all-NaN sentinel (-1)\n");
+        }
     }
 
     // 2. Device-Routed MoE Nested256 (hit + miss(-1) mixed, rows=2, Eager + L0)
