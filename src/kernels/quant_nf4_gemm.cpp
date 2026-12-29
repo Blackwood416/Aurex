@@ -1950,13 +1950,23 @@ struct EsimdInt4SymGemm16x256SplitKKernel {
                 esimd_simd<float, 8> sum1 = esimd::slm_block_load<float, 8>(sum_off + g * 64u + 32u);
                 esimd_simd<float, 64> acc0(0.0f), acc1(0.0f);
 #pragma unroll
-                for (int ks_l = 0; ks_l < 4; ++ks_l) {
-                    const int ks = g * 4 + ks_l;
-                    auto sa0 = esimd::slm_block_load<bf16, 128>(slot + ks * 512u);
-                    auto sa1 = esimd::slm_block_load<bf16, 128>(slot + ks * 512u + 256u);
-                    auto sb = unpack_sb(wb, ks);
-                    acc0 = esimd::xmx::dpas<8, 8, float>(acc0, sb, sa0);
-                    acc1 = esimd::xmx::dpas<8, 8, float>(acc1, sb, sa1);
+                for (int ks_l = 0; ks_l < 4; ks_l += 2) {
+                    const int ks0 = g * 4 + ks_l;
+                    const int ks1 = ks0 + 1;
+                    // Phase 2A: dpasw pairs even/odd threads (lid 2k, 2k+1) on the fused EU pair
+                    // (same legality as S2/S2b: kWG=16, col0 = gid*kBN + lid*8 distinct per thread).
+                    // Macro order [b0:1][b1:2][b0:1] preserves the 0-Dummy grouping.
+                    const uint32_t lane_off = static_cast<uint32_t>(lid & 1) * 128u;
+                    auto b0 = unpack_sb(wb, ks0);
+                    auto b1 = unpack_sb(wb, ks1);
+                    auto a00 = esimd::slm_block_load<bf16, 64>(slot + ks0 * 512u + lane_off);
+                    auto a10 = esimd::slm_block_load<bf16, 64>(slot + ks0 * 512u + 256u + lane_off);
+                    auto a01 = esimd::slm_block_load<bf16, 64>(slot + ks1 * 512u + lane_off);
+                    auto a11 = esimd::slm_block_load<bf16, 64>(slot + ks1 * 512u + 256u + lane_off);
+                    acc0 = esimd::xmx::dpasw<8, 8, float>(acc0, b0, a00);
+                    acc1 = esimd::xmx::dpasw<8, 8, float>(acc1, b1, a11);
+                    acc0 = esimd::xmx::dpasw<8, 8, float>(acc0, b1, a01);
+                    acc1 = esimd::xmx::dpasw<8, 8, float>(acc1, b0, a10);
                 }
 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
