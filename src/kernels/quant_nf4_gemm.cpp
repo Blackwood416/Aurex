@@ -2804,11 +2804,16 @@ bool append_gemm_int4_16x128_splitk_l0(Context& ctx,
             const int n = std::atoi(v);
             return (n == 2 || n == 4) ? n : 1;
         }();
+        // S1: the floor is a shape predicate, not just a K size. grid_n_256 <= 64 already
+        // keeps the wide mlp_gu (N=19968, grid_n 156) on the single-pass kernel; inside that
+        // window every projection with >= 16 BK=256 K-tiles (K >= 4096) is wave-starved
+        // (o_proj: K=4096, N=6656, grid_n 52 -> 81 % of the last wave) and SplitK=2/4 cuts
+        // that tail. AILA_I4_16X256_SK_MIN_K raises the floor again (16384 = pre-S1).
         static const int s_b256_sk_min_k = []() {
             const char* v = std::getenv("AILA_I4_16X256_SK_MIN_K");
-            if (!v || !*v) return 16384;
+            if (!v || !*v) return 4096;
             const int n = std::atoi(v);
-            return (n >= 256) ? n : 16384;
+            return (n >= 256) ? n : 4096;
         }();
         const int grid_n_256 = (N + 127) / 128;
         const size_t need_sk = static_cast<size_t>(s_b256_sk) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
