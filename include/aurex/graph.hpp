@@ -228,7 +228,7 @@ public:
     TensorId gemm_int4_bf16(TensorId a, TensorId w_packed, TensorId scales,
                             int group_size = 64, TensorId out = {});
 
-    // --- MLX Affine 4-bit / 8-bit Quantized Ops ---
+    // --- MLX Affine 2/3/4/5/6/8-bit Quantized Ops ---
     TensorId embedding_lookup_mlx_affine_bf16(TensorId w_packed, TensorId scales,
                                               TensorId biases, TensorId token_id,
                                               int bits, int group_size = 64,

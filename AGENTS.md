@@ -14,7 +14,7 @@ For architecture details, operator highlights, and published oneDNN comparisons,
 
 ### Build Commands
 ```powershell
-# Default Release build + run all 8 GPU unit test suites
+# Default Release build + run all 10 GPU unit test suites
 .\build.ps1 -RunTests
 
 # Build + run the 2 quick standalone benchmarks (bench_aurex_mvp, bench_aurex_v02)
@@ -22,6 +22,9 @@ For architecture details, operator highlights, and published oneDNN comparisons,
 
 # Clean rebuild
 .\build.ps1 -Clean -RunTests
+
+# Host-only documentation, umbrella header, and test-banner drift check (no GPU / oneAPI required)
+python ops/check_docs_drift.py
 ```
 
 Key CMake options (`CMakeLists.txt`):
@@ -39,8 +42,8 @@ python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all --filte
 - `ops/gpu_lease.py` enforces FIFO locking among processes using the same lock file (`ops/out/gpu_lease.lock`), checks driver health, and escalates hang recovery (process-tree kill -> `pnputil` A770 driver restart -> circuit breaker `ops/out/gpu_circuit_breaker.json`).
 - `--filter <substring>` is a case-sensitive substring match; `--mode a|b|c|all` selects timing modes.
 
-### Unit Test Suites (8 Executables — Must Pass Before Commit)
-`test_aurex_mvp`, `test_aurex_v02` (13 groups incl. fusion dependency safety, Tier-3 SSA guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI, async/scratch lifetimes), `test_gemm_ext`, `test_norm_tensor`, `test_conv_pool`, `test_fp16`, `test_moe_quant`, `test_tier3_eltwise`.
+### Unit Test Suites (10 Executables — Must Pass Before Commit)
+`test_aurex_mvp`, `test_aurex_v02` (17 groups incl. Split-K GQA SDPA, fusion dependency safety, Tier-3 SSA guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI, async/scratch lifetimes, and safety regressions), `test_gemm_ext`, `test_norm_tensor` (102 cases), `test_conv_pool`, `test_fp16`, `test_moe_quant`, `test_mlx_quant`, `test_mxfp4`, `test_tier3_eltwise`.
 
 ---
 
@@ -48,14 +51,14 @@ python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all --filte
 
 | Path | Role |
 |---|---|
-| `include/aurex/` | Public C++20 headers (`aurex.hpp`, `context.hpp`, `memory.hpp`, `graph.hpp`, `fusion.hpp`, `types.hpp`, `ops*.hpp`) |
+| `include/aurex/` | Public C++20 headers (`aurex.hpp` directly includes all 16 sibling headers: `context.hpp`, `memory.hpp`, `graph.hpp` incl. 4 MLX affine `GraphBuilder` ops `embedding_lookup_mlx_affine_bf16`/`gemv_mlx_affine_bf16`/`gemv_mlx_affine_gate_up_swiglu_bf16`/`gemm_mlx_affine_bf16`, `fusion.hpp`, `types.hpp`, `ops.hpp` incl. `sdpa_prefill_bf16` `sliding_window`/`gate` & `sdpa_gqa_splitk_bf16`/`append_sdpa_gqa_splitk_bf16_ctrl_l0`, `ops_norm_tensor.hpp` incl. `rms_norm_unit_offset_bf16`/`post_norm_add_pre_norm_unit_offset_bf16`, `ops_llm_ext.hpp` incl. `gdp_householder_scan_gated_norm_bf16` with `nh` in `1..4`, `ops_mlx_quant.hpp`, `ops_mxfp4.hpp`, and remaining `ops_*.hpp`) |
 | `src/runtime/context.cpp` | `Context` wrapping in-order SYCL queue + native L0 Regular Command Queue (`compute_ordinal`) + dedicated `COPY`-only Immediate Command List (`copy_ordinal`), external scratch alloc/free hooks, `KernelRegistry` |
 | `src/runtime/memory.cpp` | `DeviceArena` (256 B sub-slice bump allocator + `rewind()`), `PinnedHostBuffer`, `UncachedHostBuffer` (TDR-safe `max_spins_for_ms`, `DoorbellBlock`), static `EventPool` |
-| `src/runtime/graph.cpp` | `GraphBuilder` (Passes 1–4: Epilogue/SwiGLU -> Domain-I Add+RMSNorm -> Tier-3 DAG -> Liveness Arena -> L0 Regular Command List emission) & `ExecutableGraph` |
+| `src/runtime/graph.cpp` | `GraphBuilder` (Passes 1–4: Epilogue/SwiGLU -> Domain-I Add+RMSNorm -> Tier-3 DAG -> Liveness Arena -> L0 Regular Command List emission; incl. 2/3/4/5/6/8-bit MLX affine ops) & `ExecutableGraph` |
 | `src/runtime/tier3_fusion.cpp` | `Tier3FusionCompiler`: OpenCL-C codegen -> in-process `ocloc64.dll` (or `ocloc.exe` fallback) -> `zeModuleCreate` -> SHA-256 `.zebin` disk cache |
 | `src/internal/kernel_registry.hpp` | `KernelRegistry`: extracts and caches native `ze_kernel_handle_t`, verifies `numKernelArgs`, prints `[KernelDiag]` spill/private/SLM stats, optional `.zebin` dump |
-| `src/kernels/` | Domain-II ESIMD XMX GEMMs (`gemm_bf16*.cpp`, `gemm_ext_bf16.cpp`, `gemm_int8.cpp`, `quant_int4_nf4.cpp`, `quant_nf4_gemm.cpp`), Domain-I / SDPA / Hybrid / MoE / LLM ext (`sdpa_bf16.cpp`, `domain1*.cpp`, `hybrid_decode_ops.cpp`, `hc_moe_decode_ops.cpp`, `llm_ext_ops.cpp`, `norm_tensor_ops.cpp`, `conv_pool_ops.cpp`, `ops_fp16.cpp`, `moe_quant_ops.cpp`, `eltwise_ext_ops.cpp`) |
-| `tests/` & `bench/` | 8 GPU unit test binaries, 2 standalone benchmarks, 7 `*_vs_onednn` audited suites, `bench/viz/` charts & JSON |
+| `src/kernels/` | 19 kernel TUs — Domain-II ESIMD XMX GEMMs & Quant (`gemm_bf16.cpp`, `gemm_bf16_grf256.cpp`, `gemm_ext_bf16.cpp`, `gemm_int8.cpp`, `quant_int4_nf4.cpp`, `quant_nf4_gemm.cpp`, `quant_mlx_affine.cpp` [2/3/4/5/6/8-bit MLX affine GEMV/GEMM/SwiGLU/Embedding/MoE incl. `bits == 4, group_size == 256` fast paths], `quant_mxfp4.cpp` [OCP MXFP4 GEMV/GEMM/MoE, `grouped_mxfp4_w2_col_f32`, routed/dispatched W1/W2 + 6 L0 appenders]), Domain-I / SDPA / Hybrid / MoE / LLM ext (`sdpa_bf16.cpp`, `domain1_ops.cpp`, `domain1_bf16_ops.cpp`, `hybrid_decode_ops.cpp`, `hc_moe_decode_ops.cpp`, `llm_ext_ops.cpp`, `norm_tensor_ops.cpp`, `conv_pool_ops.cpp`, `ops_fp16.cpp`, `moe_quant_ops.cpp`, `eltwise_ext_ops.cpp`) |
+| `tests/` & `bench/` | 10 GPU unit test binaries, 2 standalone benchmarks, 7 `*_vs_onednn` audited suites, `bench/viz/` charts & JSON |
 
 ---
 

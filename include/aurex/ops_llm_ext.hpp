@@ -152,7 +152,7 @@ sycl::event sample_topk_topp_rows_bf16(Context& ctx,
                                        float* out_topk_probs = nullptr);
 
 // 11. Zero-Spill ESIMD Batched-SLM Gated Delta Product (Householder) Scan + Fused Gated RMSNorm:
-//     Supports NemoChonk prefill geometry (kd == 128, vd == 64, nh == 4, tokens >= 1).
+//     Supports NemoChonk prefill geometry (kd == 128, vd == 64, nh in 1..4, tokens >= 1).
 //     Updates ssm_state_f32[H, vd, kd] in-place and writes out_norm_bf16[tokens, H * vd].
 //     Returns true if dispatched on the ESIMD fast path, false if caller should fall back.
 bool gdp_householder_scan_gated_norm_bf16(Context& ctx,
