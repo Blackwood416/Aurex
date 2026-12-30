@@ -757,6 +757,19 @@ bool append_gemm_int4_16x128_splitk_l0(
     float* part_scratch, size_t part_scratch_bytes,
     int group_size);
 
+// Phase 3: SplitK (BK=256) INT4Sym GEMM fused with PostNormResidual + NextRmsNorm
+// inside the SplitK reduce epilogue (zero extra register pressure on the GEMM).
+// Eliminates intermediate output BF16 R/W, 1 barrier, and 1 launch per projection.
+// Returns false if ineligible so caller can fall back to separate SplitK + norm.
+bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x,
+    bf16* hidden, const bf16* post_w, const bf16* next_w, bf16* norm_out,
+    float post_eps, float next_eps,
+    float* part_scratch, size_t part_scratch_bytes,
+    int group_size, bool s4_ba = false);
+
 bool append_gemm_int4_gate_up_swiglu_16x128_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& scales,

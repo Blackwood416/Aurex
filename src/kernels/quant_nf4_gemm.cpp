@@ -2054,6 +2054,115 @@ struct Int4SymSplitKReduceVec8L0Kernel {
     }
 };
 
+// Phase 3: Fused SplitK reduce + post_norm_residual + next_rms_norm (WG=256, SG=16, H<=8192).
+// Keeps reduced projection in FP32 registers (even more accurate than BF16 round-trip) and
+// eliminates 1 barrier + 1 launch + proj_out DRAM R/W per o_proj/mlp_down.
+template <int SplitK>
+struct Int4SymSplitKReducePostNormRmsL0Kernel {
+    const float* Part;
+    bf16* hidden;
+    const bf16* post_w;
+    const bf16* next_w;
+    bf16* norm_out;
+    int total;
+    int H;
+    float post_eps;
+    float next_eps;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> item) const {
+        const size_t row = item.get_group(0);
+        const int n8 = H >> 3;
+        const size_t row_off8 = row * static_cast<size_t>(n8);
+        const size_t roff = row * static_cast<size_t>(H);
+
+        auto grp = item.get_group();
+        auto sg = item.get_sub_group();
+        auto smem = sycl::ext::oneapi::group_local_memory_for_overwrite<float[16]>(grp);
+        const int lid = static_cast<int>(item.get_local_id(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int sg_lane = static_cast<int>(sg.get_local_linear_id());
+
+        auto wg_rsqrt = [&](float sum_sq, float eps) -> float {
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            if (sg_lane == 0) (*smem)[sg_id] = sum_sq;
+            item.barrier(sycl::access::fence_space::local_space);
+            if (sg_id == 0) {
+                const float tot = sycl::reduce_over_group(sg, (*smem)[sg_lane], sycl::plus<float>());
+                if (sg_lane == 0) (*smem)[0] = sycl::rsqrt(tot / static_cast<float>(H) + eps);
+            }
+            item.barrier(sycl::access::fence_space::local_space);
+            return (*smem)[0];
+        };
+
+        using vec8_bf16 = sycl::vec<bf16, 8>;
+        using vec8_f32 = sycl::vec<float, 8>;
+        auto* h8 = reinterpret_cast<vec8_bf16*>(hidden + roff);
+        const auto* pw8 = reinterpret_cast<const vec8_bf16*>(post_w);
+        const auto* nw8 = reinterpret_cast<const vec8_bf16*>(next_w);
+        auto* o8 = reinterpret_cast<vec8_bf16*>(norm_out + roff);
+
+        constexpr int kMaxV = 4; // H <= 8192 (n8 <= 1024)
+        vec8_f32 sv_reg[kMaxV];
+        vec8_bf16 hv_reg[kMaxV];
+        float sum_s = 0.0f;
+#pragma unroll
+        for (int t = 0; t < kMaxV; ++t) {
+            const int i = lid + t * 256;
+            if (i < n8) {
+                const size_t idx_f = (row_off8 + static_cast<size_t>(i)) * 8u;
+                vec8_f32 acc = *reinterpret_cast<const vec8_f32*>(Part + idx_f);
+#pragma unroll
+                for (int k = 1; k < SplitK; ++k) {
+                    const vec8_f32 v = *reinterpret_cast<const vec8_f32*>(
+                        Part + static_cast<size_t>(k) * static_cast<size_t>(total) + idx_f);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[e] += v[e];
+                }
+                sv_reg[t] = acc;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    sum_s = sycl::fma(acc[e], acc[e], sum_s);
+                }
+            }
+        }
+        const float inv_post = wg_rsqrt(sum_s, post_eps);
+        float sum_h = 0.0f;
+#pragma unroll
+        for (int t = 0; t < kMaxV; ++t) {
+            const int i = lid + t * 256;
+            if (i < n8) {
+                const vec8_bf16 hv = h8[i];
+                const vec8_bf16 pw = pw8[i];
+                vec8_bf16 nh;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const bf16 nrm = bf16(sv_reg[t][e] * inv_post * static_cast<float>(pw[e]));
+                    const bf16 res = bf16(static_cast<float>(hv[e]) + static_cast<float>(nrm));
+                    nh[e] = res;
+                    const float f = static_cast<float>(res);
+                    sum_h = sycl::fma(f, f, sum_h);
+                }
+                hv_reg[t] = nh;
+                h8[i] = nh;
+            }
+        }
+        const float inv_next = wg_rsqrt(sum_h, next_eps);
+#pragma unroll
+        for (int t = 0; t < kMaxV; ++t) {
+            const int i = lid + t * 256;
+            if (i < n8) {
+                const vec8_bf16 nw = nw8[i];
+                vec8_bf16 ov;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    ov[e] = bf16(static_cast<float>(hv_reg[t][e]) * inv_next * static_cast<float>(nw[e]));
+                }
+                o8[i] = ov;
+            }
+        }
+    }
+};
+
 template <QuantKind Kind, bool ScaleBf16>
 void dispatch_4bit_gemm_eager(Context& ctx,
                               const uint8_t* w_packed,
@@ -2802,6 +2911,155 @@ bool append_gemm_int4_16x128_l0(Context& ctx,
     }
     if (scales.dtype == DType::F32) {
         return append_int4_16x128_l0_impl<false, false>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
+    }
+    return false;
+}
+
+template <bool ScaleBf16, int SplitK, bool S4Ba = false>
+static bool append_int4_16x256_splitk_pnrnr_l0_impl(Context& ctx,
+                                                    ze_command_list_handle_t cmd_list,
+                                                    const uint8_t* w_packed,
+                                                    const void* scales,
+                                                    const bf16* a,
+                                                    bf16* hidden,
+                                                    const bf16* post_w,
+                                                    const bf16* next_w,
+                                                    bf16* norm_out,
+                                                    float post_eps,
+                                                    float next_eps,
+                                                    float* part_scratch,
+                                                    int M,
+                                                    int N,
+                                                    int K) {
+    const char* key = (SplitK == 2)
+        ? (S4Ba ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16_s4ba" : "int4_gemm_16x256_b256_sk2_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16" : "int4_gemm_16x256_b256_sk2_f32"))
+        : (S4Ba ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16_s4ba" : "int4_gemm_16x256_b256_sk4_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16" : "int4_gemm_16x256_b256_sk4_f32"));
+    using KernelT = EsimdInt4SymGemm16x256SplitKKernel<ScaleBf16, SplitK, S4Ba>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            KernelT{});
+    }
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 7).ze_kernel;
+    if (zeKernelSetArgumentValue(zk, 0, sizeof(a), &a) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 1, sizeof(w_packed), &w_packed) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 2, sizeof(scales), &scales) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 3, sizeof(M), &M) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 4, sizeof(N), &N) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 5, sizeof(K), &K) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zk, 6, sizeof(part_scratch), &part_scratch) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_pnrnr_l0_impl: zeKernelSetArgumentValue failed");
+    }
+    if (zeKernelSetGroupSize(zk, 16, 1, 1) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_pnrnr_l0_impl: zeKernelSetGroupSize failed");
+    }
+    const uint32_t grid_n = static_cast<uint32_t>((N + 127) / 128);
+    ze_group_count_t d{grid_n * static_cast<uint32_t>(SplitK), 1, 1};
+    if (zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_pnrnr_l0_impl: launch failed");
+    }
+    if (zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_pnrnr_l0_impl: barrier failed");
+    }
+    const int tot = M * N;
+    using RedKernelT = Int4SymSplitKReducePostNormRmsL0Kernel<SplitK>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(256), sycl::range<1>(256)),
+            RedKernelT{nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0.0f, 0.0f});
+    }
+    const char* rkey = (SplitK == 2) ? "int4_gemm_16x256_sk2_red_pnrnr_l0" : "int4_gemm_16x256_sk4_red_pnrnr_l0";
+    ze_kernel_handle_t zr = ctx.kernel_registry().get_or_load<RedKernelT>(ctx, rkey, 9).ze_kernel;
+    if (zeKernelSetArgumentValue(zr, 0, sizeof(part_scratch), &part_scratch) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 1, sizeof(hidden), &hidden) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 2, sizeof(post_w), &post_w) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 3, sizeof(next_w), &next_w) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 4, sizeof(norm_out), &norm_out) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 5, sizeof(tot), &tot) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 6, sizeof(N), &N) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 7, sizeof(post_eps), &post_eps) != ZE_RESULT_SUCCESS ||
+        zeKernelSetArgumentValue(zr, 8, sizeof(next_eps), &next_eps) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_pnrnr_l0_impl: reduce setArg failed");
+    }
+    if (zeKernelSetGroupSize(zr, 256, 1, 1) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_pnrnr_l0_impl: reduce setGroupSize failed");
+    }
+    ze_group_count_t dr{static_cast<uint32_t>(M), 1, 1};
+    if (zeCommandListAppendLaunchKernel(cmd_list, zr, &dr, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS) {
+        throw AurexException("append_int4_16x256_splitk_pnrnr_l0_impl: reduce launch failed");
+    }
+    return true;
+}
+
+bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(Context& ctx,
+                                                     ze_command_list_handle_t cmd_list,
+                                                     const TensorView& W_packed,
+                                                     const TensorView& scales,
+                                                     const TensorView& x,
+                                                     bf16* hidden,
+                                                     const bf16* post_w,
+                                                     const bf16* next_w,
+                                                     bf16* norm_out,
+                                                     float post_eps,
+                                                     float next_eps,
+                                                     float* part_scratch,
+                                                     size_t part_scratch_bytes,
+                                                     int group_size,
+                                                     bool s4_ba) {
+    if (!cmd_list || group_size != 64 || !W_packed.valid() || !scales.valid() || !x.valid() ||
+        !hidden || !post_w || !next_w || !norm_out || !part_scratch) {
+        return false;
+    }
+    if (x.ndim != 2 || W_packed.ndim != 2) return false;
+    const int M = static_cast<int>(x.shape[0]);
+    const int K = static_cast<int>(x.shape[1]);
+    const int N = static_cast<int>(W_packed.shape[0]);
+    if (M < 2 || M > 16 || (K & 255) != 0 || K < 256 || (N & 7) != 0 || N <= 0 || (N >> 3) > 1024) return false;
+    if (static_cast<int>(W_packed.shape[1]) * 2 != K) return false;
+    const auto* wp = W_packed.ptr<uint8_t>();
+    const auto* xp = x.ptr<bf16>();
+    if (((reinterpret_cast<uintptr_t>(wp) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(xp) & 31u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(scales.data) & 15u) != 0) ||
+        (((reinterpret_cast<uintptr_t>(hidden) | reinterpret_cast<uintptr_t>(post_w) |
+           reinterpret_cast<uintptr_t>(next_w) | reinterpret_cast<uintptr_t>(norm_out)) & 15u) != 0)) {
+        return false;
+    }
+    static const int s_b256_sk = []() {
+        const char* v = std::getenv("AILA_I4_16X256_SK");
+        if (!v || !*v) return 1;
+        const int n = std::atoi(v);
+        return (n == 2 || n == 4) ? n : 1;
+    }();
+    static const int s_b256_sk_min_k = []() {
+        const char* v = std::getenv("AILA_I4_16X256_SK_MIN_K");
+        if (!v || !*v) return 4096;
+        const int n = std::atoi(v);
+        return (n >= 256) ? n : 4096;
+    }();
+    const int grid_n_256 = (N + 127) / 128;
+    const size_t need_sk = static_cast<size_t>(s_b256_sk) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
+    if (s_b256_sk <= 1 || part_scratch_bytes < need_sk || grid_n_256 > 64 || K < s_b256_sk_min_k) {
+        return false;
+    }
+    if (s_b256_sk == 2) {
+        if (s4_ba) {
+            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 2, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 2, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        } else {
+            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 2, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 2, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        }
+    } else {
+        if (s4_ba) {
+            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 4, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 4, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        } else {
+            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 4, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 4, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        }
     }
     return false;
 }
