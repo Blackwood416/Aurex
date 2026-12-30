@@ -1062,6 +1062,131 @@ int main() {
         test_3_standalone_unary(ctx);
         test_4_standalone_binary(ctx);
         test_5_tier3_v2_features(ctx);
+        // Regression Test 6: Tier-3 async execute_eager lifetime & GraphBuilder fusion aliasing/norm-weight guards
+        {
+            // 6a. Async execute_eager (sync=false) followed by immediate clear_memory_cache()
+            {
+                const int64_t rows = 16, cols = 256;
+                const size_t n = static_cast<size_t>(rows * cols);
+                std::vector<float> hx(n), hy(n), hout(n, 0.0f);
+                for (size_t i = 0; i < n; ++i) {
+                    hx[i] = static_cast<float>((i % 31) - 15) * 0.1f;
+                    hy[i] = static_cast<float>((i % 19) - 9) * 0.1f;
+                }
+                DeviceArena a(ctx, 4 * 1024 * 1024);
+                auto dx = TensorView::make_2d(a.allocate(n * sizeof(float)), rows, cols, DType::F32);
+                auto dy = TensorView::make_2d(a.allocate(n * sizeof(float)), rows, cols, DType::F32);
+                auto dout = TensorView::make_2d(a.allocate(n * sizeof(float)), rows, cols, DType::F32);
+                ctx.copy_sync(dx.data, hx.data(), dx.nbytes());
+                ctx.copy_sync(dy.data, hy.data(), dy.nbytes());
+
+                Tier3ClusterSpec spec;
+                spec.rows = rows; spec.cols = cols;
+                spec.values = {
+                    {DType::F32, true, false, false},
+                    {DType::F32, true, false, false},
+                    {DType::F32, false, true, false},
+                };
+                Tier3NodeSpec nd;
+                nd.kind = Tier3OpKind::Add;
+                nd.in0 = 0; nd.in1 = 1; nd.out = 2;
+                spec.nodes.push_back(nd);
+
+                auto& compiler = ctx.tier3_compiler();
+                const auto& compiled = compiler.compile_or_load(spec);
+                compiler.execute_eager(compiled, {dx.data, dy.data}, {dout.data}, rows, cols, /*sync=*/false);
+                compiler.clear_memory_cache();
+                ctx.copy_sync(hout.data(), dout.data, dout.nbytes());
+                int errs = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    if (std::fabs(hout[i] - (hx[i] + hy[i])) > 1e-5f) ++errs;
+                }
+                check_true(errs == 0, "6a: Tier-3 async execute_eager + clear_memory_cache 0 errors");
+            }
+            // 6b. Pass 1a epilogue aliasing (GEMM output -> SiLU back into A) must NOT corrupt A
+            {
+                const int64_t M = 64, N = 64, K = 64;
+                DeviceArena a(ctx, 8 * 1024 * 1024);
+                DeviceArena work_f(ctx, 4 * 1024 * 1024);
+                DeviceArena work_u(ctx, 4 * 1024 * 1024);
+                auto dA = TensorView::make_2d(a.allocate(static_cast<size_t>(M * K) * 2), M, K, DType::BF16);
+                auto dB = TensorView::make_2d(a.allocate(static_cast<size_t>(K * N) * 2), K, N, DType::BF16);
+                auto dRefA = TensorView::make_2d(a.allocate(static_cast<size_t>(M * K) * 2), M, K, DType::BF16);
+                std::vector<bf16> hA(M * K), hB(K * N);
+                for (size_t i = 0; i < hA.size(); ++i) hA[i] = bf16(((int)(i % 13) - 6) * 0.05f);
+                for (size_t i = 0; i < hB.size(); ++i) hB[i] = bf16(((int)(i % 11) - 5) * 0.05f);
+                ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+                ctx.copy_sync(dRefA.data, hA.data(), dRefA.nbytes());
+                ctx.copy_sync(dB.data, hB.data(), dB.nbytes());
+
+                GraphBuilder gb_f(ctx, work_f);
+                auto tA = gb_f.bind_external(dA);
+                auto tB = gb_f.bind_external(dB);
+                auto tC = gb_f.gemm_bf16(tA, tB);
+                gb_f.silu_bf16(tC, tA); // overwrites A after GEMM!
+                auto eg_f = gb_f.compile(/*enable_fusion=*/true);
+                check_true(eg_f.stats().absorbed_epilogues == 0, "6b: Pass 1a must reject epilogue aliasing GEMM input A");
+                eg_f.replay(true);
+
+                GraphBuilder gb_u(ctx, work_u);
+                auto uA = gb_u.bind_external(dRefA);
+                auto uB = gb_u.bind_external(dB);
+                auto uC = gb_u.gemm_bf16(uA, uB);
+                gb_u.silu_bf16(uC, uA);
+                auto eg_u = gb_u.compile(/*enable_fusion=*/false);
+                eg_u.replay(true);
+
+                std::vector<bf16> out_f(M * K), out_u(M * K);
+                ctx.copy_sync(out_f.data(), dA.data, dA.nbytes());
+                ctx.copy_sync(out_u.data(), dRefA.data, dRefA.nbytes());
+                int diffs = 0;
+                for (size_t i = 0; i < out_f.size(); ++i) {
+                    if (static_cast<float>(out_f[i]) != static_cast<float>(out_u[i])) ++diffs;
+                }
+                check_true(diffs == 0, "6b: Pass 1a aliased GEMM->SiLU matches unfused bit-exact");
+            }
+            // 6c. Pass 2.5 cluster-produced RmsNorm weight (rows=1) must NOT generate invalid OpenCL-C
+            {
+                const int64_t rows = 1, cols = 64;
+                DeviceArena a(ctx, 4 * 1024 * 1024);
+                DeviceArena wf(ctx, 4 * 1024 * 1024);
+                DeviceArena wu(ctx, 4 * 1024 * 1024);
+                auto dX = TensorView::make_2d(a.allocate(static_cast<size_t>(cols) * 4), rows, cols, DType::F32);
+                auto dW = TensorView::make_2d(a.allocate(static_cast<size_t>(cols) * 4), rows, cols, DType::F32);
+                auto dOutF = TensorView::make_2d(a.allocate(static_cast<size_t>(cols) * 4), rows, cols, DType::F32);
+                auto dOutU = TensorView::make_2d(a.allocate(static_cast<size_t>(cols) * 4), rows, cols, DType::F32);
+                std::vector<float> hX(cols), hW(cols);
+                for (int i = 0; i < cols; ++i) { hX[i] = 0.25f + i * 0.01f; hW[i] = 1.0f + (i % 5) * 0.1f; }
+                ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+                ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+
+                GraphBuilder gbf(ctx, wf);
+                auto tx = gbf.bind_external(dX);
+                auto tw = gbf.bind_external(dW);
+                auto tw2 = gbf.scale_f32(tw, 2.0f);
+                gbf.rmsnorm_f32(tx, tw2, 1e-5f, gbf.bind_external(dOutF));
+                auto egf = gbf.compile(true, true);
+                egf.replay(true);
+
+                GraphBuilder gbu(ctx, wu);
+                auto ux = gbu.bind_external(dX);
+                auto uw = gbu.bind_external(dW);
+                auto uw2 = gbu.scale_f32(uw, 2.0f);
+                gbu.rmsnorm_f32(ux, uw2, 1e-5f, gbu.bind_external(dOutU));
+                auto egu = gbu.compile(false, false);
+                egu.replay(true);
+
+                std::vector<float> of(cols), ou(cols);
+                ctx.copy_sync(of.data(), dOutF.data, dOutF.nbytes());
+                ctx.copy_sync(ou.data(), dOutU.data, dOutU.nbytes());
+                int errs = 0;
+                for (int i = 0; i < cols; ++i) {
+                    if (std::fabs(of[i] - ou[i]) > 1e-5f) ++errs;
+                }
+                check_true(errs == 0, "6c: Pass 2.5 cluster-produced RmsNorm weight compiles & matches unfused");
+            }
+            std::printf("  [PASS] Test 6 (Tier-3 async lifetime + GraphBuilder aliasing & norm-weight guards: 0 errors)\n");
+        }
 
         std::printf("\n=== Kernel Hardware Diagnostics ===\n");
         ctx.dump_kernel_diagnostics();

@@ -733,6 +733,32 @@ int main() {
         test_sdpa_decode_f16(ctx);
         test_eltwise_f16(ctx);
         test_bmm_f16(ctx);
+        // Regression: all-masked (-inf) rows in softmax_f16 (vec8 & scalar cols) must produce 0.0f, never NaN.
+        {
+            for (int cols : {64, 77}) {
+                const int rows = 4;
+                const size_t n = static_cast<size_t>(rows) * cols;
+                std::vector<f16> hx(n, static_cast<f16>(-INFINITY));
+                std::vector<f16> ho(n, static_cast<f16>(1.0f));
+                void* dx_p = sycl::malloc_device(n * sizeof(f16), ctx.sycl_queue());
+                void* do_p = sycl::malloc_device(n * sizeof(f16), ctx.sycl_queue());
+                auto dx = TensorView::make_2d(dx_p, rows, cols, DType::F16);
+                auto dout = TensorView::make_2d(do_p, rows, cols, DType::F16);
+                ctx.copy_sync(dx.data, hx.data(), dx.nbytes());
+                softmax_f16(ctx, dx, dout);
+                ctx.sync_compute();
+                ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+                int bad = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    float v = static_cast<float>(ho[i]);
+                    if (!std::isfinite(v) || v != 0.0f) ++bad;
+                }
+                sycl::free(dx_p, ctx.sycl_queue());
+                sycl::free(do_p, ctx.sycl_queue());
+                check_true(bad == 0, "softmax_f16 all -inf row must produce finite zeros (no NaN)");
+            }
+            std::printf("  [PASS] Test 8 (softmax_f16 all-masked -inf NaN guard: 0 errors)\n");
+        }
 
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / privateMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();

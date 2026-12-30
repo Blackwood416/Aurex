@@ -237,7 +237,36 @@ void Tier3FusionCompiler::set_cache_dir(const std::string& dir) {
     cache_dir_ = dir.empty() ? default_cache_dir() : dir;
 }
 
+void Tier3FusionCompiler::reap_pending_eager_cmds(bool wait_all) {
+    size_t write_idx = 0;
+    for (size_t i = 0; i < pending_eager_cmds_.size(); ++i) {
+        auto& item = pending_eager_cmds_[i];
+        bool done = wait_all;
+        if (item.fence) {
+            if (wait_all) {
+                (void)zeFenceHostSynchronize(item.fence, UINT64_MAX);
+                done = true;
+            } else {
+                done = (zeFenceQueryStatus(item.fence) == ZE_RESULT_SUCCESS);
+            }
+        }
+        if (done) {
+            if (item.fence) (void)zeFenceDestroy(item.fence);
+            if (item.cl) (void)zeCommandListDestroy(item.cl);
+        } else {
+            pending_eager_cmds_[write_idx++] = item;
+        }
+    }
+    pending_eager_cmds_.resize(write_idx);
+}
+
 void Tier3FusionCompiler::clear_memory_cache() {
+    // Wait for any in-flight compute work (both eager async CLs and compiled graphs)
+    // before destroying Level Zero command lists, kernels, and modules.
+    if (ctx_.ze_compute_queue()) {
+        (void)zeCommandQueueSynchronize(ctx_.ze_compute_queue(), UINT64_MAX);
+    }
+    reap_pending_eager_cmds(/*wait_all=*/true);
     for (auto& kv : mem_cache_) {
         if (kv.second->ze_kernel) {
             (void)zeKernelDestroy(kv.second->ze_kernel);
@@ -294,6 +323,17 @@ std::string Tier3FusionCompiler::generate_opencl_source(const Tier3ClusterSpec& 
     if (out_is_row_kernel) {
         if (red_idx < 0) {
             throw AurexException("Tier3ClusterSpec marked has_row_reduction but contains no reduction op");
+        }
+        const auto& rn = spec.nodes[static_cast<size_t>(red_idx)];
+        if (rn.kind == Tier3OpKind::RmsNorm || rn.kind == Tier3OpKind::LayerNorm) {
+            if (rn.in1 >= 0 && (static_cast<size_t>(rn.in1) >= spec.values.size() ||
+                                !spec.values[static_cast<size_t>(rn.in1)].is_input)) {
+                throw AurexException("Tier3FusionCompiler: normalization weight must be an external cluster input");
+            }
+            if (rn.in2 >= 0 && (static_cast<size_t>(rn.in2) >= spec.values.size() ||
+                                !spec.values[static_cast<size_t>(rn.in2)].is_input)) {
+                throw AurexException("Tier3FusionCompiler: normalization bias must be an external cluster input");
+            }
         }
         const Tier3OpKind rk = spec.nodes[red_idx].kind;
         // Tier 1 (cols <= 4096): SROA-safe GRF row caching (PER <= 16 floats = <= 32 GRF, 0 spill).
@@ -1316,17 +1356,32 @@ void Tier3FusionCompiler::execute_eager(const Tier3CompiledKernel& compiled,
                                         const std::vector<void*>& input_ptrs,
                                         const std::vector<void*>& output_ptrs,
                                         int64_t rows, int64_t cols, bool sync) {
+    reap_pending_eager_cmds(/*wait_all=*/false);
     ze_command_list_desc_t cl_desc{
         ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx_.compute_ordinal(), 0};
     ze_command_list_handle_t cl = nullptr;
+    ze_fence_handle_t fence = nullptr;
     ze_check(zeCommandListCreate(ctx_.ze_context(), ctx_.ze_device(), &cl_desc, &cl),
              "zeCommandListCreate(tier3_eager)");
     try {
         append_to_command_list(cl, compiled, input_ptrs, output_ptrs, rows, cols);
         ze_check(zeCommandListClose(cl), "zeCommandListClose(tier3_eager)");
-        ctx_.execute_command_list(cl, sync);
-        ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(tier3_eager)");
+        if (sync) {
+            ctx_.execute_command_list(cl, true);
+            ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(tier3_eager)");
+            cl = nullptr;
+        } else {
+            ze_fence_desc_t fdesc{ZE_STRUCTURE_TYPE_FENCE_DESC, nullptr, 0};
+            ze_check(zeFenceCreate(ctx_.ze_compute_queue(), &fdesc, &fence),
+                     "zeFenceCreate(tier3_eager)");
+            ze_check(zeCommandQueueExecuteCommandLists(ctx_.ze_compute_queue(), 1, &cl, fence),
+                     "zeCommandQueueExecuteCommandLists(tier3_eager_async)");
+            pending_eager_cmds_.push_back(PendingEagerCmd{cl, fence});
+            cl = nullptr;
+            fence = nullptr;
+        }
     } catch (...) {
+        if (fence) (void)zeFenceDestroy(fence);
         if (cl) (void)zeCommandListDestroy(cl);
         throw;
     }

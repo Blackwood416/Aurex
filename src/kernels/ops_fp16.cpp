@@ -2599,10 +2599,12 @@ struct SoftmaxF16Kernel {
 #pragma unroll
                 for (int i = 1; i < 8; ++i) vmax = sycl::fmax(vmax, d[i]);
                 const float m_new = sycl::fmax(lmax, vmax);
-                if (lmax > -INFINITY) lsum *= sycl::exp(lmax - m_new);
+                if (m_new > -INFINITY) {
+                    if (lmax > -INFINITY) lsum *= sycl::exp(lmax - m_new);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) lsum += sycl::exp(d[i] - m_new);
-                lmax = m_new;
+                    for (int i = 0; i < 8; ++i) lsum += sycl::exp(d[i] - m_new);
+                    lmax = m_new;
+                }
             }
         } else {
             for (int c = lid; c < cols; c += 128) {
@@ -2611,7 +2613,7 @@ struct SoftmaxF16Kernel {
                     if (lmax > -INFINITY) lsum *= sycl::exp(lmax - v);
                     lsum += 1.0f;
                     lmax = v;
-                } else {
+                } else if (lmax > -INFINITY) {
                     lsum += sycl::exp(v - lmax);
                 }
             }
@@ -2627,8 +2629,9 @@ struct SoftmaxF16Kernel {
         }
         sycl::group_barrier(grp);
         const float row_max = (*smem)[0];
+        sycl::group_barrier(grp);
 
-        const float rescaled_sum = (lmax > -INFINITY) ? (lsum * sycl::exp(lmax - row_max)) : 0.0f;
+        const float rescaled_sum = (lmax > -INFINITY && row_max > -INFINITY) ? (lsum * sycl::exp(lmax - row_max)) : 0.0f;
         const float sg_sum = sycl::reduce_over_group(sg, rescaled_sum, sycl::plus<float>{});
         if (lane == 0) (*smem)[sg_id] = sg_sum;
         sycl::group_barrier(grp);
@@ -2648,13 +2651,15 @@ struct SoftmaxF16Kernel {
                 sycl::vec<float, 8> d = xv[v].template convert<float>();
                 sycl::vec<float, 8> r;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) r[i] = sycl::exp(d[i] - row_max) * inv_sum;
+                for (int i = 0; i < 8; ++i) {
+                    r[i] = (row_max > -INFINITY) ? (sycl::exp(d[i] - row_max) * inv_sum) : 0.0f;
+                }
                 ov[v] = r.template convert<f16>();
             }
         } else {
             for (int c = lid; c < cols; c += 128) {
                 const float v = static_cast<float>(x_row[c]);
-                o_row[c] = static_cast<f16>(sycl::exp(v - row_max) * inv_sum);
+                o_row[c] = static_cast<f16>((row_max > -INFINITY) ? (sycl::exp(v - row_max) * inv_sum) : 0.0f);
             }
         }
     }
@@ -2984,15 +2989,18 @@ struct SdpaDecodeF16GenericKernel {
         }
         sycl::group_barrier(grp);
         const float max_logit = (*smem)[0];
+        sycl::group_barrier(grp);
 
         float lsum = 0.0f;
-        for (int t = lid; t < seq_len; t += kWG) {
-            const f16* kt = kp + static_cast<size_t>(t) * head_dim;
-            float dot = 0.0f;
-            for (int d = 0; d < head_dim; ++d) {
-                dot += static_cast<float>(qp[d]) * static_cast<float>(kt[d]);
+        if (max_logit > -INFINITY) {
+            for (int t = lid; t < seq_len; t += kWG) {
+                const f16* kt = kp + static_cast<size_t>(t) * head_dim;
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d) {
+                    dot += static_cast<float>(qp[d]) * static_cast<float>(kt[d]);
+                }
+                lsum += sycl::exp(dot * scale - max_logit);
             }
-            lsum += sycl::exp(dot * scale - max_logit);
         }
         float sg_sum = sycl::reduce_over_group(sg, lsum, sycl::plus<float>{});
         if (lane == 0) (*smem)[sg_id] = sg_sum;
@@ -3007,14 +3015,16 @@ struct SdpaDecodeF16GenericKernel {
 
         for (int d = lid; d < head_dim; d += kWG) {
             float acc = 0.0f;
-            for (int t = 0; t < seq_len; ++t) {
-                const f16* kt = kp + static_cast<size_t>(t) * head_dim;
-                float dot = 0.0f;
-                for (int k = 0; k < head_dim; ++k) {
-                    dot += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
+            if (max_logit > -INFINITY && inv_sum > 0.0f) {
+                for (int t = 0; t < seq_len; ++t) {
+                    const f16* kt = kp + static_cast<size_t>(t) * head_dim;
+                    float dot = 0.0f;
+                    for (int k = 0; k < head_dim; ++k) {
+                        dot += static_cast<float>(qp[k]) * static_cast<float>(kt[k]);
+                    }
+                    const float p = sycl::exp(dot * scale - max_logit) * inv_sum;
+                    acc += p * static_cast<float>(vp[static_cast<size_t>(t) * head_dim + d]);
                 }
-                const float p = sycl::exp(dot * scale - max_logit) * inv_sum;
-                acc += p * static_cast<float>(vp[static_cast<size_t>(t) * head_dim + d]);
             }
             op[d] = static_cast<f16>(acc);
         }

@@ -172,7 +172,7 @@ struct SoftmaxF32Kernel {
         const float* x_row = x + static_cast<size_t>(row) * cols;
         float* o_row = out + static_cast<size_t>(row) * cols;
 
-        float lmax = -3.402823466e+38f;
+        float lmax = -INFINITY;
         for (int c = lid; c < cols; c += 256) {
             const float v = x_row[c];
             if (v > lmax) lmax = v;
@@ -186,10 +186,11 @@ struct SoftmaxF32Kernel {
         }
         sycl::group_barrier(grp);
         const float row_max = (*smem)[0];
+        sycl::group_barrier(grp);
 
         float lsum = 0.0f;
         for (int c = lid; c < cols; c += 256) {
-            const float e = sycl::exp(x_row[c] - row_max);
+            const float e = (row_max > -INFINITY) ? sycl::exp(x_row[c] - row_max) : 0.0f;
             o_row[c] = e;
             lsum += e;
         }
@@ -198,7 +199,7 @@ struct SoftmaxF32Kernel {
         sycl::group_barrier(grp);
         if (sg_id == 0) {
             const float rsum = sycl::reduce_over_group(sg, (*smem)[lane], sycl::plus<float>{});
-            if (lane == 0) (*smem)[0] = 1.0f / rsum;
+            if (lane == 0) (*smem)[0] = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
         }
         sycl::group_barrier(grp);
         const float inv_sum = (*smem)[0];

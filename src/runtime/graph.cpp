@@ -1984,6 +1984,11 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 if (op_writes_tid(ops_[k], extra_in)) return false;
             }
         }
+        // Writing next_out directly from `head` must not alias any input read by `head` or extra_in.
+        if (op_reads_tid(ops_[head], next_out) ||
+            (extra_in.valid() && tensors_may_alias(next_out, extra_in))) {
+            return false;
+        }
         // Moving write of next_out up to `head` must not conflict with any op in (head .. next_idx).
         for (size_t k = head + 1; k < next_idx; ++k) {
             if (!ops_[k].alive) continue;
@@ -2267,6 +2272,14 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                 inputs_clobbered_before_m(up_idx, up_bias)) {
                 continue;
             }
+            // Reject fusion if the SwiGLU output aliases any input of either branch GEMM.
+            if (tensors_may_alias(ops_[m].out, ops_[gate_idx].in0) ||
+                tensors_may_alias(ops_[m].out, ops_[gate_idx].in1) ||
+                tensors_may_alias(ops_[m].out, ops_[up_idx].in1) ||
+                (gate_bias && tensors_may_alias(ops_[m].out, ops_[gate_idx].in2)) ||
+                (up_bias && tensors_may_alias(ops_[m].out, ops_[up_idx].in2))) {
+                continue;
+            }
 
             // Fuse into the later position (mul node) so all dependencies are already ready.
             tensors_[ops_[gate_idx].out.id].eliminated = true;
@@ -2291,10 +2304,12 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
             if (!can_absorb_epilogue(add_idx, norm_idx, norm_op.in1, norm_op.out)) {
                 return false;
             }
-            // Norm output must not alias add inputs or sum output inside the fused kernel.
+            // Norm output and sum output must not alias norm weight, and norm output must not alias add inputs/sum.
             if (tensors_may_alias(norm_op.out, add_op.in0) ||
                 tensors_may_alias(norm_op.out, add_op.in1) ||
-                tensors_may_alias(norm_op.out, add_op.out)) {
+                tensors_may_alias(norm_op.out, add_op.out) ||
+                tensors_may_alias(norm_op.out, norm_op.in1) ||
+                tensors_may_alias(add_op.out, norm_op.in1)) {
                 return false;
             }
             return true;
@@ -2520,6 +2535,13 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                     ++i;
                     continue;
                 }
+                // Reject in-place / self-aliasing seed ops (Tier-3 assumes disjoint inputs and outputs).
+                if (tensors_may_alias(ops_[i].out, ops_[i].in0) ||
+                    tensors_may_alias(ops_[i].out, ops_[i].in1) ||
+                    tensors_may_alias(ops_[i].out, ops_[i].in2)) {
+                    ++i;
+                    continue;
+                }
 
                 std::vector<size_t> cluster_ops = {i};
                 std::unordered_set<int32_t> produced_in_cluster = {ops_[i].out.id};
@@ -2618,6 +2640,35 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
                         (tensors_may_alias(ops_[j].out, ops_[j].in0) ||
                          tensors_may_alias(ops_[j].out, ops_[j].in1) ||
                          tensors_may_alias(ops_[j].out, ops_[j].in2))) {
+                        ssa_conflict = true;
+                    }
+                    // Reject external inputs of ops_[j] that alias any output produced by this cluster.
+                    if (!ssa_conflict) {
+                        auto ext_aliases_cluster_out = [&](TensorId tid) -> bool {
+                            if (!tid.valid() || produced_in_cluster.count(tid.id) > 0) return false;
+                            for (size_t c_idx : cluster_ops) {
+                                if (tensors_may_alias(tid, ops_[c_idx].out)) return true;
+                            }
+                            return false;
+                        };
+                        if (ext_aliases_cluster_out(ops_[j].in0) ||
+                            ext_aliases_cluster_out(ops_[j].in1) ||
+                            ext_aliases_cluster_out(ops_[j].in2)) {
+                            ssa_conflict = true;
+                        }
+                    }
+                    // Tier-3 codegen loads RmsNorm/LayerNorm weights & biases as external input pointers;
+                    // reject cluster-produced norm weights/biases (or 1D broadcast operands).
+                    if (!ssa_conflict && is_red &&
+                        (tk == static_cast<int>(Tier3OpKind::RmsNorm) ||
+                         tk == static_cast<int>(Tier3OpKind::LayerNorm))) {
+                        if ((ops_[j].in1.valid() && produced_in_cluster.count(ops_[j].in1.id) > 0) ||
+                            (ops_[j].in2.valid() && produced_in_cluster.count(ops_[j].in2.id) > 0)) {
+                            ssa_conflict = true;
+                        }
+                    }
+                    if (!ssa_conflict && bcast && !is_red &&
+                        ops_[j].in1.valid() && produced_in_cluster.count(ops_[j].in1.id) > 0) {
                         ssa_conflict = true;
                     }
                     if (ssa_conflict) {

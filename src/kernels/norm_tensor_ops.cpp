@@ -3353,6 +3353,7 @@ struct PostNormAddPreNormBf16Kernel {
         }
         sycl::group_barrier(grp);
         const float inv_p = (*smem)[0];
+        sycl::group_barrier(grp);
 
         // Pass 2: hidden = bf16(hidden + bf16(post_norm(proj_out))) and accumulate sum(hidden^2)
         float sum_h = 0.0f;

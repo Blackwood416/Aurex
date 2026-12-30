@@ -907,7 +907,37 @@ void test_resample2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "resample2d_f32 L0 0 errors");
         }
     }
-    std::printf("  [PASS] Test 5 (6 Resample2D configs x BF16/F32 x Eager/L0: 0 errors)\n");
+    // Mixed F32 + F16 Resample2D in the same Context across all 4 dispatch paths (regression for F16/F32 registry key collision)
+    {
+        for (const auto& c : cases) {
+            arena.reset();
+            const size_t in_n = static_cast<size_t>(c.N) * c.C * c.H * c.W;
+            const size_t out_n = static_cast<size_t>(c.N) * c.C * c.OH * c.OW;
+            std::vector<float> hin(in_n);
+            fill_f32(hin, 8100 + c.OH, -1.0f, 1.0f);
+            std::vector<f16> hin_f16(in_n), hout_e(out_n), hout_l0(out_n);
+            for (size_t i = 0; i < in_n; ++i) hin_f16[i] = static_cast<f16>(hin[i]);
+            auto ref_f16 = ref_resample2d(hin_f16, c.N, c.C, c.H, c.W, c.OH, c.OW, c.mode, c.align_corners);
+
+            auto din_f16 = TensorView::make_4d(arena.allocate(in_n * 2), c.N, c.C, c.H, c.W, DType::F16);
+            auto dout_f16_e = TensorView::make_4d(arena.allocate(out_n * 2), c.N, c.C, c.OH, c.OW, DType::F16);
+            auto dout_f16_l0 = TensorView::make_4d(arena.allocate(out_n * 2), c.N, c.C, c.OH, c.OW, DType::F16);
+            ctx.copy_sync(din_f16.data, hin_f16.data(), din_f16.nbytes());
+
+            resample2d_f16(ctx, din_f16, dout_f16_e, c.mode, c.align_corners);
+            ctx.sync_compute();
+            ctx.copy_sync(hout_e.data(), dout_f16_e.data, dout_f16_e.nbytes());
+            check_true(compare_vecs(hout_e, ref_f16, c.name, true) == 0, "resample2d_f16 eager 0 errors");
+
+            std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
+                return detail::append_resample2d_f16_l0(ctx, cl, din_f16, dout_f16_l0, c.mode, c.align_corners);
+            });
+            check_true(path.find("_f16") != std::string::npos, "resample2d_f16 L0 key must use _f16 suffix");
+            ctx.copy_sync(hout_l0.data(), dout_f16_l0.data, dout_f16_l0.nbytes());
+            check_true(compare_vecs(hout_l0, ref_f16, path.c_str(), true) == 0, "resample2d_f16 L0 0 errors");
+        }
+    }
+    std::printf("  [PASS] Test 5 (6 Resample2D configs x BF16/F32/F16 x Eager/L0: 0 errors)\n");
 }
 
 } // namespace

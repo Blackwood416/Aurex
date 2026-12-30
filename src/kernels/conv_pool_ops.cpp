@@ -4645,7 +4645,8 @@ template <typename T>
 std::string dispatch_resample2d_impl(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const T* in_p, T* out_p, int NC, int H, int W, int OH, int OW,
                                      ResampleMode mode, bool align_corners) {
-    const char* dt_sfx = std::is_same_v<T, bf16> ? "bf16" : "f32";
+    const char* dt_sfx = std::is_same_v<T, bf16> ? "bf16"
+                       : (std::is_same_v<T, f16> ? "f16" : "f32");
     if (mode == ResampleMode::Nearest) {
         if (OH == 2 * H && OW == 2 * W) {
             const uint32_t total = static_cast<uint32_t>(NC * H * W);

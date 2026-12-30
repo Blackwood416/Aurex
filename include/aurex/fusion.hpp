@@ -153,6 +153,12 @@ public:
     void clear_memory_cache();
 
 private:
+    struct PendingEagerCmd {
+        ze_command_list_handle_t cl = nullptr;
+        ze_fence_handle_t fence = nullptr;
+    };
+
+    void reap_pending_eager_cmds(bool wait_all);
     std::vector<uint8_t> compile_ocl_to_spirv(const std::string& ocl_src,
                                               const std::string& kernel_name);
 
@@ -160,6 +166,7 @@ private:
     std::string cache_dir_;
     Tier3CacheStats stats_;
     std::unordered_map<std::string, std::unique_ptr<Tier3CompiledKernel>> mem_cache_;
+    std::vector<PendingEagerCmd> pending_eager_cmds_;
 };
 
 } // namespace aurex
