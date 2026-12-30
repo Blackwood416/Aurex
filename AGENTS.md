@@ -14,33 +14,54 @@ For architecture details, operator highlights, and published oneDNN comparisons,
 
 ### Build Commands
 ```powershell
-# Default Release build + run all 8 GPU unit test suites
-.\build.ps1 -RunTests
+# Compile using the default win-jit preset (compile-only; safe for concurrent CPU work)
+.\build.ps1
 
-# Build + run the 2 quick standalone benchmarks (bench_aurex_mvp, bench_aurex_v02)
-.\build.ps1 -RunBench
-
-# Clean rebuild
-.\build.ps1 -Clean -RunTests
+# Clean compile or select another preset (e.g. win-aot-dg2)
+.\build.ps1 -Clean
+.\build.ps1 -Preset win-aot-dg2
 ```
 
-Key CMake options (`CMakeLists.txt`):
+> **Do NOT use `.\build.ps1 -RunTests` or `.\build.ps1 -RunBench` in shared, automated, or multi-agent sessions.** Both flags bypass `ops/gpu_lease.py` (`ops/out/gpu_lease.lock`) and its driver health/hang recovery ladder: `-RunTests` invokes `ctest --preset` directly (which only serializes tests within that single `ctest` process via `RESOURCE_LOCK aila_gpu`), and `-RunBench` executes `bench_aurex_mvp.exe` and `bench_aurex_v02.exe` directly via `cmd.exe` without `ctest` or `ops/gpu_lease.py`. Reserve `-RunTests` / `-RunBench` for single-user interactive Windows runs; in agent or parallel sessions, build first and wrap `ctest` or executables with `ops/gpu_lease.py` below.
+
+### CMake Presets & CTest (`CMakePresets.json`)
+`CMakePresets.json` defines configure, build, and test presets (`outputOnFailure: true`, Ninja, Release, `AUREX_BUILD_TESTS=ON`):
+- `win-jit` (Windows, `build`, `icx-cl`, `AUREX_SYCL_AOT_DG2=OFF`)
+- `win-aot-dg2` (Windows, `build-aot`, `icx-cl`, `AUREX_SYCL_AOT_DG2=ON`, `AUREX_SYCL_NO_RDC=ON`, `AUREX_SYCL_DEVICE_CODE_SPLIT=per_kernel`)
+- `linux-aot-dg2` (Linux, `build-dg2`, `icpx`, `AUREX_SYCL_AOT_DG2=ON`, `AUREX_SYCL_NO_RDC=ON`, `AUREX_SYCL_DEVICE_CODE_SPLIT=per_kernel`)
+
+```powershell
+cmake --preset win-aot-dg2
+cmake --build --preset win-aot-dg2
+python ops/gpu_lease.py --oneapi -- ctest --preset win-aot-dg2
+```
+All 10 CTest targets in `CMakeLists.txt` set `LABELS "gpu;aurex"`, `RESOURCE_LOCK aila_gpu`, and `TIMEOUT 300`, serializing GPU tests within a single `ctest` invocation and enforcing a 300 s per-target timeout.
+
+### CMake Options (`CMakeLists.txt`)
+All 9 user-configurable `AUREX_*` options and cache variables:
+- `AUREX_BUILD_TESTS` (`${PROJECT_IS_TOP_LEVEL}` default): build the 10 GPU verification test executables and register CTest targets (`ON` top-level, `OFF` via `add_subdirectory`).
+- `AUREX_ENABLE_COMPILER_CACHE` (`OFF` default): enable `sccache` or `ccache` as `CMAKE_CXX_COMPILER_LAUNCHER` / `CMAKE_C_COMPILER_LAUNCHER` if found and no launcher is already set.
+- `AUREX_BUILD_BENCH` (`${PROJECT_IS_TOP_LEVEL}` default): build standalone GPU benchmarks (`bench_aurex_mvp`, `bench_aurex_v02`).
+- `AUREX_BUILD_ONEDNN_BENCH` (`${PROJECT_IS_TOP_LEVEL}` default): build the 7 `*_vs_onednn` suites when `AUREX_BUILD_BENCH=ON` and Intel oneDNN is found.
 - `AUREX_SYCL_AOT_DG2` (`OFF` default): compile AOT for DG2 (`spir64_gen`, `-device dg2`, `-ze-intel-enable-auto-large-GRF-mode`). Required when verifying AOT spill/performance parity with Aila.
 - `AUREX_SYCL_NO_RDC` (`ON` default): takes effect only when `AUREX_SYCL_AOT_DG2=ON` (`if(AUREX_SYCL_NO_RDC AND AUREX_SYCL_AOT_DG2)`), passing `-fno-sycl-rdc` and `-Xs` per-TU during compilation while linking with plain `-fsycl` (avoiding the Windows `icx-cl 2026.2` empty-table device link failure). Under JIT (`AUREX_SYCL_AOT_DG2=OFF`), `-Xs` with all four `-Xfinalizer` flags and `-fsycl-device-code-split` stay on the link line so `clang-offload-wrapper` never drops finalizer flags.
 - `AUREX_SYCL_DEVICE_CODE_SPLIT` (`per_kernel` default; `per_source`, `auto`, `off`).
-- `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` (`16` default, active whenever per-TU AOT `-fno-sycl-rdc` is not in effect).
+- `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` (`16` default, `0` = compiler default): active whenever per-TU AOT (`AUREX_SYCL_NO_RDC AND AUREX_SYCL_AOT_DG2`) is off, including default JIT builds (`AUREX_SYCL_AOT_DG2=OFF`) and RDC AOT builds (`AUREX_SYCL_AOT_DG2=ON`, `AUREX_SYCL_NO_RDC=OFF`).
+- `AUREX_LEVEL_ZERO_ROOT` (`""` default): optional Level Zero SDK root path override (`level_zero/ze_api.h` + `ze_loader`), checked before `LEVEL_ZERO_ROOT` / `ZE_ROOT` env vars and `C:/Program Files/LevelZeroSDK/*` on Windows.
 
 ### Serialized GPU Execution (`ops/gpu_lease.py`)
 Serialize every GPU test or benchmark run through the repo-local broker so parallel tasks never contend on the A770:
 ```powershell
+python ops/gpu_lease.py --oneapi -- ctest --preset win-jit
 python ops/gpu_lease.py --oneapi -- build\test_aurex_v02.exe
+python ops/gpu_lease.py --oneapi -- build\bench_aurex_mvp.exe
 python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all --filter 4096
 ```
 - `ops/gpu_lease.py` enforces FIFO locking among processes using the same lock file (`ops/out/gpu_lease.lock`), checks driver health, and escalates hang recovery (process-tree kill -> `pnputil` A770 driver restart -> circuit breaker `ops/out/gpu_circuit_breaker.json`).
 - `--filter <substring>` is a case-sensitive substring match; `--mode a|b|c|all` selects timing modes.
 
-### Unit Test Suites (8 Executables — Must Pass Before Commit)
-`test_aurex_mvp`, `test_aurex_v02` (13 groups incl. fusion dependency safety, Tier-3 SSA guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI, async/scratch lifetimes), `test_gemm_ext`, `test_norm_tensor`, `test_conv_pool`, `test_fp16`, `test_moe_quant`, `test_tier3_eltwise`.
+### Unit Test Suites (10 Executables — Must Pass Before Commit)
+`test_aurex_mvp`, `test_aurex_v02` (17 groups, `test_a1_sdpa_decode` through `test_f7_p2_safety_regressions`, incl. fusion dependency safety, Tier-3 SSA guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI, async/scratch lifetimes), `test_gemm_ext`, `test_norm_tensor`, `test_conv_pool`, `test_fp16`, `test_moe_quant`, `test_mlx_quant`, `test_mxfp4`, `test_tier3_eltwise`.
 
 ---
 
@@ -55,7 +76,7 @@ python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all --filte
 | `src/runtime/tier3_fusion.cpp` | `Tier3FusionCompiler`: OpenCL-C codegen -> in-process `ocloc64.dll` (or `ocloc.exe` fallback) -> `zeModuleCreate` -> SHA-256 `.zebin` disk cache |
 | `src/internal/kernel_registry.hpp` | `KernelRegistry`: extracts and caches native `ze_kernel_handle_t`, verifies `numKernelArgs`, prints `[KernelDiag]` spill/private/SLM stats, optional `.zebin` dump |
 | `src/kernels/` | Domain-II ESIMD XMX GEMMs (`gemm_bf16*.cpp`, `gemm_ext_bf16.cpp`, `gemm_int8.cpp`, `quant_int4_nf4.cpp`, `quant_nf4_gemm.cpp`), Domain-I / SDPA / Hybrid / MoE / LLM ext (`sdpa_bf16.cpp`, `domain1*.cpp`, `hybrid_decode_ops.cpp`, `hc_moe_decode_ops.cpp`, `llm_ext_ops.cpp`, `norm_tensor_ops.cpp`, `conv_pool_ops.cpp`, `ops_fp16.cpp`, `moe_quant_ops.cpp`, `eltwise_ext_ops.cpp`) |
-| `tests/` & `bench/` | 8 GPU unit test binaries, 2 standalone benchmarks, 7 `*_vs_onednn` audited suites, `bench/viz/` charts & JSON |
+| `tests/` & `bench/` | 10 GPU unit test binaries, 2 standalone benchmarks, 7 `*_vs_onednn` audited suites, `bench/viz/` charts & JSON |
 
 ---
 
