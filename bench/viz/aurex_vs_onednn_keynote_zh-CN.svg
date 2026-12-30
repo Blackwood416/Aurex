@@ -629,8 +629,8 @@
   <text x="430" y="1744.0" text-anchor="end" class="mono" font-size="20" font-weight="500" fill="#FB7185">0.50×</text>
   <line x1="442" y1="1666.7" x2="2544" y2="1666.7" stroke="#F8FAFC" stroke-width="2.0" stroke-opacity="0.88" stroke-dasharray="7,5"/>
   <text x="430" y="1665.7" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#F8FAFC">1.00×</text>
-  <line x1="442" y1="1628.8" x2="2544" y2="1628.8" stroke="#22D3EE" stroke-width="2.0" stroke-opacity="0.88" stroke-dasharray="7,5"/>
-  <text x="430" y="1635.8" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">1.29×</text>
+  <line x1="442" y1="1621.7" x2="2544" y2="1621.7" stroke="#22D3EE" stroke-width="2.0" stroke-opacity="0.88" stroke-dasharray="7,5"/>
+  <text x="430" y="1628.7" text-anchor="end" class="mono" font-size="20" font-weight="700" fill="#22D3EE">1.34×</text>
   <line x1="442" y1="1601.3" x2="2544" y2="1601.3" stroke="#162238" stroke-width="1" stroke-opacity="1.0" />
   <text x="430" y="1608.3" text-anchor="end" class="mono" font-size="20" font-weight="500" fill="#CBD5E1">1.50×</text>
   <line x1="442" y1="1536.0" x2="2544" y2="1536.0" stroke="#162238" stroke-width="1" stroke-opacity="1.0" />

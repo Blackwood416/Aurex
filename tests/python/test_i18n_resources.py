@@ -97,6 +97,15 @@ class TestI18nResources(unittest.TestCase):
             for _lbl, _desc, n_sub in loc["domain1"]["t3_rows"]:
                 self.assertTrue(_has_case("Aurex Eltwise", n_sub), f"{lang} t3_rows missing {n_sub}")
 
+    def test_keynote_footers_reference_benchmark_methodology_md(self):
+        for lang, loc in i18n_resources.LOCALES.items():
+            footer = loc["keynote"]["footer_left"]
+            self.assertIn("BENCHMARK_METHODOLOGY.md", footer, f"{lang} footer_left must cite BENCHMARK_METHODOLOGY.md")
+            self.assertIsNone(
+                re.search(r"(?<!BENCHMARK_)METHODOLOGY\.md", footer),
+                f"{lang} footer_left must not cite standalone METHODOLOGY.md",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
