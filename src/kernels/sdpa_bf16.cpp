@@ -347,7 +347,8 @@ SYCL_ESIMD_FUNCTION inline void sdpa_splitk_pass1_impl(
     const int split_id = tmp % num_splits;
     const int kv_head = tmp / num_splits;
 
-    const int start_pos = d_start_pos ? (*d_start_pos) : start_pos_imm;
+    const int start_pos_raw = d_start_pos ? (*d_start_pos) : start_pos_imm;
+    const int start_pos = (start_pos_raw > 0) ? start_pos_raw : 0;
 
     // Keep per-Q metadata in ESIMD vector registers to prevent private memory spills.
     esimd_simd<int, 8> row_q(-1);
@@ -371,10 +372,12 @@ SYCL_ESIMD_FUNCTION inline void sdpa_splitk_pass1_impl(
             if constexpr (SlidingRing) {
                 const int b = q_abs - sliding_window + 1;
                 my_begin[q] = (b > 0) ? b : 0;
+                my_end[q] = q_abs + 1;
             } else {
                 my_begin[q] = 0;
+                const int q_end = q_abs + 1;
+                my_end[q] = (q_end < kv_stride) ? q_end : kv_stride;
             }
-            my_end[q] = q_abs + 1;
 
             const size_t q_off = (static_cast<size_t>(rq) * num_heads + hq) * kD + d_base;
             esimd_simd<bf16, 64> qv = esimd::block_load<bf16, 64>(Q + q_off);
@@ -390,7 +393,10 @@ SYCL_ESIMD_FUNCTION inline void sdpa_splitk_pass1_impl(
         const int b = start_pos - sliding_window + 1;
         wg_t_begin = (b > 0) ? b : 0;
     }
-    const int wg_t_end = start_pos + seq_len_q;
+    int wg_t_end = start_pos + seq_len_q;
+    if constexpr (!SlidingRing) {
+        if (wg_t_end > kv_stride) wg_t_end = kv_stride;
+    }
     const int total_kv = (wg_t_end > wg_t_begin) ? (wg_t_end - wg_t_begin) : 0;
     const int total_tiles = (total_kv + 15) >> 4;
     const int tiles_per_split = (total_tiles + num_splits - 1) / num_splits;
@@ -445,8 +451,10 @@ SYCL_ESIMD_FUNCTION inline void sdpa_splitk_pass1_impl(
             const int tok = ht >> 1;
             const int h = ht & 1;
             const uint32_t off_b = static_cast<uint32_t>(ht * 128);
-            if (tok < tile_valid_n) {
-                const int abs_t = t0 + tok;
+            const int abs_t = t0 + tok;
+            const bool kv_valid = (tok < tile_valid_n) &&
+                                  (SlidingRing ? (abs_t >= 0) : (abs_t >= 0 && abs_t < kv_stride));
+            if (kv_valid) {
                 const int kv_slot = SlidingRing ? (abs_t % kv_stride) : abs_t;
                 const size_t elem_off =
                     kv_head_elem_base + static_cast<size_t>(kv_slot) * kD + (h * kDSlice);
@@ -777,9 +785,11 @@ void validate_sdpa_gqa_splitk(const TensorView& Q, const TensorView& K,
         V.dtype != DType::BF16 || Out.dtype != DType::BF16) {
         throw AurexException("sdpa_gqa_splitk_bf16 requires valid BF16 Q, K, V, Out");
     }
-    if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
-        seq_len_q <= 0 || kv_stride <= 0) {
-        throw AurexException("sdpa_gqa_splitk_bf16 invalid head/seq/stride configuration");
+    if (Q.ndim != 2 || Out.ndim != 2 || Q.shape[0] != seq_len_q ||
+        Out.shape[0] != seq_len_q || Out.shape[1] != Q.shape[1] ||
+        num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        seq_len_q <= 0 || kv_stride <= 0 || Q.shape[1] <= 0 || (Q.shape[1] % num_heads) != 0) {
+        throw AurexException("sdpa_gqa_splitk_bf16 invalid Q/Out shape or head/seq/stride configuration");
     }
     const int head_dim = static_cast<int>(Q.shape[1] / num_heads);
     const int gqa_group = num_heads / num_kv_heads;
@@ -1765,13 +1775,19 @@ void sdpa_prefill_bf16(Context& ctx, const TensorView& Q,
         V.dtype != DType::BF16 || Out.dtype != DType::BF16) {
         throw AurexException("sdpa_prefill_bf16 requires valid BF16 Q, K, V, Out");
     }
-    if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
-        seq_len_q <= 0 || seq_len_kv <= 0) {
-        throw AurexException("sdpa_prefill_bf16 invalid head/seq configuration");
+    if (Q.ndim != 2 || Out.ndim != 2 || Q.shape[0] != seq_len_q ||
+        Out.shape[0] != seq_len_q || Out.shape[1] != Q.shape[1] ||
+        num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        seq_len_q <= 0 || seq_len_kv <= 0 || start_pos < 0 ||
+        Q.shape[1] <= 0 || (Q.shape[1] % num_heads) != 0) {
+        throw AurexException("sdpa_prefill_bf16 invalid Q/Out shape or head/seq configuration");
     }
     const int head_dim = static_cast<int>(Q.shape[1] / num_heads);
     const int stride = (kv_stride > 0) ? kv_stride
                                        : ((K.ndim == 3) ? static_cast<int>(K.shape[1]) : seq_len_kv);
+    if (stride <= 0 || (sliding_window == 0 && seq_len_kv > stride)) {
+        throw AurexException("sdpa_prefill_bf16 invalid kv_stride / seq_len_kv");
+    }
     const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
     const int causal_i = causal ? 1 : 0;
     const bool has_gate = (gate != nullptr && gate->valid());
@@ -1866,9 +1882,12 @@ void sdpa_prefill_bshd_bf16(Context& ctx, const TensorView& Q,
     if (mask && mask->valid() && mask->dtype != DType::F32) {
         throw AurexException("sdpa_prefill_bshd_bf16 requires F32 mask");
     }
-    if (num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
-        seq_len_q <= 0 || seq_len_kv <= 0) {
-        throw AurexException("sdpa_prefill_bshd_bf16 invalid head/seq configuration");
+    if (Q.ndim != 2 || Out.ndim != 2 || Q.shape[0] != seq_len_q ||
+        Out.shape[0] != seq_len_q || Out.shape[1] != Q.shape[1] ||
+        num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        seq_len_q <= 0 || seq_len_kv <= 0 || start_pos < 0 ||
+        Q.shape[1] <= 0 || (Q.shape[1] % num_heads) != 0) {
+        throw AurexException("sdpa_prefill_bshd_bf16 invalid Q/Out shape or head/seq configuration");
     }
     const int head_dim = static_cast<int>(Q.shape[1] / num_heads);
     const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
@@ -1914,6 +1933,16 @@ void sdpa_gqa_splitk_bf16(Context& ctx, const TensorView& Q,
                           const TensorView* gate) {
     validate_sdpa_gqa_splitk(Q, K_cache, V_cache, Out, num_heads, num_kv_heads,
                              seq_len_q, kv_stride, sliding_window, gate);
+    if (start_pos < 0 || (sliding_window == 0 && start_pos + seq_len_q > kv_stride)) {
+        throw AurexException("sdpa_gqa_splitk_bf16 start_pos out of kv_stride bounds");
+    }
+    if (sliding_window > 0) {
+        const int t_min = std::max(0, start_pos - sliding_window + 1);
+        const int active_span = (start_pos + seq_len_q) - t_min;
+        if (kv_stride < active_span) {
+            throw AurexException("sdpa_gqa_splitk_bf16 kv_stride too small for sliding_window multi-token span");
+        }
+    }
     const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
     const bool has_gate = (gate != nullptr && gate->valid());
     const int num_splits = detail::sdpa_gqa_splitk_num_splits(seq_len_q, sliding_window);
@@ -2005,8 +2034,17 @@ std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
     float scale, int sliding_window,
     const TensorView* gate,
     void* scratch_ptr) {
+    if (!cmd_list) {
+        throw AurexException("append_sdpa_gqa_splitk_bf16_ctrl_l0: null cmd_list");
+    }
+    if (!d_start_pos) {
+        throw AurexException("append_sdpa_gqa_splitk_bf16_ctrl_l0: null d_start_pos");
+    }
     validate_sdpa_gqa_splitk(Q, K_cache, V_cache, Out, num_heads, num_kv_heads,
                              seq_len_q, kv_stride, sliding_window, gate);
+    if (sliding_window > 0 && kv_stride < sliding_window + seq_len_q - 1) {
+        throw AurexException("append_sdpa_gqa_splitk_bf16_ctrl_l0: kv_stride < sliding_window + seq_len_q - 1");
+    }
     const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
     const bool has_gate = (gate != nullptr && gate->valid());
     const int num_splits = sdpa_gqa_splitk_num_splits(seq_len_q, sliding_window);
@@ -2288,9 +2326,25 @@ std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t c
                                         int seq_len_q, int seq_len_kv,
                                         bool causal, int start_pos,
                                         int kv_stride, float scale) {
+    if (!cmd_list) {
+        throw AurexException("append_sdpa_prefill_bf16_l0: null cmd_list");
+    }
+    if (!Q.valid() || !K.valid() || !V.valid() || !Out.valid() ||
+        Q.dtype != DType::BF16 || K.dtype != DType::BF16 ||
+        V.dtype != DType::BF16 || Out.dtype != DType::BF16 ||
+        Q.ndim != 2 || Out.ndim != 2 || Q.shape[0] != seq_len_q ||
+        Out.shape[0] != seq_len_q || Out.shape[1] != Q.shape[1] ||
+        num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        seq_len_q <= 0 || seq_len_kv <= 0 || start_pos < 0 ||
+        Q.shape[1] <= 0 || (Q.shape[1] % num_heads) != 0) {
+        throw AurexException("append_sdpa_prefill_bf16_l0: invalid tensor or head/seq args");
+    }
     const int head_dim = static_cast<int>(Q.shape[1] / num_heads);
     const int stride = (kv_stride > 0) ? kv_stride
                                        : ((K.ndim == 3) ? static_cast<int>(K.shape[1]) : seq_len_kv);
+    if (stride <= 0 || seq_len_kv > stride) {
+        throw AurexException("append_sdpa_prefill_bf16_l0: invalid kv_stride / seq_len_kv");
+    }
     const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
     const int causal_i = causal ? 1 : 0;
 

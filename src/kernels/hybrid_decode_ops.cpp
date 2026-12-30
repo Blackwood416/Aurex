@@ -1288,6 +1288,23 @@ std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
     const GraphControl* d_ctrl,
     int num_heads_q, int num_heads_kv, int head_dim, int rotary_dim,
     float theta, float eps) {
+    if (!cmd_list || !d_ctrl ||
+        !full_qkv.valid() || !q_norm.valid() || !k_norm.valid() ||
+        !k_cache.valid() || !v_cache.valid() || !q_out.valid() || !gate_out.valid() ||
+        full_qkv.dtype != DType::BF16 || q_norm.dtype != DType::BF16 ||
+        k_norm.dtype != DType::BF16 || k_cache.dtype != DType::BF16 ||
+        v_cache.dtype != DType::BF16 || q_out.dtype != DType::BF16 ||
+        gate_out.dtype != DType::BF16 ||
+        k_cache.ndim < 2 || v_cache.ndim < 2 ||
+        num_heads_q <= 0 || num_heads_kv <= 0 || head_dim <= 0 ||
+        rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim ||
+        !std::isfinite(theta) || !(theta > 0.0f) || !std::isfinite(eps) || !(eps >= 0.0f)) {
+        throw AurexException("append_decode_prepare_qgkv_partial_bf16_ctrl_l0: invalid args");
+    }
+    const int max_seq_len_chk = static_cast<int>(k_cache.shape[k_cache.ndim - 2]);
+    if (max_seq_len_chk <= 0 || static_cast<int>(v_cache.shape[v_cache.ndim - 2]) != max_seq_len_chk) {
+        throw AurexException("append_decode_prepare_qgkv_partial_bf16_ctrl_l0: invalid kv cache max_seq_len");
+    }
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
@@ -2060,8 +2077,13 @@ std::string append_decode_prepare_qgkv_partial_ext_ctrl_l0(
     const GraphControl* d_ctrl,
     int rows, int num_heads_q, int num_heads_kv, int head_dim,
     int rotary_dim, int max_seq_len, float theta, float eps) {
-    if (!full_qkv || !q_norm || !k_norm || !q_out || !gate_out || !k_cache || !v_cache || !d_ctrl ||
-        rows < 1 || rows > 4 || head_dim <= 0 || head_dim > 256 || (head_dim & 15) != 0 ||
+    if (!cmd_list || !full_qkv || !q_norm || !k_norm || !q_out || !gate_out ||
+        !k_cache || !v_cache || !d_ctrl ||
+        rows < 1 || rows > 4 || num_heads_q <= 0 || num_heads_kv <= 0 ||
+        head_dim <= 0 || head_dim > 256 || (head_dim & 15) != 0 ||
+        rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim ||
+        max_seq_len <= 0 || !std::isfinite(theta) || !(theta > 0.0f) ||
+        !std::isfinite(eps) || !(eps >= 0.0f) ||
         (kv_dtype != DType::BF16 && kv_dtype != DType::I8)) {
         throw AurexException("append_decode_prepare_qgkv_partial_ext_ctrl_l0: invalid args");
     }

@@ -995,6 +995,7 @@ struct EsimdSampleTopKLocalKernel {
         const int t_start = g_start + tid * t_chunk;
         const int t_end = std::min(g_end, t_start + t_chunk);
         const uint16_t* row_u16 = logits_u16 + static_cast<size_t>(row) * vocab_size;
+        const bool row_aligned4 = ((reinterpret_cast<uintptr_t>(row_u16) & 3u) == 0);
 
         const bool grf_fast = (t_chunk <= 64);
 
@@ -1008,10 +1009,10 @@ struct EsimdSampleTopKLocalKernel {
                     return;
                 }
                 esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u)); // NaN padding
-                if (base + 32 <= t_end) {
+                if (base + 32 <= t_end && row_aligned4) {
                     raw = esimd::block_load<uint16_t, 32>(row_u16 + base);
                 } else {
-                    const int rem = t_end - base;
+                    const int rem = std::min(32, t_end - base);
                     for (int i = 0; i < rem; ++i) raw[i] = row_u16[base + i];
                 }
                 esimd::simd_mask<32> vm;
@@ -1058,10 +1059,10 @@ struct EsimdSampleTopKLocalKernel {
                 const uint16_t m16 = static_cast<uint16_t>(pmask);
                 for (int idx = t_start; idx < t_end; idx += 32) {
                     esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u));
-                    if (idx + 32 <= t_end) {
+                    if (idx + 32 <= t_end && row_aligned4) {
                         raw = esimd::block_load<uint16_t, 32>(row_u16 + idx);
                     } else {
-                        const int rem = t_end - idx;
+                        const int rem = std::min(32, t_end - idx);
                         for (int i = 0; i < rem; ++i) raw[i] = row_u16[idx + i];
                     }
                     esimd_simd<uint16_t, 32> o32;
@@ -1743,6 +1744,11 @@ void copy_to_kv_cache_bf16(Context& ctx, const TensorView& src,
                            const TensorView& cache, int seq_len, int start_pos,
                            int num_heads, int head_dim, int max_seq_len) {
     if (seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return;
+    if (!src.valid() || !cache.valid() ||
+        src.dtype != DType::BF16 || cache.dtype != DType::BF16 ||
+        start_pos < 0 || max_seq_len <= 0 || start_pos + seq_len > max_seq_len) {
+        throw AurexException("copy_to_kv_cache_bf16: invalid tensors or sequence bounds");
+    }
     const size_t chunks = static_cast<size_t>((head_dim + 31) / 32);
     ctx.sycl_queue().parallel_for(
         sycl::nd_range<2>(
@@ -1758,8 +1764,10 @@ void copy_to_kv_cache_int8(Context& ctx, const TensorView& src,
                            int seq_len, int start_pos, int num_heads,
                            int head_dim, int max_seq_len) {
     if (seq_len <= 0 || num_heads <= 0 || head_dim <= 0) return;
-    if (!scale_f32) {
-        throw AurexException("copy_to_kv_cache_int8: null scale_f32");
+    if (!src.valid() || !cache_i8.valid() ||
+        src.dtype != DType::BF16 || cache_i8.dtype != DType::I8 ||
+        !scale_f32 || start_pos < 0 || max_seq_len <= 0 || start_pos + seq_len > max_seq_len) {
+        throw AurexException("copy_to_kv_cache_int8: invalid tensors, scale_f32, or sequence bounds");
     }
     ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(seq_len) * num_heads),

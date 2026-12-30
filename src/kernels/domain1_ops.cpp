@@ -442,8 +442,16 @@ void gemv_f32(Context& ctx, const TensorView& A, const TensorView& x, const Tens
 
 void bias_add_bf16(Context& ctx, const TensorView& x, const TensorView& bias,
                    const TensorView& out) {
+    if (!x.valid() || !bias.valid() || !out.valid() ||
+        x.dtype != DType::BF16 || bias.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        x.ndim < 2 || x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("bias_add_bf16: invalid tensor arguments");
+    }
+    const int cols = static_cast<int>(x.shape[x.ndim - 1]);
+    if (cols <= 0 || bias.numel() < cols) {
+        throw AurexException("bias_add_bf16: invalid cols or bias size");
+    }
     const int total = static_cast<int>(x.numel());
-    const int cols = static_cast<int>(x.shape[1]);
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;
     ctx.sycl_queue().parallel_for(
@@ -452,6 +460,10 @@ void bias_add_bf16(Context& ctx, const TensorView& x, const TensorView& bias,
 }
 
 void silu_bf16(Context& ctx, const TensorView& x, const TensorView& out) {
+    if (!x.valid() || !out.valid() || x.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("silu_bf16: invalid tensor arguments");
+    }
     const int total = static_cast<int>(x.numel());
     constexpr int wg = 128;
     const int n_work = (total + 7) / 8;
@@ -463,6 +475,11 @@ void silu_bf16(Context& ctx, const TensorView& x, const TensorView& out) {
 
 void residual_add_bf16(Context& ctx, const TensorView& x,
                        const TensorView& residual, const TensorView& out) {
+    if (!x.valid() || !residual.valid() || !out.valid() ||
+        x.dtype != DType::BF16 || residual.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        x.numel() <= 0 || residual.numel() != x.numel() || out.numel() != x.numel()) {
+        throw AurexException("residual_add_bf16: invalid tensor arguments");
+    }
     const int total = static_cast<int>(x.numel());
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;
@@ -473,6 +490,11 @@ void residual_add_bf16(Context& ctx, const TensorView& x,
 
 void residual_add_f32(Context& ctx, const TensorView& x,
                       const TensorView& residual, const TensorView& out) {
+    if (!x.valid() || !residual.valid() || !out.valid() ||
+        x.dtype != DType::F32 || residual.dtype != DType::F32 || out.dtype != DType::F32 ||
+        x.numel() <= 0 || residual.numel() != x.numel() || out.numel() != x.numel()) {
+        throw AurexException("residual_add_f32: invalid tensor arguments");
+    }
     const int total = static_cast<int>(x.numel());
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;
@@ -498,11 +520,19 @@ namespace detail {
 std::string append_bias_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                     const TensorView& x, const TensorView& bias,
                                     const TensorView& out) {
+    if (!cmd_list || !x.valid() || !bias.valid() || !out.valid() ||
+        x.dtype != DType::BF16 || bias.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        x.ndim < 2 || x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("append_bias_add_bf16_l0: invalid arguments");
+    }
+    const int cols = static_cast<int>(x.shape[x.ndim - 1]);
+    if (cols <= 0 || bias.numel() < cols) {
+        throw AurexException("append_bias_add_bf16_l0: invalid cols or bias size");
+    }
     const bf16* xp = x.ptr<bf16>();
     const bf16* bp = bias.ptr<bf16>();
     bf16* op = out.ptr<bf16>();
     const int total = static_cast<int>(x.numel());
-    const int cols = static_cast<int>(x.shape[1]);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<BiasAddBf16Kernel>(ctx, "bias_add_bf16", 5).ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "bias_add arg0");
@@ -521,6 +551,11 @@ std::string append_bias_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_l
 
 std::string append_silu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& x, const TensorView& out) {
+    if (!cmd_list || !x.valid() || !out.valid() ||
+        x.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("append_silu_bf16_l0: invalid arguments");
+    }
     const bf16* xp = x.ptr<bf16>();
     bf16* op = out.ptr<bf16>();
     const int total = static_cast<int>(x.numel());
@@ -542,6 +577,11 @@ std::string append_silu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& x, const TensorView& residual,
                                         const TensorView& out) {
+    if (!cmd_list || !x.valid() || !residual.valid() || !out.valid() ||
+        x.dtype != DType::BF16 || residual.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        x.numel() <= 0 || residual.numel() != x.numel() || out.numel() != x.numel()) {
+        throw AurexException("append_residual_add_bf16_l0: invalid arguments");
+    }
     const bf16* xp = x.ptr<bf16>();
     const bf16* rp = residual.ptr<bf16>();
     bf16* op = out.ptr<bf16>();
@@ -564,6 +604,11 @@ std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t c
 std::string append_residual_add_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                        const TensorView& x, const TensorView& residual,
                                        const TensorView& out) {
+    if (!cmd_list || !x.valid() || !residual.valid() || !out.valid() ||
+        x.dtype != DType::F32 || residual.dtype != DType::F32 || out.dtype != DType::F32 ||
+        x.numel() <= 0 || residual.numel() != x.numel() || out.numel() != x.numel()) {
+        throw AurexException("append_residual_add_f32_l0: invalid arguments");
+    }
     const float* xp = x.ptr<float>();
     const float* rp = residual.ptr<float>();
     float* op = out.ptr<float>();
@@ -586,6 +631,14 @@ std::string append_residual_add_f32_l0(Context& ctx, ze_command_list_handle_t cm
 std::string append_rmsnorm_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& x, const TensorView& weight,
                                   const TensorView& out, float eps) {
+    if (!cmd_list || !x.valid() || !weight.valid() || !out.valid() ||
+        x.ndim != 2 || out.ndim != 2 ||
+        x.dtype != DType::F32 || weight.dtype != DType::F32 || out.dtype != DType::F32 ||
+        x.shape[0] <= 0 || x.shape[1] <= 0 ||
+        out.shape[0] != x.shape[0] || out.shape[1] != x.shape[1] ||
+        weight.numel() < x.shape[1]) {
+        throw AurexException("append_rmsnorm_f32_l0: invalid arguments");
+    }
     const float* xp = x.ptr<float>();
     const float* wp = weight.ptr<float>();
     float* op = out.ptr<float>();
@@ -612,6 +665,18 @@ std::string append_fused_add_rmsnorm_f32_l0(Context& ctx, ze_command_list_handle
                                             const TensorView& y_sum_out,
                                             const TensorView& norm_out,
                                             float eps) {
+    if (!cmd_list || !x.valid() || !residual.valid() || !weight.valid() ||
+        !y_sum_out.valid() || !norm_out.valid() ||
+        x.ndim != 2 || residual.ndim != 2 || y_sum_out.ndim != 2 || norm_out.ndim != 2 ||
+        x.dtype != DType::F32 || residual.dtype != DType::F32 || weight.dtype != DType::F32 ||
+        y_sum_out.dtype != DType::F32 || norm_out.dtype != DType::F32 ||
+        x.shape[0] <= 0 || x.shape[1] <= 0 ||
+        residual.shape[0] != x.shape[0] || residual.shape[1] != x.shape[1] ||
+        y_sum_out.shape[0] != x.shape[0] || y_sum_out.shape[1] != x.shape[1] ||
+        norm_out.shape[0] != x.shape[0] || norm_out.shape[1] != x.shape[1] ||
+        weight.numel() < x.shape[1]) {
+        throw AurexException("append_fused_add_rmsnorm_f32_l0: invalid arguments");
+    }
     const float* xp = x.ptr<float>();
     const float* rp = residual.ptr<float>();
     const float* wp = weight.ptr<float>();
@@ -639,6 +704,13 @@ std::string append_fused_add_rmsnorm_f32_l0(Context& ctx, ze_command_list_handle
 
 std::string append_softmax_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& x, const TensorView& out) {
+    if (!cmd_list || !x.valid() || !out.valid() ||
+        x.ndim != 2 || out.ndim != 2 ||
+        x.dtype != DType::F32 || out.dtype != DType::F32 ||
+        x.shape[0] <= 0 || x.shape[1] <= 0 ||
+        out.shape[0] != x.shape[0] || out.shape[1] != x.shape[1]) {
+        throw AurexException("append_softmax_f32_l0: invalid arguments");
+    }
     const float* xp = x.ptr<float>();
     float* op = out.ptr<float>();
     const int rows = static_cast<int>(x.shape[0]);
@@ -658,6 +730,12 @@ std::string append_softmax_f32_l0(Context& ctx, ze_command_list_handle_t cmd_lis
 std::string append_gemv_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& A, const TensorView& x,
                                const TensorView& y) {
+    if (!cmd_list || !A.valid() || !x.valid() || !y.valid() ||
+        A.ndim != 2 || A.dtype != DType::F32 || x.dtype != DType::F32 || y.dtype != DType::F32 ||
+        A.shape[0] <= 0 || A.shape[1] <= 0 ||
+        x.numel() < A.shape[1] || y.numel() < A.shape[0]) {
+        throw AurexException("append_gemv_f32_l0: invalid arguments");
+    }
     const float* ap = A.ptr<float>();
     const float* xp = x.ptr<float>();
     float* yp = y.ptr<float>();

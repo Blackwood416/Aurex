@@ -382,6 +382,8 @@ void test_conv2d(Context& ctx, DeviceArena& arena) {
         {"depthwise_5x5s2_gen",    1,  16, 21, 19,  16, 5, 5, {2,2,2,2,1,1,16,ActKind::GELU}, true},
         {"audio_c1_3x3s2_gelu",    1,   1, 20, 35,  32, 3, 3, {2,2,1,1,1,1,1,ActKind::GELU}, true},
         {"small_cout_direct",      1,   8, 11, 13,  10, 3, 3, {1,1,1,1,1,1,1,ActKind::None}, false},
+        {"3x3s1_odd_cin_k_align",  1,   7, 16, 32,  32, 3, 3, {1,1,1,1,1,1,1,ActKind::SiLU}, true},
+        {"3x3s2_odd_cin_ow35_oob", 1,   7, 10, 70,  32, 3, 3, {2,2,1,1,1,1,1,ActKind::SiLU}, true},
     };
 
     for (const auto& c : cases) {
@@ -503,6 +505,8 @@ void test_conv1d(Context& ctx, DeviceArena& arena) {
         {"conv1d_dw_causal_slm",   2, 64, 155, 64, 7, {1, 6, 0, 1, 64, ActKind::SiLU}, true},
         {"conv1d_dw_s2_dil2_gen",  2, 32,  95, 32, 5, {2, 4, 2, 2, 32, ActKind::ReLU}, true},
         {"conv1d_grouped4",        2, 16,  61, 20, 3, {2, 1, 1, 1, 4, ActKind::Sigmoid}, true},
+        {"conv1d_1x1_right_pad",   2, 16,  32, 32, 1, {1, 0, 3, 1, 1, ActKind::None}, true},
+        {"conv1d_s1_odd_len_end",  2, 17,  33, 32, 3, {1, 0, 0, 1, 1, ActKind::SiLU}, true},
     };
 
     for (const auto& c : cases) {

@@ -516,6 +516,11 @@ void gemv_bf16(Context& ctx, const TensorView& W_nk, const TensorView& x,
 }
 
 void mul_bf16(Context& ctx, const TensorView& a, const TensorView& b, const TensorView& out) {
+    if (!a.valid() || !b.valid() || !out.valid() ||
+        a.dtype != DType::BF16 || b.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        a.numel() <= 0 || b.numel() != a.numel() || out.numel() != a.numel()) {
+        throw AurexException("mul_bf16: invalid tensor arguments");
+    }
     const int total = static_cast<int>(a.numel());
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;
@@ -525,6 +530,11 @@ void mul_bf16(Context& ctx, const TensorView& a, const TensorView& b, const Tens
 }
 
 void mul_f32(Context& ctx, const TensorView& a, const TensorView& b, const TensorView& out) {
+    if (!a.valid() || !b.valid() || !out.valid() ||
+        a.dtype != DType::F32 || b.dtype != DType::F32 || out.dtype != DType::F32 ||
+        a.numel() <= 0 || b.numel() != a.numel() || out.numel() != a.numel()) {
+        throw AurexException("mul_f32: invalid tensor arguments");
+    }
     const int total = static_cast<int>(a.numel());
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;
@@ -534,8 +544,16 @@ void mul_f32(Context& ctx, const TensorView& a, const TensorView& b, const Tenso
 }
 
 void bias_add_f32(Context& ctx, const TensorView& x, const TensorView& bias, const TensorView& out) {
+    if (!x.valid() || !bias.valid() || !out.valid() ||
+        x.dtype != DType::F32 || bias.dtype != DType::F32 || out.dtype != DType::F32 ||
+        x.ndim < 2 || x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("bias_add_f32: invalid tensor arguments");
+    }
+    const int cols = static_cast<int>(x.shape[x.ndim - 1]);
+    if (cols <= 0 || bias.numel() < cols) {
+        throw AurexException("bias_add_f32: invalid cols or bias size");
+    }
     const int total = static_cast<int>(x.numel());
-    const int cols = static_cast<int>(x.shape[1]);
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;
     ctx.sycl_queue().parallel_for(
@@ -544,6 +562,10 @@ void bias_add_f32(Context& ctx, const TensorView& x, const TensorView& bias, con
 }
 
 void silu_f32(Context& ctx, const TensorView& x, const TensorView& out) {
+    if (!x.valid() || !out.valid() || x.dtype != DType::F32 || out.dtype != DType::F32 ||
+        x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("silu_f32: invalid tensor arguments");
+    }
     const int total = static_cast<int>(x.numel());
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;
@@ -553,6 +575,10 @@ void silu_f32(Context& ctx, const TensorView& x, const TensorView& out) {
 }
 
 void gelu_f32(Context& ctx, const TensorView& x, const TensorView& out) {
+    if (!x.valid() || !out.valid() || x.dtype != DType::F32 || out.dtype != DType::F32 ||
+        x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("gelu_f32: invalid tensor arguments");
+    }
     const int total = static_cast<int>(x.numel());
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;
@@ -562,6 +588,10 @@ void gelu_f32(Context& ctx, const TensorView& x, const TensorView& out) {
 }
 
 void scale_f32(Context& ctx, const TensorView& x, float alpha, float beta, const TensorView& out) {
+    if (!x.valid() || !out.valid() || x.dtype != DType::F32 || out.dtype != DType::F32 ||
+        x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("scale_f32: invalid tensor arguments");
+    }
     const int total = static_cast<int>(x.numel());
     constexpr int wg = 256;
     const int wgs = (total + wg - 1) / wg;

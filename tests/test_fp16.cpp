@@ -759,6 +759,35 @@ int main() {
             }
             std::printf("  [PASS] Test 8 (softmax_f16 all-masked -inf NaN guard: 0 errors)\n");
         }
+        // Regression (3d629876 #7): FP16 L0 wrappers validate cmd_list, valid(), dtype, and shapes.
+        {
+            auto expect_th = [](auto&& fn, const char* msg) {
+                bool threw = false;
+                try { fn(); } catch (const std::exception&) { threw = true; }
+                check_true(threw, msg);
+            };
+            DeviceArena ga(ctx, 1024 * 1024);
+            auto f16_2d = TensorView::make_2d(ga.allocate(64 * 2), 4, 16, DType::F16);
+            auto f16_1d = TensorView::make_1d(ga.allocate(16 * 2), 16, DType::F16);
+            auto f32_2d = TensorView::make_2d(ga.allocate(64 * 4), 4, 16, DType::F32);
+            auto bad_tv = TensorView{};
+            ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+            ze_command_list_handle_t cl = nullptr;
+            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cld, &cl), "cl fp16 guard");
+            expect_th([&]() { detail::append_rmsnorm_f16_l0(ctx, nullptr, f16_2d, f16_1d, f16_2d, 1e-5f); }, "append_rmsnorm_f16_l0 null cl");
+            expect_th([&]() { detail::append_rmsnorm_f16_l0(ctx, cl, f32_2d, f16_1d, f16_2d, 1e-5f); }, "append_rmsnorm_f16_l0 wrong dtype");
+            expect_th([&]() { detail::append_fused_add_rmsnorm_f16_l0(ctx, cl, f16_2d, f32_2d, f16_1d, f16_2d, f16_2d, 1e-5f); }, "append_fused_add_rmsnorm_f16_l0 wrong dtype");
+            expect_th([&]() { detail::append_layernorm_f16_l0(ctx, cl, bad_tv, &f16_1d, nullptr, f16_2d, 1e-5f); }, "append_layernorm_f16_l0 invalid x");
+            expect_th([&]() { detail::append_softmax_f16_l0(ctx, cl, f16_1d, f16_2d); }, "append_softmax_f16_l0 1D x");
+            expect_th([&]() { detail::append_rope_f16_l0(ctx, cl, f16_2d, nullptr, 2, 0, 8, 9, 0, 10000.0f); }, "append_rope_f16_l0 rotary>head_dim");
+            expect_th([&]() { detail::append_residual_add_f16_l0(ctx, cl, f16_2d, f16_1d, f16_2d); }, "append_residual_add_f16_l0 numel mismatch");
+            expect_th([&]() { detail::append_mul_f16_l0(ctx, cl, f16_2d, f32_2d, f16_2d); }, "append_mul_f16_l0 dtype mismatch");
+            expect_th([&]() { detail::append_bias_add_f16_l0(ctx, cl, f16_2d, bad_tv, f16_2d); }, "append_bias_add_f16_l0 invalid bias");
+            expect_th([&]() { detail::append_silu_f16_l0(ctx, cl, f16_2d, f16_1d); }, "append_silu_f16_l0 shape mismatch");
+            expect_th([&]() { detail::append_gelu_f16_l0(ctx, cl, f32_2d, f16_2d); }, "append_gelu_f16_l0 dtype mismatch");
+            zeCommandListDestroy(cl);
+            std::printf("  [PASS] Test 9 (FP16 L0 wrapper validation guards: 0 errors)\n");
+        }
 
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / privateMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();

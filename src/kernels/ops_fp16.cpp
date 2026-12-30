@@ -4155,6 +4155,14 @@ std::string append_gemv_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 std::string append_rmsnorm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& x, const TensorView& weight,
                                   const TensorView& out, float eps) {
+    if (!cmd_list || !x.valid() || !weight.valid() || !out.valid() ||
+        x.ndim != 2 || out.ndim != 2 ||
+        x.dtype != DType::F16 || weight.dtype != DType::F16 || out.dtype != DType::F16 ||
+        x.shape[0] <= 0 || x.shape[1] <= 0 ||
+        out.shape[0] != x.shape[0] || out.shape[1] != x.shape[1] ||
+        weight.numel() < x.shape[1]) {
+        throw AurexException("append_rmsnorm_f16_l0: invalid arguments");
+    }
     const f16* xp = x.ptr<f16>();
     const f16* wp = weight.ptr<f16>();
     f16* op = out.ptr<f16>();
@@ -4181,6 +4189,18 @@ std::string append_fused_add_rmsnorm_f16_l0(Context& ctx, ze_command_list_handle
                                             const TensorView& y_sum_out,
                                             const TensorView& norm_out,
                                             float eps) {
+    if (!cmd_list || !x.valid() || !residual.valid() || !weight.valid() ||
+        !y_sum_out.valid() || !norm_out.valid() ||
+        x.ndim != 2 || residual.ndim != 2 || y_sum_out.ndim != 2 || norm_out.ndim != 2 ||
+        x.dtype != DType::F16 || residual.dtype != DType::F16 || weight.dtype != DType::F16 ||
+        y_sum_out.dtype != DType::F16 || norm_out.dtype != DType::F16 ||
+        x.shape[0] <= 0 || x.shape[1] <= 0 ||
+        residual.shape[0] != x.shape[0] || residual.shape[1] != x.shape[1] ||
+        y_sum_out.shape[0] != x.shape[0] || y_sum_out.shape[1] != x.shape[1] ||
+        norm_out.shape[0] != x.shape[0] || norm_out.shape[1] != x.shape[1] ||
+        weight.numel() < x.shape[1]) {
+        throw AurexException("append_fused_add_rmsnorm_f16_l0: invalid arguments");
+    }
     const f16* xp = x.ptr<f16>();
     const f16* rp = residual.ptr<f16>();
     const f16* wp = weight.ptr<f16>();
@@ -4211,6 +4231,18 @@ std::string append_layernorm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_l
                                     const TensorView* weight,
                                     const TensorView* bias,
                                     const TensorView& out, float eps) {
+    if (!cmd_list || !x.valid() || !out.valid() || x.ndim != 2 || out.ndim != 2 ||
+        x.dtype != DType::F16 || out.dtype != DType::F16 ||
+        x.shape[0] <= 0 || x.shape[1] <= 0 ||
+        x.shape[0] != out.shape[0] || x.shape[1] != out.shape[1]) {
+        throw AurexException("append_layernorm_f16_l0: requires valid 2D F16 x and out");
+    }
+    if (weight && weight->valid() && (weight->dtype != DType::F16 || weight->numel() < x.shape[1])) {
+        throw AurexException("append_layernorm_f16_l0: invalid F16 weight");
+    }
+    if (bias && bias->valid() && (bias->dtype != DType::F16 || bias->numel() < x.shape[1])) {
+        throw AurexException("append_layernorm_f16_l0: invalid F16 bias");
+    }
     const f16* xp = x.ptr<f16>();
     f16* op = out.ptr<f16>();
     const int rows = static_cast<int>(x.shape[0]);
@@ -4265,6 +4297,12 @@ std::string append_layernorm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_l
 
 std::string append_softmax_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& x, const TensorView& out) {
+    if (!cmd_list || !x.valid() || !out.valid() || x.ndim != 2 || out.ndim != 2 ||
+        x.dtype != DType::F16 || out.dtype != DType::F16 ||
+        x.shape[0] <= 0 || x.shape[1] <= 0 ||
+        x.shape[0] != out.shape[0] || x.shape[1] != out.shape[1]) {
+        throw AurexException("append_softmax_f16_l0: requires valid 2D F16 x and out");
+    }
     const f16* xp = x.ptr<f16>();
     f16* op = out.ptr<f16>();
     const int rows = static_cast<int>(x.shape[0]);
@@ -4286,6 +4324,14 @@ std::string append_rope_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                int num_heads_q, int num_heads_kv,
                                int head_dim, int rotary_dim,
                                int start_pos, float theta) {
+    if (!cmd_list || !q.valid() || q.dtype != DType::F16 || q.shape[0] <= 0 ||
+        num_heads_q <= 0 || head_dim <= 0 || rotary_dim <= 0 ||
+        (rotary_dim & 1) != 0 || rotary_dim > head_dim) {
+        throw AurexException("append_rope_f16_l0: invalid arguments");
+    }
+    if (k && k->valid() && num_heads_kv > 0 && k->dtype != DType::F16) {
+        throw AurexException("append_rope_f16_l0: k must be F16");
+    }
     f16* qp = q.ptr<f16>();
     const int seq_len = static_cast<int>(q.shape[0]);
     const int half_rot = rotary_dim / 2;
@@ -4399,6 +4445,11 @@ std::string append_sdpa_decode_f16_l0(Context& ctx, ze_command_list_handle_t cmd
 std::string append_residual_add_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                        const TensorView& x, const TensorView& residual,
                                        const TensorView& out) {
+    if (!cmd_list || !x.valid() || !residual.valid() || !out.valid() ||
+        x.dtype != DType::F16 || residual.dtype != DType::F16 || out.dtype != DType::F16 ||
+        x.numel() <= 0 || residual.numel() != x.numel() || out.numel() != x.numel()) {
+        throw AurexException("append_residual_add_f16_l0: requires valid matching F16 tensors");
+    }
     const f16* xp = x.ptr<f16>();
     const f16* rp = residual.ptr<f16>();
     f16* op = out.ptr<f16>();
@@ -4421,6 +4472,11 @@ std::string append_residual_add_f16_l0(Context& ctx, ze_command_list_handle_t cm
 std::string append_mul_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                               const TensorView& a, const TensorView& b,
                               const TensorView& out) {
+    if (!cmd_list || !a.valid() || !b.valid() || !out.valid() ||
+        a.dtype != DType::F16 || b.dtype != DType::F16 || out.dtype != DType::F16 ||
+        a.numel() <= 0 || b.numel() != a.numel() || out.numel() != a.numel()) {
+        throw AurexException("append_mul_f16_l0: requires valid matching F16 tensors");
+    }
     const f16* ap = a.ptr<f16>();
     const f16* bp = b.ptr<f16>();
     f16* op = out.ptr<f16>();
@@ -4443,11 +4499,19 @@ std::string append_mul_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 std::string append_bias_add_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                    const TensorView& x, const TensorView& bias,
                                    const TensorView& out) {
+    if (!cmd_list || !x.valid() || !bias.valid() || !out.valid() ||
+        x.dtype != DType::F16 || bias.dtype != DType::F16 || out.dtype != DType::F16 ||
+        x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("append_bias_add_f16_l0: requires valid F16 tensors");
+    }
+    const int total = static_cast<int>(x.numel());
+    const int cols = (x.ndim >= 2) ? static_cast<int>(x.shape[x.ndim - 1]) : static_cast<int>(bias.numel());
+    if (cols <= 0 || bias.numel() < cols) {
+        throw AurexException("append_bias_add_f16_l0: invalid cols or bias size");
+    }
     const f16* xp = x.ptr<f16>();
     const f16* bp = bias.ptr<f16>();
     f16* op = out.ptr<f16>();
-    const int total = static_cast<int>(x.numel());
-    const int cols = (x.ndim >= 2) ? static_cast<int>(x.shape[x.ndim - 1]) : static_cast<int>(bias.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<BiasAddF16Kernel>(ctx, "bias_add_f16", 5).ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "bias_f16 arg0");
@@ -4466,6 +4530,11 @@ std::string append_bias_add_f16_l0(Context& ctx, ze_command_list_handle_t cmd_li
 
 std::string append_silu_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& x, const TensorView& out) {
+    if (!cmd_list || !x.valid() || !out.valid() ||
+        x.dtype != DType::F16 || out.dtype != DType::F16 ||
+        x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("append_silu_f16_l0: requires valid matching F16 tensors");
+    }
     const f16* xp = x.ptr<f16>();
     f16* op = out.ptr<f16>();
     const int total = static_cast<int>(x.numel());
@@ -4485,6 +4554,11 @@ std::string append_silu_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 
 std::string append_gelu_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& x, const TensorView& out) {
+    if (!cmd_list || !x.valid() || !out.valid() ||
+        x.dtype != DType::F16 || out.dtype != DType::F16 ||
+        x.numel() <= 0 || out.numel() != x.numel()) {
+        throw AurexException("append_gelu_f16_l0: requires valid matching F16 tensors");
+    }
     const f16* xp = x.ptr<f16>();
     f16* op = out.ptr<f16>();
     const int total = static_cast<int>(x.numel());

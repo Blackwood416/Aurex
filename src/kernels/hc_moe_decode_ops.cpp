@@ -1475,11 +1475,10 @@ struct EsimdMoeNested256GateUpSwigluKernel {
             const int s0 = selected ? selected[0] : 0;
             if (s0 >= 0) qmap_src = slots[s0].gate_up_nested.nested_quant_map;
         }
-        if (qmap_src) {
-            for (int i = lid * 16; i < 256; i += kWg * 16) {
-                esimd_simd<float, 16> v = esimd::block_load<float, 16>(qmap_src + i);
-                esimd::slm_block_store<float, 16>(static_cast<uint32_t>(kNestedQmapSlmOff + i * 4), v);
-            }
+        for (int i = lid * 16; i < 256; i += kWg * 16) {
+            esimd_simd<float, 16> v = qmap_src ? esimd::block_load<float, 16>(qmap_src + i)
+                                               : esimd_simd<float, 16>(0.0f);
+            esimd::slm_block_store<float, 16>(static_cast<uint32_t>(kNestedQmapSlmOff + i * 4), v);
         }
         esimd::barrier();
 
@@ -1688,8 +1687,9 @@ struct EsimdMoeNested256DownToRankF32Kernel {
             const int s0 = selected ? selected[0] : 0;
             if (s0 >= 0) qmap_src = slots[s0].down_nested.nested_quant_map;
         }
-        if (qmap_src && lid < 16) {
-            esimd_simd<float, 16> v = esimd::block_load<float, 16>(qmap_src + lid * 16);
+        if (lid < 16) {
+            esimd_simd<float, 16> v = qmap_src ? esimd::block_load<float, 16>(qmap_src + lid * 16)
+                                               : esimd_simd<float, 16>(0.0f);
             esimd::slm_block_store<float, 16>(static_cast<uint32_t>(kNestedQmapSlmOff + lid * 64), v);
         }
         esimd::barrier();
@@ -1848,8 +1848,9 @@ struct EsimdMoeNested256GateUpSwigluRoutedKernel {
         }
         const MoeNf4NestedSlotDesc& slot = resident_slots[slot_idx];
         const float* qmap_src = nested_qmap ? nested_qmap : slot.gate_up_nested.nested_quant_map;
-        if (qmap_src && lid < 16) {
-            esimd_simd<float, 16> v = esimd::block_load<float, 16>(qmap_src + lid * 16);
+        if (lid < 16) {
+            esimd_simd<float, 16> v = qmap_src ? esimd::block_load<float, 16>(qmap_src + lid * 16)
+                                               : esimd_simd<float, 16>(0.0f);
             esimd::slm_block_store<float, 16>(static_cast<uint32_t>(kNestedQmapSlmOff + lid * 64), v);
         }
         esimd::barrier();
@@ -2063,8 +2064,9 @@ struct EsimdMoeNested256DownToRankRoutedF32Kernel {
         }
         const MoeNf4NestedSlotDesc& slot = resident_slots[slot_idx];
         const float* qmap_src = nested_qmap ? nested_qmap : slot.down_nested.nested_quant_map;
-        if (qmap_src && lid < 16) {
-            esimd_simd<float, 16> v = esimd::block_load<float, 16>(qmap_src + lid * 16);
+        if (lid < 16) {
+            esimd_simd<float, 16> v = qmap_src ? esimd::block_load<float, 16>(qmap_src + lid * 16)
+                                               : esimd_simd<float, 16>(0.0f);
             esimd::slm_block_store<float, 16>(static_cast<uint32_t>(kNestedQmapSlmOff + lid * 64), v);
         }
         esimd::barrier();
@@ -5929,7 +5931,11 @@ std::string append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
     const MoeNf4NestedSlotDesc* slots, const int* selected,
     const int* token_ids, const float* nested_qmap,
     const bf16* x, bf16* h, int num_experts, int hidden, int intermediate) {
-    if (num_experts * intermediate <= 1280) {
+    if (!cmd_list || !slots || !x || !h ||
+        num_experts <= 0 || hidden <= 0 || (hidden & 255) != 0 || intermediate <= 0) {
+        throw AurexException("append_moe_nf4_nested256_gate_up_swiglu_bf16_l0: invalid args");
+    }
+    if (static_cast<int64_t>(num_experts) * intermediate <= 1280) {
         return append_moe_gu_impl<8, 2>(
             ctx, cmd_list, slots, selected, token_ids, nested_qmap, x, h, num_experts, hidden, intermediate);
     }
@@ -5943,6 +5949,11 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
     const int* ranks, const int* token_ids, const float* nested_qmap,
     const bf16* h, float* down_acc, int num_experts, int top_k,
     int intermediate, int hidden) {
+    if (!cmd_list || !slots || !h || !down_acc ||
+        num_experts <= 0 || top_k <= 0 || intermediate <= 0 || (intermediate & 127) != 0 ||
+        hidden <= 0 || (hidden & 3) != 0) {
+        throw AurexException("append_moe_nf4_nested256_down_to_rank_f32_l0: invalid args");
+    }
     using K = EsimdMoeNested256DownToRankF32Kernel;
     if (false) {
         ctx.sycl_queue().parallel_for(
@@ -6305,6 +6316,11 @@ std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     const int* router_ids, const float* nested_qmap,
     const bf16* x, bf16* h, int num_tokens, int top_k,
     int hidden, int intermediate, RoutedMoeMode mode) {
+    if (!cmd_list || !resident_slots || !layer_slot_map || !router_ids || !x || !h ||
+        num_tokens <= 0 || top_k <= 0 || hidden <= 0 || (hidden & 255) != 0 ||
+        intermediate <= 0 || (intermediate & 31) != 0) {
+        throw AurexException("append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0: invalid args");
+    }
     mode = routed_moe_mode(mode, num_tokens, top_k, hidden, intermediate);
     using K = EsimdMoeNested256GateUpSwigluRoutedKernel<detail::RoutedMoeMode::Slot>;
     std::string key;
@@ -6335,6 +6351,11 @@ std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
     const int* router_ids, const float* nested_qmap,
     const bf16* h, float* down_acc, int num_tokens, int top_k,
     int intermediate, int hidden, RoutedMoeMode mode) {
+    if (!cmd_list || !resident_slots || !layer_slot_map || !router_ids || !h || !down_acc ||
+        num_tokens <= 0 || top_k <= 0 || intermediate <= 0 || (intermediate & 127) != 0 ||
+        hidden <= 0 || (hidden & 127) != 0) {
+        throw AurexException("append_moe_nf4_nested256_down_to_rank_routed_f32_l0: invalid args");
+    }
     mode = routed_moe_mode(mode, num_tokens, top_k, hidden, intermediate);
     using K = EsimdMoeNested256DownToRankRoutedF32Kernel<detail::RoutedMoeMode::Slot>;
     std::string key;

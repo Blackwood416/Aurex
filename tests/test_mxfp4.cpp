@@ -1510,6 +1510,88 @@ int main(int argc, char** argv) {
         test_l0_appenders(ctx);
         test_gdp_householder_scan_gated_norm(ctx, /*bench_mode=*/false);
 
+        // P2 Safety Regressions (6ab4044d): finiteness, alignment, clamp_scale, L0 GEMV rows>4
+        {
+            std::printf("\n--- [P2 Safety] MXFP4 finiteness / alignment / L0 rows>4 ---\n");
+            auto expect_th = [&](auto&& fn, const char* tag) {
+                bool threw = false;
+                try { fn(); } catch (const std::exception&) { threw = true; }
+                if (!threw) {
+                    std::printf("[FAIL] %s: expected exception\n", tag);
+                    ++g_failures;
+                } else {
+                    std::printf("[PASS] %s\n", tag);
+                }
+            };
+            // 1. quantize_mxfp4_host rejects +inf and NaN
+            std::vector<float> bad_inf(32, 0.0f); bad_inf[7] = std::numeric_limits<float>::infinity();
+            std::vector<float> bad_nan(32, std::numeric_limits<float>::quiet_NaN());
+            std::vector<uint32_t> p_out; std::vector<uint8_t> s_out;
+            expect_th([&]() { quantize_mxfp4_host(bad_inf.data(), 1, 32, p_out, s_out); }, "quantize_mxfp4_host rejects +inf");
+            expect_th([&]() { quantize_mxfp4_host(bad_nan.data(), 1, 32, p_out, s_out); }, "quantize_mxfp4_host rejects NaN");
+
+            // 2. W1/W2/grouped reject +inf clamp_scale & unaligned pointers
+            DeviceArena safe_arena(ctx, 2 * 1024 * 1024);
+            auto* d_slots = static_cast<MoeMxfp4SlotDesc*>(safe_arena.allocate(sizeof(MoeMxfp4SlotDesc) * 2, 64));
+            auto* d_i = static_cast<int*>(safe_arena.allocate(64, 64));
+            auto* d_x = static_cast<bf16*>(safe_arena.allocate(256 * 2 + 64, 64));
+            auto* d_h = static_cast<bf16*>(safe_arena.allocate(256 * 2 + 64, 64));
+            auto* d_f = static_cast<float*>(safe_arena.allocate(256 * 4 + 64, 64));
+            const float pinf = std::numeric_limits<float>::infinity();
+            expect_th([&]() { moe_mxfp4_w1_clamped_relu2_bf16(ctx, d_slots, d_i, d_i, d_x, d_h, 1, 256, 64, pinf); }, "moe_w1 rejects +inf clamp_scale");
+            expect_th([&]() { moe_mxfp4_w1_clamped_relu2_bf16(ctx, d_slots, d_i, d_i, d_x + 1, d_h, 1, 256, 64, 16.0f); }, "moe_w1 rejects unaligned x");
+            expect_th([&]() { moe_mxfp4_w2_to_rank_f32(ctx, d_slots, d_i, d_i, d_i, d_h + 1, d_f, 1, 1, 256, 64); }, "moe_w2 rejects unaligned h");
+            expect_th([&]() { grouped_mxfp4_w1_clamped_relu2_bf16(ctx, d_x, d_slots, d_i, d_h, 1, 1, 64, 64, pinf); }, "grouped_w1 rejects +inf clamp_scale");
+            expect_th([&]() { grouped_mxfp4_w1_clamped_relu2_bf16(ctx, d_x + 1, d_slots, d_i, d_h, 1, 1, 64, 64, 16.0f); }, "grouped_w1 rejects unaligned A");
+            expect_th([&]() { grouped_mxfp4_w2_f32(ctx, d_x + 1, d_slots, d_i, d_f, 1, 1, 64, 64); }, "grouped_w2 rejects unaligned A");
+            expect_th([&]() { grouped_mxfp4_w2_col_f32(ctx, d_x + 1, d_slots, d_i, d_f, 1, 1, 64, 64); }, "grouped_w2_col rejects unaligned A");
+            expect_th([&]() { detail::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, nullptr, d_slots, d_i, d_i, d_x, d_h, 1, 256, 64, 16.0f); }, "l0 moe_w1 rejects null cmd_list");
+            expect_th([&]() { detail::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, nullptr, d_slots, d_i, d_i, d_x, d_h, 1, 1, 256, 64, pinf); }, "l0 moe_w1_routed rejects +inf/null");
+
+            // 3. append_gemv_mxfp4_bf16_l0 supports rows > 4 via GemvMxfp4FallbackKernel
+            const int rows = 5, N = 64, K = 256;
+            std::vector<float> hw(N * K);
+            for (int i = 0; i < N * K; ++i) hw[i] = ((i * 17) % 13 - 6) * 0.1f;
+            quantize_mxfp4_host(hw.data(), N, K, p_out, s_out);
+            std::vector<bf16> hx(rows * K);
+            for (int i = 0; i < rows * K; ++i) hx[i] = bf16(((i * 11) % 9 - 4) * 0.125f);
+            auto* dw = safe_arena.allocate(p_out.size() * 4, 64);
+            auto* ds = safe_arena.allocate(s_out.size(), 64);
+            auto* dx = safe_arena.allocate(hx.size() * 2, 64);
+            auto* dy_e = safe_arena.allocate(rows * N * 2, 64);
+            auto* dy_l = safe_arena.allocate(rows * N * 2, 64);
+            ctx.copy_sync(dw, p_out.data(), p_out.size() * 4);
+            ctx.copy_sync(ds, s_out.data(), s_out.size());
+            ctx.copy_sync(dx, hx.data(), hx.size() * 2);
+            auto vw = TensorView::make_2d(dw, N, K / 8, DType::U32);
+            auto vs = TensorView::make_2d(ds, N, K / 32, DType::U8);
+            auto vx = TensorView::make_2d(dx, rows, K, DType::BF16);
+            auto vye = TensorView::make_2d(dy_e, rows, N, DType::BF16);
+            auto vyl = TensorView::make_2d(dy_l, rows, N, DType::BF16);
+            gemv_mxfp4_bf16(ctx, vw, vs, vx, vye);
+            ctx.sync_compute();
+            ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+            ze_command_list_handle_t cl = nullptr;
+            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create mxfp4 r5");
+            detail::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, vyl);
+            ze_check(zeCommandListClose(cl), "cl close mxfp4 r5");
+            ctx.execute_command_list(cl, true);
+            zeCommandListDestroy(cl);
+            std::vector<bf16> hye(rows * N), hyl(rows * N);
+            ctx.copy_sync(hye.data(), dy_e, hye.size() * 2);
+            ctx.copy_sync(hyl.data(), dy_l, hyl.size() * 2);
+            int diff = 0;
+            for (size_t i = 0; i < hye.size(); ++i) {
+                if (static_cast<float>(hye[i]) != static_cast<float>(hyl[i])) ++diff;
+            }
+            if (diff != 0) {
+                std::printf("[FAIL] append_gemv_mxfp4_bf16_l0 rows=5 mismatch (%d diffs)\n", diff);
+                ++g_failures;
+            } else {
+                std::printf("[PASS] append_gemv_mxfp4_bf16_l0 rows=5 bit-exact with eager\n");
+            }
+        }
+
         std::printf("\n--- Kernel Diagnostics (spill/private gate) ---\n");
         ctx.dump_kernel_diagnostics();
 

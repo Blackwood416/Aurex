@@ -1253,11 +1253,11 @@ struct GemmMxfp4FallbackKernel {
         auto sg = it.get_sub_group();
         const int sg_id = static_cast<int>(sg.get_group_linear_id());
         const int lane = static_cast<int>(sg.get_local_linear_id());
-        const int row_col = static_cast<int>(it.get_group(0)) * 16 + sg_id;
-        const int total = M * N;
+        const size_t row_col = static_cast<size_t>(it.get_group(0)) * 16u + static_cast<size_t>(sg_id);
+        const size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
         if (row_col >= total) return;
-        const int m = row_col / N;
-        const int n = row_col - m * N;
+        const int m = static_cast<int>(row_col / static_cast<size_t>(N));
+        const int n = static_cast<int>(row_col - static_cast<size_t>(m) * static_cast<size_t>(N));
 
         const bf16* a_row = A + static_cast<size_t>(m) * K;
         const uint8_t* w_row = W_packed + static_cast<size_t>(n) * (K >> 1);
@@ -2459,6 +2459,9 @@ void quantize_mxfp4_host(const float* w_nk, int N, int K,
             const float* grp = row + g * 32;
             float amax = 0.0f;
             for (int i = 0; i < 32; ++i) {
+                if (!std::isfinite(grp[i])) {
+                    throw AurexException("quantize_mxfp4_host: non-finite input weight");
+                }
                 const float a = std::abs(grp[i]);
                 if (a > amax) amax = a;
             }
@@ -2660,10 +2663,12 @@ sycl::event moe_mxfp4_w1_clamped_relu2_bf16(
     int Eh,
     float clamp_scale,
     const sycl::event* dep_event) {
+    const uintptr_t x_align_mask = ((L & 255) == 0) ? 63u : 31u;
     if (!slots || !selected_slots || !token_ids || !x || !h ||
         num_dispatches <= 0 || L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0 ||
-        !(clamp_scale > 0.0f)) {
-        throw AurexException("moe_mxfp4_w1_clamped_relu2_bf16: invalid args");
+        !std::isfinite(clamp_scale) || !(clamp_scale > 0.0f) ||
+        (reinterpret_cast<uintptr_t>(x) & x_align_mask) != 0) {
+        throw AurexException("moe_mxfp4_w1_clamped_relu2_bf16: invalid args or alignment");
     }
     const int ks = pick_moe_w1_ksplit(num_dispatches, L, Eh);
     if (ks == 4) return launch_moe_w1_sycl<4, false>(ctx, slots, selected_slots, token_ids, x, h, num_dispatches, 0, L, Eh, clamp_scale, dep_event);
@@ -2684,9 +2689,12 @@ sycl::event moe_mxfp4_w2_to_rank_f32(
     int Eh,
     int L,
     const sycl::event* dep_event) {
+    const uintptr_t h_align_mask = ((Eh & 255) == 0) ? 63u : 31u;
     if (!slots || !selected_slots || !ranks || !token_ids || !h || !out_acc ||
-        num_dispatches <= 0 || top_k <= 0 || Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0) {
-        throw AurexException("moe_mxfp4_w2_to_rank_f32: invalid args");
+        num_dispatches <= 0 || top_k <= 0 || Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0 ||
+        (reinterpret_cast<uintptr_t>(h) & h_align_mask) != 0 ||
+        (reinterpret_cast<uintptr_t>(out_acc) & 3u) != 0) {
+        throw AurexException("moe_mxfp4_w2_to_rank_f32: invalid args or alignment");
     }
     const int ks = pick_moe_w2_ksplit(num_dispatches, Eh, L);
     if (ks == 4) return launch_moe_w2_sycl<4, false>(ctx, slots, selected_slots, ranks, token_ids, h, out_acc, num_dispatches, top_k, Eh, L, dep_event);
@@ -2707,10 +2715,12 @@ sycl::event moe_mxfp4_w1_clamped_relu2_routed_bf16(
     int Eh,
     float clamp_scale,
     const sycl::event* dep_event) {
+    const uintptr_t x_align_mask = ((L & 255) == 0) ? 63u : 31u;
     if (!resident_slots || !layer_slot_map || !router_ids || !x || !h ||
         num_tokens <= 0 || top_k <= 0 || L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0 ||
-        !(clamp_scale > 0.0f)) {
-        throw AurexException("moe_mxfp4_w1_clamped_relu2_routed_bf16: invalid args");
+        !std::isfinite(clamp_scale) || !(clamp_scale > 0.0f) ||
+        (reinterpret_cast<uintptr_t>(x) & x_align_mask) != 0) {
+        throw AurexException("moe_mxfp4_w1_clamped_relu2_routed_bf16: invalid args or alignment");
     }
     const int ks = pick_moe_w1_ksplit(num_tokens * top_k, L, Eh);
     if (ks == 4) return launch_moe_w1_sycl<4, true>(ctx, resident_slots, layer_slot_map, router_ids, x, h, num_tokens, top_k, L, Eh, clamp_scale, dep_event);
@@ -2730,9 +2740,12 @@ sycl::event moe_mxfp4_w2_to_rank_routed_f32(
     int Eh,
     int L,
     const sycl::event* dep_event) {
+    const uintptr_t h_align_mask = ((Eh & 255) == 0) ? 63u : 31u;
     if (!resident_slots || !layer_slot_map || !router_ids || !h || !out_acc ||
-        num_tokens <= 0 || top_k <= 0 || Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0) {
-        throw AurexException("moe_mxfp4_w2_to_rank_routed_f32: invalid args");
+        num_tokens <= 0 || top_k <= 0 || Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0 ||
+        (reinterpret_cast<uintptr_t>(h) & h_align_mask) != 0 ||
+        (reinterpret_cast<uintptr_t>(out_acc) & 3u) != 0) {
+        throw AurexException("moe_mxfp4_w2_to_rank_routed_f32: invalid args or alignment");
     }
     const int ks = pick_moe_w2_ksplit(num_tokens * top_k, Eh, L);
     if (ks == 4) return launch_moe_w2_sycl<4, true>(ctx, resident_slots, layer_slot_map, router_ids, nullptr, h, out_acc, num_tokens, top_k, Eh, L, dep_event);
@@ -2753,8 +2766,10 @@ sycl::event grouped_mxfp4_w1_clamped_relu2_bf16(
     float clamp_scale,
     const sycl::event* dep_event) {
     if (!A || !slots || !offsets || !Out || num_experts <= 0 || total_rows <= 0 ||
-        Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0 || !(clamp_scale > 0.0f)) {
-        throw AurexException("grouped_mxfp4_w1_clamped_relu2_bf16: invalid args");
+        Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0 ||
+        !std::isfinite(clamp_scale) || !(clamp_scale > 0.0f) ||
+        (reinterpret_cast<uintptr_t>(A) & 15u) != 0) {
+        throw AurexException("grouped_mxfp4_w1_clamped_relu2_bf16: invalid args or alignment");
     }
     auto launch = [&]<int BN>() {
         using KTy = EsimdGroupedMxfp4W1Kernel<BN>;
@@ -2784,8 +2799,10 @@ sycl::event grouped_mxfp4_w2_f32(
     int Eh,
     const sycl::event* dep_event) {
     if (!A || !slots || !offsets || !Out || num_experts <= 0 || total_rows <= 0 ||
-        L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0) {
-        throw AurexException("grouped_mxfp4_w2_f32: invalid args");
+        L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0 ||
+        (reinterpret_cast<uintptr_t>(A) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(Out) & 3u) != 0) {
+        throw AurexException("grouped_mxfp4_w2_f32: invalid args or alignment");
     }
     auto launch = [&]<int BN>() {
         using KTy = EsimdGroupedMxfp4W2Kernel<BN>;
@@ -2815,8 +2832,10 @@ sycl::event grouped_mxfp4_w2_col_f32(
     int Eh,
     const sycl::event* dep_event) {
     if (!A || !slots || !offsets || !Out || num_experts <= 0 || total_rows <= 0 ||
-        L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0) {
-        throw AurexException("grouped_mxfp4_w2_col_f32: invalid args");
+        L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0 ||
+        (reinterpret_cast<uintptr_t>(A) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(Out) & 3u) != 0) {
+        throw AurexException("grouped_mxfp4_w2_col_f32: invalid args or alignment");
     }
     auto launch = [&]<int BN>() {
         using KTy = EsimdGroupedMxfp4W2ColKernel<BN>;
@@ -2842,6 +2861,9 @@ std::string append_gemv_mxfp4_bf16_l0(
     const TensorView& x, const TensorView& y) {
     int N = 0, K = 0;
     validate_mxfp4_params(W_packed, scales, N, K);
+    if (!cmd_list) {
+        throw AurexException("append_gemv_mxfp4_bf16_l0: null cmd_list");
+    }
     if (!x.valid() || !y.valid() || x.dtype != DType::BF16 ||
         (y.dtype != DType::BF16 && y.dtype != DType::F32)) {
         throw AurexException("append_gemv_mxfp4_bf16_l0: invalid dtypes");
@@ -2853,8 +2875,8 @@ std::string append_gemv_mxfp4_bf16_l0(
         }
     } else if (x.ndim == 2) {
         rows = static_cast<int>(x.shape[0]);
-        if (rows < 1 || rows > 4 || x.shape[1] != K || y.ndim != 2 || y.shape[0] != rows || y.shape[1] != N) {
-            throw AurexException("append_gemv_mxfp4_bf16_l0: 2D shape mismatch (rows must be 1..4)");
+        if (rows <= 0 || x.shape[1] != K || y.ndim != 2 || y.shape[0] != rows || y.shape[1] != N) {
+            throw AurexException("append_gemv_mxfp4_bf16_l0: 2D shape mismatch");
         }
     } else {
         throw AurexException("append_gemv_mxfp4_bf16_l0: x must be 1D or 2D");
@@ -2867,7 +2889,7 @@ std::string append_gemv_mxfp4_bf16_l0(
         ((reinterpret_cast<uintptr_t>(wp) & 63u) == 0) &&
         ((reinterpret_cast<uintptr_t>(xp) & 63u) == 0) &&
         ((reinterpret_cast<uintptr_t>(sp) & 7u) == 0);
-    if ((K & 255) == 0 && ptr_aligned) {
+    if (rows >= 1 && rows <= 4 && (K & 255) == 0 && ptr_aligned) {
         const GemvDispatchCfg cfg = pick_gemv_cfg(N, K);
         std::string key;
         auto fn = [&]<int RW, int KS, int SR, bool OF>() {
@@ -2910,6 +2932,9 @@ std::string append_gemm_mxfp4_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& A, const TensorView& W_packed,
     const TensorView& scales, const TensorView& C) {
+    if (!cmd_list) {
+        throw AurexException("append_gemm_mxfp4_bf16_l0: null cmd_list");
+    }
     int N = 0, K = 0;
     validate_mxfp4_params(W_packed, scales, N, K);
     if (!A.valid() || !C.valid() || A.ndim != 2 || C.ndim != 2 ||
@@ -2970,10 +2995,12 @@ std::string append_moe_mxfp4_w1_clamped_relu2_bf16_l0(
     const MoeMxfp4SlotDesc* slots, const int* selected_slots, const int* token_ids,
     const bf16* x, bf16* h,
     int num_dispatches, int L, int Eh, float clamp_scale) {
-    if (!slots || !selected_slots || !token_ids || !x || !h ||
+    const uintptr_t x_align_mask = ((L & 255) == 0) ? 63u : 31u;
+    if (!cmd_list || !slots || !selected_slots || !token_ids || !x || !h ||
         num_dispatches <= 0 || L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0 ||
-        !(clamp_scale > 0.0f)) {
-        throw AurexException("append_moe_mxfp4_w1_clamped_relu2_bf16_l0: invalid args");
+        !std::isfinite(clamp_scale) || !(clamp_scale > 0.0f) ||
+        (reinterpret_cast<uintptr_t>(x) & x_align_mask) != 0) {
+        throw AurexException("append_moe_mxfp4_w1_clamped_relu2_bf16_l0: invalid args or alignment");
     }
     const int ks = pick_moe_w1_ksplit(num_dispatches, L, Eh);
     if (ks == 4) return append_moe_w1_l0<4, false>(ctx, cmd_list, slots, selected_slots, token_ids, x, h, num_dispatches, 0, L, Eh, clamp_scale);
@@ -2987,9 +3014,12 @@ std::string append_moe_mxfp4_w2_to_rank_f32_l0(
     const int* ranks, const int* token_ids,
     const bf16* h, float* out_acc,
     int num_dispatches, int top_k, int Eh, int L) {
-    if (!slots || !selected_slots || !ranks || !token_ids || !h || !out_acc ||
-        num_dispatches <= 0 || top_k <= 0 || Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0) {
-        throw AurexException("append_moe_mxfp4_w2_to_rank_f32_l0: invalid args");
+    const uintptr_t h_align_mask = ((Eh & 255) == 0) ? 63u : 31u;
+    if (!cmd_list || !slots || !selected_slots || !ranks || !token_ids || !h || !out_acc ||
+        num_dispatches <= 0 || top_k <= 0 || Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0 ||
+        (reinterpret_cast<uintptr_t>(h) & h_align_mask) != 0 ||
+        (reinterpret_cast<uintptr_t>(out_acc) & 3u) != 0) {
+        throw AurexException("append_moe_mxfp4_w2_to_rank_f32_l0: invalid args or alignment");
     }
     const int ks = pick_moe_w2_ksplit(num_dispatches, Eh, L);
     if (ks == 4) return append_moe_w2_l0<4, false>(ctx, cmd_list, slots, selected_slots, ranks, token_ids, h, out_acc, num_dispatches, top_k, Eh, L);
@@ -3002,10 +3032,12 @@ std::string append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(
     const MoeMxfp4SlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const bf16* x, bf16* h,
     int num_tokens, int top_k, int L, int Eh, float clamp_scale) {
-    if (!resident_slots || !layer_slot_map || !router_ids || !x || !h ||
+    const uintptr_t x_align_mask = ((L & 255) == 0) ? 63u : 31u;
+    if (!cmd_list || !resident_slots || !layer_slot_map || !router_ids || !x || !h ||
         num_tokens <= 0 || top_k <= 0 || L <= 0 || (L & 63) != 0 || Eh <= 0 || (Eh & 63) != 0 ||
-        !(clamp_scale > 0.0f)) {
-        throw AurexException("append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0: invalid args");
+        !std::isfinite(clamp_scale) || !(clamp_scale > 0.0f) ||
+        (reinterpret_cast<uintptr_t>(x) & x_align_mask) != 0) {
+        throw AurexException("append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0: invalid args or alignment");
     }
     const int ks = pick_moe_w1_ksplit(num_tokens * top_k, L, Eh);
     if (ks == 4) return append_moe_w1_l0<4, true>(ctx, cmd_list, resident_slots, layer_slot_map, router_ids, x, h, num_tokens, top_k, L, Eh, clamp_scale);
@@ -3018,9 +3050,12 @@ std::string append_moe_mxfp4_w2_to_rank_routed_f32_l0(
     const MoeMxfp4SlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const bf16* h, float* out_acc,
     int num_tokens, int top_k, int Eh, int L) {
-    if (!resident_slots || !layer_slot_map || !router_ids || !h || !out_acc ||
-        num_tokens <= 0 || top_k <= 0 || Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0) {
-        throw AurexException("append_moe_mxfp4_w2_to_rank_routed_f32_l0: invalid args");
+    const uintptr_t h_align_mask = ((Eh & 255) == 0) ? 63u : 31u;
+    if (!cmd_list || !resident_slots || !layer_slot_map || !router_ids || !h || !out_acc ||
+        num_tokens <= 0 || top_k <= 0 || Eh <= 0 || (Eh & 63) != 0 || L <= 0 || (L & 63) != 0 ||
+        (reinterpret_cast<uintptr_t>(h) & h_align_mask) != 0 ||
+        (reinterpret_cast<uintptr_t>(out_acc) & 3u) != 0) {
+        throw AurexException("append_moe_mxfp4_w2_to_rank_routed_f32_l0: invalid args or alignment");
     }
     const int ks = pick_moe_w2_ksplit(num_tokens * top_k, Eh, L);
     if (ks == 4) return append_moe_w2_l0<4, true>(ctx, cmd_list, resident_slots, layer_slot_map, router_ids, nullptr, h, out_acc, num_tokens, top_k, Eh, L);

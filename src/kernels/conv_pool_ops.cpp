@@ -160,7 +160,7 @@ SYCL_ESIMD_FUNCTION inline esimd_simd<uint16_t, 32> esimd_lsc_load_row_u16_32(
     const uint16_t* base,
     int64_t row_off,
     int valid_elems) {
-    if (valid_elems >= 32 && ((row_off & 1) == 0)) {
+    if (valid_elems >= 32 && ((reinterpret_cast<uintptr_t>(base + row_off) & 3u) == 0)) {
         return esimd::block_load<uint16_t, 32>(base + row_off, kLscBlockProps);
     }
     if (valid_elems <= 0) {
@@ -524,6 +524,7 @@ struct Conv2dBf16Xmx3x3S1P1Kernel {
         const int r1 = r0 + 1;
         const uint16_t* a_ptr0 = w_u16 + static_cast<int64_t>(r0) * K_gemm;
         const uint16_t* a_ptr1 = w_u16 + static_cast<int64_t>(r1) * K_gemm;
+        const bool a_even = ((K_gemm & 1) == 0) && ((reinterpret_cast<uintptr_t>(w_u16) & 3u) == 0);
 
         esimd_simd<uint16_t, 32> a_r0, a_r1;
         esimd_simd<uint16_t, 16> b_lo[kBTasks][3], b_hi[kBTasks][3];
@@ -562,7 +563,7 @@ struct Conv2dBf16Xmx3x3S1P1Kernel {
 
         auto stage_load = [&](int kt) SYCL_ESIMD_FUNCTION {
             const int k0 = kt * kBK;
-            if (k0 + kBK <= K_gemm) {
+            if (k0 + kBK <= K_gemm && a_even) {
                 a_r0 = (r0 < C_out) ? esimd::block_load<uint16_t, 32>(a_ptr0 + k0, kLscBlockProps)
                                     : esimd_simd<uint16_t, 32>(0);
                 a_r1 = (r1 < C_out) ? esimd::block_load<uint16_t, 32>(a_ptr1 + k0, kLscBlockProps)
@@ -1376,16 +1377,20 @@ struct Conv1dBf16XmxS1Kernel {
             const int64_t ch_base = in_n_base + static_cast<int64_t>(ic) * L;
             if (il0 >= 0 && il0 + 32 <= L) {
                 const int64_t off = ch_base + il0;
-                if ((off & 1) == 0) {
+                if ((reinterpret_cast<uintptr_t>(in_u16 + off) & 3u) == 0) {
                     return esimd::block_load<uint16_t, 32>(in_u16 + off, kLscBlockProps);
                 }
-                esimd_simd<uint16_t, 32> v = esimd::block_load<uint16_t, 32>(in_u16 + off - 1, kLscBlockProps);
-                esimd_simd<uint16_t, 32> out;
-                out.template select<31, 1>(0) = v.template select<31, 1>(1);
-                out[31] = static_cast<uint16_t>(
-                    esimd::block_load<uint32_t, 1>(
-                        reinterpret_cast<const uint32_t*>(in_u16 + off + 31), kLscBlockProps)[0] & 0xFFFFu);
-                return out;
+                if (off > 0 && ((reinterpret_cast<uintptr_t>(in_u16 + off - 1) & 3u) == 0)) {
+                    esimd_simd<uint16_t, 32> v = esimd::block_load<uint16_t, 32>(in_u16 + off - 1, kLscBlockProps);
+                    esimd_simd<uint16_t, 32> out;
+                    out.template select<31, 1>(0) = v.template select<31, 1>(1);
+                    out[31] = (il0 + 32 < L)
+                        ? static_cast<uint16_t>(
+                              esimd::block_load<uint32_t, 1>(
+                                  reinterpret_cast<const uint32_t*>(in_u16 + off + 31), kLscBlockProps)[0] & 0xFFFFu)
+                        : esimd_lsc_load_scalar_u16(in_u16 + off + 31);
+                    return out;
+                }
             }
             esimd_simd<int32_t, 32> il(il0, 1);
             esimd::simd_mask<32> m = (il >= 0) & (il < L);
@@ -1418,22 +1423,29 @@ struct Conv1dBf16XmxS1Kernel {
                 // Consecutive (kw0, kw0+1) in same channel: single load + 1-element shift!
                 const int il0 = ol0 - pad_left + kw0;
                 const int64_t ch_base = in_n_base + static_cast<int64_t>(ic0) * L;
-                if (c_valid && ic0 < C_in && il0 >= 0 && il0 + 33 <= L) {
+                if (c_valid && ic0 < C_in && il0 >= 0 && il0 + 33 <= L &&
+                    ((reinterpret_cast<uintptr_t>(in_u16) & 3u) == 0)) {
                     const int64_t off = ch_base + il0;
                     if ((off & 1) == 0) {
                         esimd_simd<uint16_t, 32> v = esimd::block_load<uint16_t, 32>(in_u16 + off, kLscBlockProps);
-                        const uint32_t e = esimd::block_load<uint32_t, 1>(
-                            reinterpret_cast<const uint32_t*>(in_u16 + off + 32), kLscBlockProps)[0];
+                        const uint16_t e16 = (il0 + 33 < L)
+                            ? static_cast<uint16_t>(
+                                  esimd::block_load<uint32_t, 1>(
+                                      reinterpret_cast<const uint32_t*>(in_u16 + off + 32), kLscBlockProps)[0] & 0xFFFFu)
+                            : esimd_lsc_load_scalar_u16(in_u16 + off + 32);
                         blo = v;
                         bhi.template select<31, 1>(0) = v.template select<31, 1>(1);
-                        bhi[31] = static_cast<uint16_t>(e & 0xFFFFu);
+                        bhi[31] = e16;
                     } else {
                         esimd_simd<uint16_t, 32> v = esimd::block_load<uint16_t, 32>(in_u16 + off + 1, kLscBlockProps);
-                        const uint32_t e = esimd::block_load<uint32_t, 1>(
-                            reinterpret_cast<const uint32_t*>(in_u16 + off - 1), kLscBlockProps)[0];
+                        const uint16_t e16 = (off > 0)
+                            ? static_cast<uint16_t>(
+                                  esimd::block_load<uint32_t, 1>(
+                                      reinterpret_cast<const uint32_t*>(in_u16 + off - 1), kLscBlockProps)[0] >> 16)
+                            : esimd_lsc_load_scalar_u16(in_u16 + off);
                         bhi = v;
                         blo.template select<31, 1>(1) = v.template select<31, 1>(0);
-                        blo[0] = static_cast<uint16_t>(e >> 16);
+                        blo[0] = e16;
                     }
                 } else {
                     blo = load_1d_32(ic0, kw0);
@@ -1698,6 +1710,7 @@ struct Conv2dBf16Xmx3x3S2P1Kernel {
         const int r1 = r0 + 1;
         const uint16_t* a_ptr0 = w_u16 + static_cast<int64_t>(r0) * K_gemm;
         const uint16_t* a_ptr1 = w_u16 + static_cast<int64_t>(r1) * K_gemm;
+        const bool a_even = ((K_gemm & 1) == 0) && ((reinterpret_cast<uintptr_t>(w_u16) & 3u) == 0);
 
         esimd_simd<uint16_t, 32> a_r0, a_r1;
         esimd_simd<uint16_t, 32> b_lo, b_hi;
@@ -1740,8 +1753,18 @@ struct Conv2dBf16Xmx3x3S2P1Kernel {
                 const int ih1 = ih0 + 2;
                 const bool ok0 = (ih0 >= 0 && ih0 < H);
                 const bool ok1 = (ih1 >= 0 && ih1 < H);
-                esimd_simd<uint16_t, 64> v0 = ok0 ? esimd::block_load<uint16_t, 64>(r0_ptr + step, kLscBlockProps)
-                                                  : esimd_simd<uint16_t, 64>(0);
+                esimd_simd<uint16_t, 64> v0(0);
+                if (ok0) {
+                    const int rem0 = W - iw0_base;
+                    if (rem0 >= 64) {
+                        v0 = esimd::block_load<uint16_t, 64>(r0_ptr + step, kLscBlockProps);
+                    } else if (rem0 > 0) {
+                        v0.template select<32, 1>(0) = esimd_lsc_load_row_u16_32(r0_ptr + step, 0, rem0);
+                        if (rem0 > 32) {
+                            v0.template select<32, 1>(32) = esimd_lsc_load_row_u16_32(r0_ptr + step, 32, rem0 - 32);
+                        }
+                    }
+                }
                 esimd_simd<uint16_t, 64> v1 = ok1 ? esimd::block_load<uint16_t, 64>(r1_ptr + step, kLscBlockProps)
                                                   : esimd_simd<uint16_t, 64>(0);
                 const uint32_t edge0 =
@@ -1774,7 +1797,7 @@ struct Conv2dBf16Xmx3x3S2P1Kernel {
 
         auto stage_load = [&](int kt) SYCL_ESIMD_FUNCTION {
             const int k0 = kt * kBK;
-            if (k0 + kBK <= K_gemm) {
+            if (k0 + kBK <= K_gemm && a_even) {
                 a_r0 = (r0 < C_out) ? esimd::block_load<uint16_t, 32>(a_ptr0 + k0, kLscBlockProps)
                                     : esimd_simd<uint16_t, 32>(0);
                 a_r1 = (r1 < C_out) ? esimd::block_load<uint16_t, 32>(a_ptr1 + k0, kLscBlockProps)
@@ -4244,7 +4267,7 @@ std::string dispatch_conv2d_16bit(Context& ctx, ze_command_list_handle_t cmd_lis
         }
         const int tile_sel = select_im_gemm_tile(C_out, N_out);
         const bool is_1x1 = (KH == 1 && KW == 1 && p.stride_h == 1 && p.stride_w == 1 &&
-                             p.pad_h == 0 && p.pad_w == 0);
+                             p.pad_h == 0 && p.pad_w == 0 && OH == H && OW == W);
         if (is_1x1) {
             const int HW = H * W;
             if (tile_sel == 2) {

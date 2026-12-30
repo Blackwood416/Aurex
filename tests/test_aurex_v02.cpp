@@ -24,6 +24,21 @@ std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
                                      const TensorView& A, const TensorView& W_packed,
                                      const TensorView& scales, const TensorView& C,
                                      int group_size);
+std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                        const TensorView& Q, const TensorView& K,
+                                        const TensorView& V, const TensorView& Out,
+                                        int num_heads, int num_kv_heads,
+                                        int seq_len_q, int seq_len_kv,
+                                        bool causal = true, int start_pos = 0,
+                                        int kv_stride = 0, float scale = 0.0f);
+std::string append_bias_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                    const TensorView& x, const TensorView& bias,
+                                    const TensorView& out);
+std::string append_rmsnorm_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                  const TensorView& x, const TensorView& weight,
+                                  const TensorView& out, float eps);
+std::string append_softmax_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                  const TensorView& x, const TensorView& out);
 } // namespace aurex::detail
 
 namespace {
@@ -3063,6 +3078,162 @@ void test_f6_batch2_safety_regressions(Context& ctx) {
     std::printf("  [PASS] Test F6 (Batch 2 NF4 GateUp & GEMM dispatcher safety regressions: 0 errors)\n");
 }
 
+// --- Test F7: Aurex Safety P2 Regressions (SDPA Split-K/Prefill, TopK odd vocab, KV/Domain1/MoE/Hybrid L0 guards) ---
+void test_f7_p2_safety_regressions(Context& ctx) {
+    std::printf("[Test F7] P2 Safety Regressions (SDPA Split-K/Prefill, TopK odd vocab, KV/Domain1/MoE/Hybrid L0 guards)...\n");
+    auto expect_throws = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try { fn(); } catch (const std::exception&) { threw = true; }
+        check_true(threw, msg);
+    };
+
+    DeviceArena arena(ctx, 16 * 1024 * 1024);
+    ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+    ze_command_list_handle_t cl = nullptr;
+    ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create F7");
+
+    // 1. Split-K & Prefill SDPA guards (35eea00e)
+    {
+        constexpr int Hq = 8, Hkv = 2, D = 128, seq_q = 4, kv_stride = 32;
+        auto dQ = TensorView::make_2d(arena.allocate(seq_q * Hq * D * 2, 256), seq_q, Hq * D, DType::BF16);
+        auto dQ1d = TensorView::make_1d(dQ.data, seq_q * Hq * D, DType::BF16);
+        auto dQbad = TensorView::make_2d(dQ.data, seq_q, Hq * D + 1, DType::BF16);
+        auto dK = TensorView::make_3d(arena.allocate(Hkv * kv_stride * D * 2, 256), Hkv, kv_stride, D, DType::BF16);
+        auto dV = TensorView::make_3d(arena.allocate(Hkv * kv_stride * D * 2, 256), Hkv, kv_stride, D, DType::BF16);
+        auto dO = TensorView::make_2d(arena.allocate(seq_q * Hq * D * 2, 256), seq_q, Hq * D, DType::BF16);
+        auto dObad = TensorView::make_2d(dO.data, seq_q, Hq * D + 1, DType::BF16);
+
+        expect_throws([&]() { sdpa_gqa_splitk_bf16(ctx, dQ, dK, dV, dO, Hq, Hkv, seq_q, kv_stride, kv_stride); },
+                      "F7-1: splitk must reject start_pos + seq_len_q > kv_stride");
+        expect_throws([&]() { sdpa_gqa_splitk_bf16(ctx, dQ, dK, dV, dO, Hq, Hkv, seq_q, -1, kv_stride); },
+                      "F7-1: splitk must reject negative start_pos");
+        expect_throws([&]() { sdpa_gqa_splitk_bf16(ctx, dQ1d, dK, dV, dO, Hq, Hkv, seq_q, 0, kv_stride); },
+                      "F7-1: splitk must reject non-2D Q");
+        expect_throws([&]() { sdpa_gqa_splitk_bf16(ctx, dQbad, dK, dV, dObad, Hq, Hkv, seq_q, 0, kv_stride); },
+                      "F7-1: splitk must reject non-divisible Q.shape[1]");
+        expect_throws([&]() { sdpa_gqa_splitk_bf16(ctx, dQ, dK, dV, dO, Hq, Hkv, seq_q, kv_stride, kv_stride, 0.0f, kv_stride); },
+                      "F7-1: splitk must reject multi-token sliding wrap aliasing");
+        auto* d_sp_tmp = static_cast<int32_t*>(arena.allocate(64, 64));
+        expect_throws([&]() {
+            detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl, dQ, dK, dV, dO, d_sp_tmp, Hq, Hkv, seq_q, kv_stride, 0.0f, kv_stride);
+        }, "F7-1: splitk ctrl L0 must reject kv_stride < sliding_window + seq_len_q - 1");
+        expect_throws([&]() {
+            detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl, dQ, dK, dV, dO, nullptr, Hq, Hkv, seq_q, kv_stride);
+        }, "F7-1: splitk ctrl L0 must reject null d_start_pos");
+        expect_throws([&]() { sdpa_prefill_bf16(ctx, dQ1d, dK, dV, dO, Hq, Hkv, seq_q, seq_q); },
+                      "F7-1: sdpa_prefill_bf16 must reject non-2D Q");
+        expect_throws([&]() { sdpa_prefill_bf16(ctx, dQbad, dK, dV, dObad, Hq, Hkv, seq_q, seq_q); },
+                      "F7-1: sdpa_prefill_bf16 must reject non-divisible Q.shape[1]");
+        expect_throws([&]() { sdpa_prefill_bshd_bf16(ctx, dQbad, dK, dV, dObad, Hq, Hkv, seq_q, seq_q); },
+                      "F7-1: sdpa_prefill_bshd_bf16 must reject non-divisible Q.shape[1]");
+        expect_throws([&]() { detail::append_sdpa_prefill_bf16_l0(ctx, nullptr, dQ, dK, dV, dO, Hq, Hkv, seq_q, seq_q); },
+                      "F7-1: append_sdpa_prefill_bf16_l0 must reject null cmd_list");
+
+        // Device-side OOB clamp check: runtime *d_start_pos > kv_stride in non-sliding Split-K must not fault
+        std::vector<bf16> hQ(seq_q * Hq * D, bf16(0.1f)), hKV(Hkv * kv_stride * D, bf16(0.1f));
+        ctx.copy_sync(dQ.data, hQ.data(), dQ.nbytes());
+        ctx.copy_sync(dK.data, hKV.data(), dK.nbytes());
+        ctx.copy_sync(dV.data, hKV.data(), dV.nbytes());
+        auto* d_sp = static_cast<int32_t*>(arena.allocate(64, 64));
+        const int32_t oob_sp = kv_stride + 16;
+        ctx.copy_sync(d_sp, &oob_sp, sizeof(oob_sp));
+        ze_command_list_handle_t cl_oob = nullptr;
+        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl_oob), "cl oob");
+        detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl_oob, dQ, dK, dV, dO, d_sp, Hq, Hkv, seq_q, kv_stride);
+        ze_check(zeCommandListClose(cl_oob), "cl oob close");
+        ctx.execute_command_list(cl_oob, true);
+        zeCommandListDestroy(cl_oob);
+        std::vector<bf16> hO(seq_q * Hq * D);
+        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+        for (size_t i = 0; i < hO.size(); ++i) {
+            check_true(std::isfinite(static_cast<float>(hO[i])), "F7-1: clamped Split-K output must be finite");
+        }
+    }
+
+    // 2. sample_topk_topp_rows_bf16 with odd vocab_size > 64 and rows > 1 (0bf72b45 #4)
+    {
+        const int rows = 3;
+        const int vocab = 131; // odd: row 1 starts at 2-byte aligned address
+        std::vector<bf16> hLogits(rows * vocab, bf16(-4.0f));
+        const int expected[3] = {17, 130, 65};
+        for (int r = 0; r < rows; ++r) {
+            hLogits[r * vocab + expected[r]] = bf16(12.0f);
+        }
+        auto* dLogits = static_cast<bf16*>(arena.allocate(hLogits.size() * 2, 64));
+        auto* dRes = static_cast<int32_t*>(arena.allocate(rows * 4, 64));
+        ctx.copy_sync(dLogits, hLogits.data(), hLogits.size() * 2);
+        const float rand_u[3] = {0.5f, 0.5f, 0.5f};
+        sample_topk_topp_rows_bf16(ctx, dLogits, rows, vocab, 1.0f, 4, 1.0f, rand_u, dRes).wait_and_throw();
+        int32_t got[3] = {-1, -1, -1};
+        ctx.copy_sync(got, dRes, sizeof(got));
+        for (int r = 0; r < rows; ++r) {
+            check_true(got[r] == expected[r], "F7-2: sample_topk_topp_rows_bf16 odd vocab multi-row match");
+        }
+    }
+
+    // 3. KV-cache copy, domain1, hc_moe_decode L0, hybrid_decode L0 guards (3d629876)
+    {
+        auto b2d = TensorView::make_2d(arena.allocate(4 * 16 * 2, 64), 4, 16, DType::BF16);
+        auto b1d = TensorView::make_1d(arena.allocate(16 * 2, 64), 16, DType::BF16);
+        auto f2d = TensorView::make_2d(arena.allocate(4 * 16 * 4, 64), 4, 16, DType::F32);
+        auto i8_3d = TensorView::make_3d(arena.allocate(2 * 8 * 16, 64), 2, 8, 16, DType::I8);
+        auto b3d = TensorView::make_3d(arena.allocate(2 * 8 * 16 * 2, 64), 2, 8, 16, DType::BF16);
+        auto* d_sc = static_cast<float*>(arena.allocate(64, 64));
+        TensorView empty_tv{};
+
+        expect_throws([&]() { copy_to_kv_cache_bf16(ctx, b2d, b3d, 4, 6, 2, 16, 8); }, "F7-3: copy_to_kv_cache_bf16 OOB");
+        expect_throws([&]() { copy_to_kv_cache_bf16(ctx, f2d, b3d, 2, 0, 2, 16, 8); }, "F7-3: copy_to_kv_cache_bf16 wrong dtype");
+        expect_throws([&]() { copy_to_kv_cache_int8(ctx, b2d, i8_3d, d_sc, 4, 6, 2, 16, 8); }, "F7-3: copy_to_kv_cache_int8 OOB");
+        expect_throws([&]() { copy_to_kv_cache_int8(ctx, b2d, b3d, d_sc, 2, 0, 2, 16, 8); }, "F7-3: copy_to_kv_cache_int8 wrong dtype");
+
+        expect_throws([&]() { bias_add_bf16(ctx, b1d, b1d, b1d); }, "F7-3: bias_add_bf16 1D x");
+        expect_throws([&]() { silu_bf16(ctx, f2d, b2d); }, "F7-3: silu_bf16 dtype mismatch");
+        expect_throws([&]() { residual_add_bf16(ctx, b2d, b1d, b2d); }, "F7-3: residual_add_bf16 size mismatch");
+        expect_throws([&]() { residual_add_f32(ctx, f2d, b2d, f2d); }, "F7-3: residual_add_f32 dtype mismatch");
+        expect_throws([&]() { mul_bf16(ctx, b2d, empty_tv, b2d); }, "F7-3: mul_bf16 invalid tensor");
+        expect_throws([&]() { scale_f32(ctx, b2d, 1.0f, 0.0f, f2d); }, "F7-3: scale_f32 dtype mismatch");
+        expect_throws([&]() { detail::append_bias_add_bf16_l0(ctx, nullptr, b2d, b1d, b2d); }, "F7-3: append_bias_add_bf16_l0 null cl");
+        expect_throws([&]() { detail::append_rmsnorm_f32_l0(ctx, cl, b2d, f2d, f2d, 1e-5f); }, "F7-3: append_rmsnorm_f32_l0 dtype mismatch");
+        expect_throws([&]() { detail::append_softmax_f32_l0(ctx, cl, b1d, f2d); }, "F7-3: append_softmax_f32_l0 1D");
+
+        auto* d_slots = static_cast<MoeNf4NestedSlotDesc*>(arena.allocate(sizeof(MoeNf4NestedSlotDesc), 64));
+        auto* d_i = static_cast<int*>(arena.allocate(64, 64));
+        auto* d_bf = static_cast<bf16*>(arena.allocate(256 * 2, 64));
+        auto* d_f = static_cast<float*>(arena.allocate(256 * 4, 64));
+        expect_throws([&]() {
+            detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+                ctx, cl, d_slots, d_i, d_i, nullptr, d_bf, d_bf, 0, 2, 256, 32);
+        }, "F7-3: routed NF4 GU L0 rejects num_tokens=0");
+        expect_throws([&]() {
+            detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                ctx, cl, nullptr, d_i, d_i, nullptr, d_bf, d_f, 1, 2, 128, 128);
+        }, "F7-3: routed NF4 Down L0 rejects null slots");
+        expect_throws([&]() {
+            detail::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
+                ctx, cl, d_slots, d_i, d_i, nullptr, d_bf, d_bf, 1, 128, 32);
+        }, "F7-3: NF4 GU L0 rejects hidden%256!=0");
+
+        auto* d_ctrl = static_cast<GraphControl*>(arena.allocate(sizeof(GraphControl), 64));
+        expect_throws([&]() {
+            detail::append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
+                ctx, cl, b2d, b1d, b1d, b3d, b3d, b2d, b2d, d_ctrl, 2, 1, 16, 0, 10000.0f, 1e-5f);
+        }, "F7-3: partial bf16 ctrl L0 rejects rotary_dim=0");
+        expect_throws([&]() {
+            detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+                ctx, cl, d_bf, d_bf, d_bf, d_bf, d_bf, d_bf, d_bf, DType::BF16,
+                nullptr, nullptr, nullptr, d_ctrl, 1, 0, 1, 64, 32, 16, 10000.0f, 1e-5f);
+        }, "F7-3: partial ext ctrl L0 rejects num_heads_q=0");
+        expect_throws([&]() {
+            detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+                ctx, cl, d_bf, d_bf, d_bf, d_bf, d_bf, d_bf, d_bf, DType::BF16,
+                nullptr, nullptr, nullptr, d_ctrl, 1, 2, 1, 64, 128, 16, 10000.0f, 1e-5f);
+        }, "F7-3: partial ext ctrl L0 rejects rotary_dim>head_dim");
+    }
+
+    zeCommandListDestroy(cl);
+    std::printf("  [PASS] Test F7 (P2 safety regressions: SDPA/TopK/KV/Domain1/MoE/Hybrid L0: 0 errors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -3088,6 +3259,7 @@ int main() {
         test_f4_review_p0_regressions(ctx);
         test_f5_esimd_nf4_gdn_argmax(ctx);
         test_f6_batch2_safety_regressions(ctx);
+        test_f7_p2_safety_regressions(ctx);
         std::printf("\n--- Kernel Registry Diagnostics ---\n");
         ctx.dump_kernel_diagnostics();
         std::printf("\nALL 14 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
