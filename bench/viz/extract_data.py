@@ -3,13 +3,13 @@
 Extract audited 3-mode (Mode A/B/C), full-tensor accuracy, oneDNN implementation tags,
 GroupNorm layout control results, and stratified subset statistics from the 7 benchmark suites.
 """
+import argparse
 import json
 import math
 import os
 import re
 
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = r"C:\Users\Administrator\.gemini\antigravity-cli\brain\50416b4a-fdb7-4faa-bdba-3d3a06f89b7d\scratch\audit_logs"
 
 SUITE_FILES = [
     ("Aurex v0.2",      "bench_vs_onednn.log"),
@@ -274,11 +274,40 @@ def parse_suite(suite_tag: str, path: str):
     return rows, gn_ctrl
 
 
-def main():
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        description="Extract audited 3-mode Aurex vs oneDNN benchmark data from the 7 suite logs."
+    )
+    parser.add_argument(
+        "--log-dir",
+        default=os.environ.get("AUREX_AUDIT_LOG_DIR"),
+        help="Directory containing the 7 *_vs_onednn.log files (or set AUREX_AUDIT_LOG_DIR).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=OUT_DIR,
+        help="Output directory for aurex_vs_onednn_202cases.json (defaults to bench/viz).",
+    )
+    return parser
+
+
+def main(argv=None):
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if not args.log_dir:
+        parser.error(
+            "No audit log directory supplied. Pass --log-dir <dir> or set the AUREX_AUDIT_LOG_DIR environment variable."
+        )
+    if not os.path.isdir(args.log_dir):
+        parser.error(f"Audit log directory does not exist: {args.log_dir}")
+
     all_cases = []
     gn_ctrl_all = []
     for tag, fname in SUITE_FILES:
-        rows, gn_ctrl = parse_suite(tag, os.path.join(LOG_DIR, fname))
+        log_path = os.path.join(args.log_dir, fname)
+        if not os.path.isfile(log_path):
+            parser.error(f"Expected benchmark log file not found: {log_path}")
+        rows, gn_ctrl = parse_suite(tag, log_path)
         all_cases.extend(rows)
         if gn_ctrl:
             gn_ctrl_all.extend(gn_ctrl)
@@ -426,7 +455,8 @@ def main():
         "cases": all_cases,
     }
 
-    out_json = os.path.join(OUT_DIR, "aurex_vs_onednn_202cases.json")
+    os.makedirs(args.out_dir, exist_ok=True)
+    out_json = os.path.join(args.out_dir, "aurex_vs_onednn_202cases.json")
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
 

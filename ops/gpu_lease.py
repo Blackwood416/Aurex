@@ -27,7 +27,6 @@ import argparse
 import contextlib
 import datetime
 import json
-import msvcrt
 import os
 import pathlib
 import re
@@ -35,6 +34,11 @@ import subprocess
 import sys
 import tempfile
 import time
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    msvcrt = None
 
 for _s in (sys.stdout, sys.stderr):
     try:
@@ -50,14 +54,29 @@ BREAKER_FILE = OUT_DIR / "gpu_circuit_breaker.json"
 HISTORY_FILE = OUT_DIR / "gpu_lease_history.jsonl"
 
 A770_VEN_DEV = "VEN_8086&DEV_56A0"
-SETVARS = r"C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+DEFAULT_ONEAPI_ROOT = r"C:\Program Files (x86)\Intel\oneAPI"
+
+
+def _default_setvars():
+    if os.environ.get("AUREX_SETVARS"):
+        return os.environ["AUREX_SETVARS"]
+    oneapi_root = os.environ.get("ONEAPI_ROOT")
+    if oneapi_root:
+        return str(pathlib.Path(oneapi_root) / "setvars.bat")
+    return str(pathlib.Path(DEFAULT_ONEAPI_ROOT) / "setvars.bat")
+
+
+def _env_path(name):
+    val = os.environ.get(name)
+    return pathlib.Path(val) if val else None
+
+
+SETVARS = _default_setvars()
 GENRUN = REPO / "tools" / "genrun" / "genrun.exe"
 CANARY_BIN = REPO / "probes" / "076-eu-metrics" / "work" / "count_loop.bin_dg2.bin"
-AUREX_CANARY_EXE = REPO / "build" / "test_aurex_mvp.exe"
-ARC_ISA_GENRUN = pathlib.Path(r"E:\RiderProjects\Arc-ISA-Research\tools\genrun\genrun.exe")
-ARC_ISA_CANARY_BIN = pathlib.Path(
-    r"E:\RiderProjects\Arc-ISA-Research\probes\076-eu-metrics\work\count_loop.bin_dg2.bin"
-)
+AUREX_CANARY_EXE = _env_path("AUREX_CANARY_EXE")
+ARC_ISA_GENRUN = _env_path("AUREX_GENRUN")
+ARC_ISA_CANARY_BIN = _env_path("AUREX_CANARY_BIN")
 
 DEFAULT_RUN_TIMEOUT = 600.0
 DEFAULT_WAIT_TIMEOUT = 1800.0
@@ -136,15 +155,66 @@ def recent_tdr_events(window_ms=60000):
     return count, text[-400:]
 
 
-def run_gpu_canary(timeout=CANARY_TIMEOUT):
+def _require_windows(operation):
+    if sys.platform != "win32" or msvcrt is None:
+        raise RuntimeError(
+            f"ops/gpu_lease.py {operation} requires Windows (msvcrt/pnputil/taskkill); "
+            f"current platform is '{sys.platform}'. Only --help and --status are supported on non-Windows hosts."
+        )
+
+
+def resolve_setvars(override=None):
+    if override:
+        return str(override)
+    if os.environ.get("AUREX_SETVARS"):
+        return os.environ["AUREX_SETVARS"]
+    if os.environ.get("ONEAPI_ROOT"):
+        return str(pathlib.Path(os.environ["ONEAPI_ROOT"]) / "setvars.bat")
+    return str(SETVARS)
+
+
+def resolve_genrun_canary(genrun=None, canary_bin=None):
+    ext_genrun = pathlib.Path(genrun) if genrun else (_env_path("AUREX_GENRUN") or ARC_ISA_GENRUN)
+    ext_canary = pathlib.Path(canary_bin) if canary_bin else (_env_path("AUREX_CANARY_BIN") or ARC_ISA_CANARY_BIN)
+    if ext_genrun is not None and ext_canary is not None and ext_genrun.exists() and ext_canary.exists():
+        return ext_genrun, ext_canary
+    if GENRUN.exists() and CANARY_BIN.exists():
+        return GENRUN, CANARY_BIN
+    return None, None
+
+
+def resolve_aurex_canary_exe(override=None):
+    if override:
+        p = pathlib.Path(override)
+        return p if p.exists() else None
+    env_exe = _env_path("AUREX_CANARY_EXE")
+    if env_exe is not None:
+        return env_exe if env_exe.exists() else None
+    if AUREX_CANARY_EXE is not None:
+        p = pathlib.Path(AUREX_CANARY_EXE)
+        return p if p.exists() else None
+    for candidate in (
+        REPO / "build" / "test_aurex_mvp.exe",
+        REPO / "build-aot" / "test_aurex_mvp.exe",
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _write_batch_wrapper(bat_path, commands):
+    """Write a UTF-8 batch wrapper with CP 65001 enabled so non-ASCII paths work safely."""
+    content = "\r\n".join(["@echo off", "chcp 65001 >nul", *commands]) + "\r\n"
+    bat_path.write_text(content, encoding="utf-8")
+    return bat_path
+
+
+def run_gpu_canary(timeout=CANARY_TIMEOUT, setvars=None, genrun=None, canary_bin=None, aurex_canary_exe=None):
     """Execute a sub-second compute dispatch on the A770 to verify the driver and command queue."""
     t0 = time.perf_counter()
-    genrun_exe = GENRUN if (GENRUN.exists() and CANARY_BIN.exists()) else (
-        ARC_ISA_GENRUN if (ARC_ISA_GENRUN.exists() and ARC_ISA_CANARY_BIN.exists()) else None
-    )
-    canary_bin = CANARY_BIN if (GENRUN.exists() and CANARY_BIN.exists()) else ARC_ISA_CANARY_BIN
-    if genrun_exe is not None:
-        cmd = [str(genrun_exe), str(canary_bin), "k_ops32",
+    genrun_exe, resolved_canary_bin = resolve_genrun_canary(genrun=genrun, canary_bin=canary_bin)
+    if genrun_exe is not None and resolved_canary_bin is not None:
+        cmd = [str(genrun_exe), str(resolved_canary_bin), "k_ops32",
                "--n", "64", "--local", "64", "--repeat", "1", "--expect", "none"]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
@@ -156,15 +226,20 @@ def run_gpu_canary(timeout=CANARY_TIMEOUT):
         except subprocess.TimeoutExpired:
             sweep_orphan_gpu_processes(["genrun.exe"])
             return False, round((time.perf_counter() - t0) * 1000.0, 2), "canary timeout (genrun)"
-    if AUREX_CANARY_EXE.exists():
+    canary_exe = resolve_aurex_canary_exe(override=aurex_canary_exe)
+    if canary_exe is not None:
         bat_dir = pathlib.Path(tempfile.mkdtemp(prefix="gpucanary-"))
         bat = bat_dir / "canary.bat"
-        bat.write_text(
-            f'@echo off\r\ncall "{SETVARS}" >nul 2>&1\r\n"{AUREX_CANARY_EXE}"\r\n',
-            encoding="ascii",
+        resolved_setvars = resolve_setvars(override=setvars)
+        _write_batch_wrapper(
+            bat,
+            [
+                f'call "{resolved_setvars}" >nul 2>&1',
+                f'"{canary_exe}"',
+            ],
         )
         p = subprocess.Popen([str(bat)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, errors="replace")
+                             text=True, encoding="utf-8", errors="replace")
         try:
             out, err = p.communicate(timeout=timeout)
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -180,7 +255,12 @@ def run_gpu_canary(timeout=CANARY_TIMEOUT):
                 bat_dir.rmdir()
             except OSError:
                 pass
-    return True, 0.0, "no canary binary present on disk (skipped)"
+    return (
+        False,
+        0.0,
+        "no canary binary found on disk (searched AUREX_GENRUN/AUREX_CANARY_BIN, "
+        "AUREX_CANARY_EXE, build/test_aurex_mvp.exe, build-aot/test_aurex_mvp.exe)",
+    )
 
 
 def check_health():
@@ -279,7 +359,8 @@ def recover_gpu(owner="", cmd="", failed_pid=None, extra_kill_names=()):
 
 
 @contextlib.contextmanager
-def _file_mutex(wait_timeout=DEFAULT_WAIT_TIMEOUT):
+def _file_mutex(wait_timeout=DEFAULT_WAIT_TIMEOUT, allow_open_breaker=False):
+    _require_windows("file mutex locking")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     fh = LOCK_FILE.open("a+b")
     fh.seek(0, os.SEEK_END)
@@ -293,7 +374,7 @@ def _file_mutex(wait_timeout=DEFAULT_WAIT_TIMEOUT):
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
             break
         except OSError:
-            if BREAKER_FILE.exists():
+            if not allow_open_breaker and BREAKER_FILE.exists():
                 fh.close()
                 raise RuntimeError(f"GPU circuit breaker is OPEN: see {BREAKER_FILE}")
             if STATE_FILE.exists():
@@ -385,9 +466,16 @@ def lease(owner="anonymous", cmd_label="", run_timeout=DEFAULT_RUN_TIMEOUT,
             })
 
 
+def reset_and_recover(owner="cli", wait_timeout=DEFAULT_WAIT_TIMEOUT):
+    """Acquire _file_mutex before clearing BREAKER_FILE and running recovery."""
+    with _file_mutex(wait_timeout=wait_timeout, allow_open_breaker=True):
+        BREAKER_FILE.unlink(missing_ok=True)
+        return recover_gpu(owner=owner, cmd="manual-reset")
+
+
 def run_leased_command(cmd_args, owner="cli", run_timeout=DEFAULT_RUN_TIMEOUT,
                        wait_timeout=DEFAULT_WAIT_TIMEOUT, cooldown=DEFAULT_COOLDOWN,
-                       use_oneapi=False):
+                       use_oneapi=False, setvars=None):
     """Run an external command under an exclusive GPU lease with watchdog and hang recovery."""
     cmd_label = " ".join(str(x) for x in cmd_args)
     exe_leaf = pathlib.Path(cmd_args[0]).name if cmd_args else ""
@@ -404,8 +492,14 @@ def run_leased_command(cmd_args, owner="cli", run_timeout=DEFAULT_RUN_TIMEOUT,
                 bat = bat_dir / "run_leased.bat"
                 quoted = " ".join(f'"{a}"' if (" " in str(a) and not str(a).startswith('"')) else str(a)
                                   for a in cmd_args)
-                bat.write_text(f'@echo off\r\ncall "{SETVARS}" >nul 2>&1\r\n{quoted}\r\n',
-                               encoding="ascii")
+                resolved_setvars = resolve_setvars(override=setvars)
+                _write_batch_wrapper(
+                    bat,
+                    [
+                        f'call "{resolved_setvars}" >nul 2>&1',
+                        quoted,
+                    ],
+                )
                 spawn_args = [str(bat)]
             else:
                 spawn_args = [str(x) for x in cmd_args]
@@ -450,7 +544,8 @@ def run_leased_command(cmd_args, owner="cli", run_timeout=DEFAULT_RUN_TIMEOUT,
         return EXIT_BREAKER_OPEN
 
 
-def main():
+def main(argv=None):
+    global SETVARS, ARC_ISA_GENRUN, ARC_ISA_CANARY_BIN, AUREX_CANARY_EXE
     ap = argparse.ArgumentParser(description="FIFO GPU lease broker with hang detection & recovery")
     ap.add_argument("--owner", default="cli", help="task or probe name requesting the GPU")
     ap.add_argument("--timeout", type=float, default=DEFAULT_RUN_TIMEOUT,
@@ -461,6 +556,14 @@ def main():
                     help="cooldown seconds after releasing the GPU")
     ap.add_argument("--oneapi", action="store_true",
                     help="source oneAPI setvars.bat before launching the command")
+    ap.add_argument("--setvars", default=None,
+                    help="path to Intel oneAPI setvars.bat (overrides AUREX_SETVARS / ONEAPI_ROOT)")
+    ap.add_argument("--genrun", default=None,
+                    help="path to genrun.exe canary runner (overrides AUREX_GENRUN)")
+    ap.add_argument("--canary-bin", default=None,
+                    help="path to genrun canary binary (overrides AUREX_CANARY_BIN)")
+    ap.add_argument("--canary-exe", default=None,
+                    help="path to Aurex canary executable (overrides AUREX_CANARY_EXE)")
     ap.add_argument("--health", action="store_true",
                     help="run PnP + TDR + live GPU canary check and print JSON")
     ap.add_argument("--status", action="store_true",
@@ -471,18 +574,16 @@ def main():
                     help="clear circuit breaker and stale lease state after verifying GPU health")
     ap.add_argument("cmd", nargs=argparse.REMAINDER,
                     help="command to run under GPU lease (prefix with `--`)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    if args.health:
-        h = check_health()
-        print(json.dumps(h, ensure_ascii=False, indent=1))
-        return 0 if h["healthy"] else 1
-
-    if args.recover or args.reset:
-        BREAKER_FILE.unlink(missing_ok=True)
-        rec = recover_gpu(owner=args.owner, cmd="manual-reset")
-        print(json.dumps(rec, ensure_ascii=False, indent=1))
-        return 0 if rec["recovered"] else EXIT_BREAKER_OPEN
+    if args.setvars:
+        SETVARS = args.setvars
+    if args.genrun:
+        ARC_ISA_GENRUN = pathlib.Path(args.genrun)
+    if args.canary_bin:
+        ARC_ISA_CANARY_BIN = pathlib.Path(args.canary_bin)
+    if args.canary_exe:
+        AUREX_CANARY_EXE = pathlib.Path(args.canary_exe)
 
     if args.status:
         state = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {"status": "idle"}
@@ -495,11 +596,36 @@ def main():
                          ensure_ascii=False, indent=1))
         return 0
 
+    if args.health:
+        try:
+            _require_windows("--health")
+        except RuntimeError as exc:
+            sys.stderr.write(f"[gpu_lease] ERROR: {exc}\n")
+            return 2
+        h = check_health()
+        print(json.dumps(h, ensure_ascii=False, indent=1))
+        return 0 if h["healthy"] else 1
+
+    if args.recover or args.reset:
+        try:
+            _require_windows("--recover/--reset")
+        except RuntimeError as exc:
+            sys.stderr.write(f"[gpu_lease] ERROR: {exc}\n")
+            return 2
+        rec = reset_and_recover(owner=args.owner, wait_timeout=args.wait_timeout)
+        print(json.dumps(rec, ensure_ascii=False, indent=1))
+        return 0 if rec["recovered"] else EXIT_BREAKER_OPEN
+
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
         ap.error("pass `-- <command>` or one of --health / --status / --recover / --reset")
+    try:
+        _require_windows("live GPU lease execution")
+    except RuntimeError as exc:
+        sys.stderr.write(f"[gpu_lease] ERROR: {exc}\n")
+        return 2
     return run_leased_command(
         cmd,
         owner=args.owner,
@@ -507,6 +633,7 @@ def main():
         wait_timeout=args.wait_timeout,
         cooldown=args.cooldown,
         use_oneapi=args.oneapi,
+        setvars=args.setvars,
     )
 
 
