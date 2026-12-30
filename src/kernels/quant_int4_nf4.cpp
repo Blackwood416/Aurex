@@ -92,7 +92,11 @@ struct Gemv4BitKernel {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) acc[r] = 0.0f;
 
-            if ((K & 7) == 0 && (group_size & 7) == 0) {
+            const bool vec_aligned =
+                ((K & 7) == 0) && ((group_size & 7) == 0) &&
+                ((reinterpret_cast<uintptr_t>(w_row) & 3u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(X) & 15u) == 0);
+            if (vec_aligned) {
                 const int nchunks = K / 8;
                 const auto* w32 = reinterpret_cast<const uint32_t*>(w_row);
                 for (int c = lane; c < nchunks; c += 16) {
@@ -204,7 +208,11 @@ struct GemvNf4CustomMapKernel {
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) acc[r] = 0.0f;
 
-            if ((K & 7) == 0 && (group_size & 7) == 0) {
+            const bool vec_aligned =
+                ((K & 7) == 0) && ((group_size & 7) == 0) &&
+                ((reinterpret_cast<uintptr_t>(w_row) & 3u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(X) & 15u) == 0);
+            if (vec_aligned) {
                 const int nchunks = K / 8;
                 const auto* w32 = reinterpret_cast<const uint32_t*>(w_row);
                 for (int c = lane; c < nchunks; c += 16) {
@@ -302,9 +310,9 @@ struct GemvNf4GateUpSwiGLUKernel {
         const int row = static_cast<int>(it.get_group(0)) * 16 + sg_id;
 
         const int half_k = K / 2;
-        const int num_groups = K / group_size;
+        const int num_groups = (K + group_size - 1) / group_size;
         const int packed_bytes_per_block = group_size / 2;
-        const bool bs64 = (packed_bytes_per_block == 32);
+        const bool bs64 = (group_size == 64);
 
         float gate_acc[ReuseRows];
         float up_acc[ReuseRows];
@@ -319,66 +327,73 @@ struct GemvNf4GateUpSwiGLUKernel {
             const float* gate_scales = scales + static_cast<size_t>(row) * num_groups;
             const float* up_scales = scales + static_cast<size_t>(ff_dim + row) * num_groups;
 
-            constexpr int stride = 16 * 4;
-            int byte_offset = lane * 4;
-            for (; byte_offset + 3 < half_k; byte_offset += stride) {
-                if (byte_offset + stride + 3 < half_k) {
-                    sycl::ext::oneapi::experimental::prefetch(gate_packed + byte_offset + stride);
-                    sycl::ext::oneapi::experimental::prefetch(up_packed + byte_offset + stride);
-                }
-                const uint32_t g4 = *reinterpret_cast<const uint32_t*>(gate_packed + byte_offset);
-                const uint32_t u4 = *reinterpret_cast<const uint32_t*>(up_packed + byte_offset);
-                const int blk_off = bs64 ? (byte_offset >> 5) : (byte_offset / packed_bytes_per_block);
-                const float ga = gate_scales[blk_off];
-                const float ua = up_scales[blk_off];
-                sycl::vec<bf16, 8> xv[ReuseRows];
-#pragma unroll
-                for (int r = 0; r < ReuseRows; ++r) {
-                    xv[r] = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
-                        X + static_cast<size_t>(r) * K + byte_offset * 2);
-                }
-#pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const uint8_t gb = static_cast<uint8_t>(g4 >> (k * 8));
-                    const uint8_t ub = static_cast<uint8_t>(u4 >> (k * 8));
-                    const float gw_hi = lut[gb >> 4] * ga;
-                    const float uw_hi = lut[ub >> 4] * ua;
-#pragma unroll
-                    for (int r = 0; r < ReuseRows; ++r) {
-                        const float x0 = static_cast<float>(xv[r][k * 2]);
-                        gate_acc[r] = sycl::fma(x0, gw_hi, gate_acc[r]);
-                        up_acc[r] = sycl::fma(x0, uw_hi, up_acc[r]);
+            const bool vec_aligned =
+                ((K & 7) == 0) && ((group_size & 7) == 0) &&
+                ((reinterpret_cast<uintptr_t>(gate_packed) & 3u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(up_packed) & 3u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(X) & 15u) == 0);
+
+            if (vec_aligned) {
+                constexpr int stride = 16 * 4;
+                for (int byte_offset = lane * 4; byte_offset + 3 < half_k; byte_offset += stride) {
+                    if (byte_offset + stride + 3 < half_k) {
+                        sycl::ext::oneapi::experimental::prefetch(gate_packed + byte_offset + stride);
+                        sycl::ext::oneapi::experimental::prefetch(up_packed + byte_offset + stride);
                     }
-                    const float gw_lo = lut[gb & 0xFu] * ga;
-                    const float uw_lo = lut[ub & 0xFu] * ua;
+                    const uint32_t g4 = *reinterpret_cast<const uint32_t*>(gate_packed + byte_offset);
+                    const uint32_t u4 = *reinterpret_cast<const uint32_t*>(up_packed + byte_offset);
+                    const int blk_off = bs64 ? (byte_offset >> 5) : (byte_offset / packed_bytes_per_block);
+                    const float ga = gate_scales[blk_off];
+                    const float ua = up_scales[blk_off];
+                    sycl::vec<bf16, 8> xv[ReuseRows];
 #pragma unroll
                     for (int r = 0; r < ReuseRows; ++r) {
-                        const float x1 = static_cast<float>(xv[r][k * 2 + 1]);
+                        xv[r] = *reinterpret_cast<const sycl::vec<bf16, 8>*>(
+                            X + static_cast<size_t>(r) * K + byte_offset * 2);
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint8_t gb = static_cast<uint8_t>(g4 >> (k * 8));
+                        const uint8_t ub = static_cast<uint8_t>(u4 >> (k * 8));
+                        const float gw_hi = lut[gb >> 4] * ga;
+                        const float uw_hi = lut[ub >> 4] * ua;
+#pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const float x0 = static_cast<float>(xv[r][k * 2]);
+                            gate_acc[r] = sycl::fma(x0, gw_hi, gate_acc[r]);
+                            up_acc[r] = sycl::fma(x0, uw_hi, up_acc[r]);
+                        }
+                        const float gw_lo = lut[gb & 0xFu] * ga;
+                        const float uw_lo = lut[ub & 0xFu] * ua;
+#pragma unroll
+                        for (int r = 0; r < ReuseRows; ++r) {
+                            const float x1 = static_cast<float>(xv[r][k * 2 + 1]);
+                            gate_acc[r] = sycl::fma(x1, gw_lo, gate_acc[r]);
+                            up_acc[r] = sycl::fma(x1, uw_lo, up_acc[r]);
+                        }
+                    }
+                }
+            } else {
+                for (int byte_offset = lane; byte_offset < half_k; byte_offset += 16) {
+                    const uint8_t gb = gate_packed[byte_offset];
+                    const uint8_t ub = up_packed[byte_offset];
+                    const int ii = byte_offset * 2;
+                    const int blk0 = ii / group_size;
+                    const int blk1 = (ii + 1) / group_size;
+                    const float gw_hi = lut[gb >> 4] * gate_scales[blk0];
+                    const float gw_lo = lut[gb & 0xFu] * gate_scales[blk1];
+                    const float uw_hi = lut[ub >> 4] * up_scales[blk0];
+                    const float uw_lo = lut[ub & 0xFu] * up_scales[blk1];
+#pragma unroll
+                    for (int r = 0; r < ReuseRows; ++r) {
+                        const bf16* xr = X + static_cast<size_t>(r) * K;
+                        const float x0 = static_cast<float>(xr[ii]);
+                        const float x1 = static_cast<float>(xr[ii + 1]);
+                        gate_acc[r] = sycl::fma(x0, gw_hi, gate_acc[r]);
                         gate_acc[r] = sycl::fma(x1, gw_lo, gate_acc[r]);
+                        up_acc[r] = sycl::fma(x0, uw_hi, up_acc[r]);
                         up_acc[r] = sycl::fma(x1, uw_lo, up_acc[r]);
                     }
-                }
-            }
-            for (; byte_offset < half_k; byte_offset += 16) {
-                const uint8_t gb = gate_packed[byte_offset];
-                const uint8_t ub = up_packed[byte_offset];
-                const int blk_off = byte_offset / packed_bytes_per_block;
-                const float ga = gate_scales[blk_off];
-                const float ua = up_scales[blk_off];
-                const int ii = byte_offset * 2;
-                const float gw_hi = lut[gb >> 4] * ga;
-                const float gw_lo = lut[gb & 0xFu] * ga;
-                const float uw_hi = lut[ub >> 4] * ua;
-                const float uw_lo = lut[ub & 0xFu] * ua;
-#pragma unroll
-                for (int r = 0; r < ReuseRows; ++r) {
-                    const bf16* xr = X + static_cast<size_t>(r) * K;
-                    const float x0 = static_cast<float>(xr[ii]);
-                    const float x1 = static_cast<float>(xr[ii + 1]);
-                    gate_acc[r] = sycl::fma(x0, gw_hi, gate_acc[r]);
-                    gate_acc[r] = sycl::fma(x1, gw_lo, gate_acc[r]);
-                    up_acc[r] = sycl::fma(x0, uw_hi, up_acc[r]);
-                    up_acc[r] = sycl::fma(x1, uw_lo, up_acc[r]);
                 }
             }
         }
@@ -455,7 +470,7 @@ struct Gemm4BitEsimdDpaswKernel {
             if (tid == 0) {
                 esimd_simd<float, 16> lut;
                 if constexpr (CustomMap) {
-                    lut = esimd::block_load<float, 16>(qmap);
+                    lut = esimd::block_load<float, 16>(qmap, esimd::properties{esimd::alignment<4>});
                 } else {
                     lut = esimd_simd<float, 16>({
                         -1.0f, -0.6961928009986877f, -0.5250730514526367f, -0.39491748809814453f,
@@ -477,9 +492,9 @@ struct Gemm4BitEsimdDpaswKernel {
         //   - 4 output cols x 16 K elements of W_packed (kstep = tid >> 4, col_grp = tid & 15)
         //     -> writes 16-byte OWord-aligned slm_block_store<uint32_t, 4> directly into B SLM!
         const int a_load_off = tid_m * 256 + (tid & 1) * 128;
-        const bool a_aligned16 = ((K & 7) == 0);
-        const bool c_aligned16 = ((N & 7) == 0);
-        const bool w_aligned4 = ((half_k & 3) == 0);
+        const bool a_aligned16 = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0);
+        const bool c_aligned16 = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(C) & 15u) == 0);
+        const bool w_aligned4 = ((half_k & 3) == 0) && ((reinterpret_cast<uintptr_t>(W_packed) & 3u) == 0);
         const int b_kstep = tid >> 4;     // 0 or 1
         const int col_grp = tid & 15;     // 0..15 (4 cols each -> 64 cols)
         const int b_ntile = col_grp >> 1; // 0..7
@@ -933,7 +948,11 @@ std::string append_gemm_4bit_nomap_impl(Context& ctx, ze_command_list_handle_t c
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(W_packed.shape[0]);
 
-    if ((M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64) {
+    const bool fast_ptr_aligned =
+        ((reinterpret_cast<uintptr_t>(ap) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(wp) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(cp) & 15u) == 0);
+    if (fast_ptr_aligned && (M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64) {
         const int grid_m = M / kQFBM;
         const int grid_n = N / kQFBN;
         const std::string key =
@@ -1980,20 +1999,90 @@ void quantize_int4_sym_host(const float* w_nk, int N, int K, int group_size,
     }
 }
 
+// --- Shared Host Validation Helpers (Eager + L0) ---
+
+namespace {
+
+inline void validate_4bit_weights(const TensorView& W_packed, const TensorView& scales,
+                                  int group_size, const TensorView* quant_map,
+                                  bool allow_bf16_scales, bool require_even_rows,
+                                  const char* op_name, int& N_out, int& K_out) {
+    if (!W_packed.valid() || !scales.valid() || W_packed.ndim != 2 || scales.ndim != 2) {
+        throw AurexException(std::string(op_name) + " requires valid 2D W_packed and scales");
+    }
+    if (W_packed.dtype != DType::U8) {
+        throw AurexException(std::string(op_name) + " requires U8 W_packed");
+    }
+    if (scales.dtype != DType::F32 && !(allow_bf16_scales && scales.dtype == DType::BF16)) {
+        throw AurexException(std::string(op_name) + (allow_bf16_scales ? " requires F32/BF16 absmax" : " requires F32 scales"));
+    }
+    if (group_size <= 0) {
+        throw AurexException(std::string(op_name) + " requires group_size > 0");
+    }
+    const int64_t N64 = W_packed.shape[0];
+    const int64_t half_k64 = W_packed.shape[1];
+    if (N64 <= 0 || half_k64 <= 0) {
+        throw AurexException(std::string(op_name) + " requires positive W_packed dimensions");
+    }
+    if (require_even_rows && ((N64 & 1) != 0)) {
+        throw AurexException(std::string(op_name) + " requires even W_packed rows (2 * ff_dim)");
+    }
+    const int64_t K64 = half_k64 * 2;
+    const int64_t num_groups = (K64 + group_size - 1) / group_size;
+    if (scales.shape[0] != N64 || scales.shape[1] != num_groups) {
+        throw AurexException(std::string(op_name) + " scales/absmax shape must be [N, ceil(K / group_size)]");
+    }
+    if (quant_map && quant_map->valid()) {
+        if (quant_map->dtype != DType::F32 || quant_map->numel() < 16) {
+            throw AurexException(std::string(op_name) + " quant_map must be F32 with at least 16 elements");
+        }
+    }
+    N_out = static_cast<int>(N64);
+    K_out = static_cast<int>(K64);
+}
+
+inline void validate_4bit_gemv_io(const TensorView& x, const TensorView& y,
+                                  int expected_out_cols, int K,
+                                  const char* op_name, int& rows_out) {
+    if (!x.valid() || !y.valid() || x.dtype != DType::BF16 || y.dtype != DType::BF16) {
+        throw AurexException(std::string(op_name) + " requires valid BF16 x and y");
+    }
+    if ((x.ndim != 1 && x.ndim != 2) || (y.ndim != 1 && y.ndim != 2)) {
+        throw AurexException(std::string(op_name) + " requires 1D or 2D x and y");
+    }
+    const int64_t rows64 = (x.ndim == 1) ? 1 : x.shape[0];
+    const int64_t x_k = (x.ndim == 1) ? x.shape[0] : x.shape[1];
+    const int64_t y_rows = (y.ndim == 1) ? 1 : y.shape[0];
+    const int64_t y_cols = (y.ndim == 1) ? y.shape[0] : y.shape[1];
+    if (rows64 <= 0 || x_k != K || y_rows != rows64 || y_cols != expected_out_cols) {
+        throw AurexException(std::string(op_name) + " x/y dimension mismatch");
+    }
+    rows_out = static_cast<int>(rows64);
+}
+
+inline void validate_4bit_gemm_io(const TensorView& A, const TensorView& C,
+                                  int N, int K, const char* op_name, int& M_out) {
+    if (!A.valid() || !C.valid() || A.ndim != 2 || C.ndim != 2 ||
+        A.dtype != DType::BF16 || C.dtype != DType::BF16) {
+        throw AurexException(std::string(op_name) + " requires valid 2D BF16 A and C");
+    }
+    const int64_t M64 = A.shape[0];
+    if (M64 <= 0 || A.shape[1] != K || C.shape[0] != M64 || C.shape[1] != N) {
+        throw AurexException(std::string(op_name) + " dimension mismatch");
+    }
+    M_out = static_cast<int>(M64);
+}
+
+} // namespace
+
 // --- Eager Public APIs ---
 
 void gemv_nf4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& absmax,
                    const TensorView& x, const TensorView& y,
                    int group_size, const TensorView* quant_map) {
-    if (!W_packed.valid() || !absmax.valid() || !x.valid() || !y.valid() ||
-        W_packed.dtype != DType::U8 ||
-        (absmax.dtype != DType::F32 && absmax.dtype != DType::BF16) ||
-        x.dtype != DType::BF16 || y.dtype != DType::BF16) {
-        throw AurexException("gemv_nf4_bf16 requires U8 W_packed, F32/BF16 absmax, BF16 x/y");
-    }
-    const int N = static_cast<int>(W_packed.shape[0]);
-    const int K = static_cast<int>(W_packed.shape[1]) * 2;
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    int N = 0, K = 0, rows = 0;
+    validate_4bit_weights(W_packed, absmax, group_size, quant_map, true, false, "gemv_nf4_bf16", N, K);
+    validate_4bit_gemv_io(x, y, N, K, "gemv_nf4_bf16", rows);
 
     if (esimd_nf4_gemv_eligible(W_packed, absmax, x, group_size, rows)) {
         const uint8_t* wp = W_packed.ptr<uint8_t>();
@@ -2079,15 +2168,10 @@ void gemv_nf4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& a
 void gemv_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, const TensorView& absmax,
                                   const TensorView& x, const TensorView& y,
                                   int group_size, const TensorView* quant_map) {
-    if (!W_packed.valid() || !absmax.valid() || !x.valid() || !y.valid() ||
-        W_packed.dtype != DType::U8 ||
-        (absmax.dtype != DType::F32 && absmax.dtype != DType::BF16) ||
-        x.dtype != DType::BF16 || y.dtype != DType::BF16) {
-        throw AurexException("gemv_nf4_gate_up_swiglu_bf16 requires U8 W_packed, F32/BF16 absmax, BF16 x/y");
-    }
-    const int ff_dim = static_cast<int>(W_packed.shape[0] / 2);
-    const int K = static_cast<int>(W_packed.shape[1]) * 2;
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    int N2 = 0, K = 0, rows = 0;
+    validate_4bit_weights(W_packed, absmax, group_size, quant_map, true, true, "gemv_nf4_gate_up_swiglu_bf16", N2, K);
+    const int ff_dim = N2 / 2;
+    validate_4bit_gemv_io(x, y, ff_dim, K, "gemv_nf4_gate_up_swiglu_bf16", rows);
     const uint8_t* wp = W_packed.ptr<uint8_t>();
     const float* qp = (quant_map && quant_map->valid()) ? quant_map->ptr<float>() : nullptr;
     const bf16* xp = x.ptr<bf16>();
@@ -2137,14 +2221,9 @@ void gemv_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, cons
 
 void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
                     const TensorView& x, const TensorView& y, int group_size) {
-    if (!W_packed.valid() || !scales.valid() || !x.valid() || !y.valid() ||
-        W_packed.dtype != DType::U8 || scales.dtype != DType::F32 ||
-        x.dtype != DType::BF16 || y.dtype != DType::BF16) {
-        throw AurexException("gemv_int4_bf16 requires U8 W_packed, F32 scales, BF16 x/y");
-    }
-    const int N = static_cast<int>(W_packed.shape[0]);
-    const int K = static_cast<int>(W_packed.shape[1]) * 2;
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    int N = 0, K = 0, rows = 0;
+    validate_4bit_weights(W_packed, scales, group_size, nullptr, false, false, "gemv_int4_bf16", N, K);
+    validate_4bit_gemv_io(x, y, N, K, "gemv_int4_bf16", rows);
     constexpr int wg = 256;
     const int wgs = (N + 15) / 16;
     auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg));
@@ -2172,17 +2251,9 @@ void gemm_nf4_bf16(Context& ctx, const TensorView& A,
                    const TensorView& W_packed, const TensorView& absmax,
                    const TensorView& C, int group_size,
                    const TensorView* quant_map) {
-    if (!A.valid() || !W_packed.valid() || !absmax.valid() || !C.valid() ||
-        A.dtype != DType::BF16 || W_packed.dtype != DType::U8 ||
-        (absmax.dtype != DType::F32 && absmax.dtype != DType::BF16) || C.dtype != DType::BF16) {
-        throw AurexException("gemm_nf4_bf16 requires BF16 A/C, U8 W_packed, F32/BF16 absmax");
-    }
-    const int M = static_cast<int>(A.shape[0]);
-    const int K = static_cast<int>(A.shape[1]);
-    const int N = static_cast<int>(W_packed.shape[0]);
-    if ((K & 1) != 0 || W_packed.shape[1] * 2 != K || C.shape[0] != M || C.shape[1] != N) {
-        throw AurexException("gemm_nf4_bf16 dimension mismatch");
-    }
+    int N = 0, K = 0, M = 0;
+    validate_4bit_weights(W_packed, absmax, group_size, quant_map, true, false, "gemm_nf4_bf16", N, K);
+    validate_4bit_gemm_io(A, C, N, K, "gemm_nf4_bf16", M);
     if ((!quant_map || !quant_map->valid()) &&
         detail::try_esimd_nf4_gemm_bf16(ctx, A, W_packed, absmax, C, group_size)) {
         return;
@@ -2194,12 +2265,16 @@ void gemm_nf4_bf16(Context& ctx, const TensorView& A,
     const int grid_n = (N + kQBN - 1) / kQBN;
     auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kQWG),
                                  sycl::range<1>(kQWG));
+    const bool fast_ptr_aligned =
+        ((reinterpret_cast<uintptr_t>(A.data) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(W_packed.data) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(C.data) & 15u) == 0);
     if (quant_map && quant_map->valid()) {
         ctx.sycl_queue().parallel_for(
             ndr, Gemm4BitEsimdDpaswKernel<QuantKind::NF4, true>{
                      A.ptr<bf16>(), W_packed.ptr<uint8_t>(), absmax.ptr<float>(),
                      quant_map->ptr<float>(), C.ptr<bf16>(), M, N, K, group_size});
-    } else if ((M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64) {
+    } else if (fast_ptr_aligned && (M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64) {
         const int fgrid_m = M / kQFBM;
         const int fgrid_n = N / kQFBN;
         ctx.sycl_queue().parallel_for(
@@ -2219,22 +2294,18 @@ void gemm_nf4_bf16(Context& ctx, const TensorView& A,
 void gemm_int4_bf16(Context& ctx, const TensorView& A,
                     const TensorView& W_packed, const TensorView& scales,
                     const TensorView& C, int group_size) {
-    if (!A.valid() || !W_packed.valid() || !scales.valid() || !C.valid() ||
-        A.dtype != DType::BF16 || W_packed.dtype != DType::U8 ||
-        scales.dtype != DType::F32 || C.dtype != DType::BF16) {
-        throw AurexException("gemm_int4_bf16 requires BF16 A/C, U8 W_packed, F32 scales");
-    }
-    const int M = static_cast<int>(A.shape[0]);
-    const int K = static_cast<int>(A.shape[1]);
-    const int N = static_cast<int>(W_packed.shape[0]);
-    if ((K & 1) != 0 || W_packed.shape[1] * 2 != K || C.shape[0] != M || C.shape[1] != N) {
-        throw AurexException("gemm_int4_bf16 dimension mismatch");
-    }
+    int N = 0, K = 0, M = 0;
+    validate_4bit_weights(W_packed, scales, group_size, nullptr, false, false, "gemm_int4_bf16", N, K);
+    validate_4bit_gemm_io(A, C, N, K, "gemm_int4_bf16", M);
     const int grid_m = (M + kQBM - 1) / kQBM;
     const int grid_n = (N + kQBN - 1) / kQBN;
     auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(grid_m * grid_n) * kQWG),
                                  sycl::range<1>(kQWG));
-    if ((M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64) {
+    const bool fast_ptr_aligned =
+        ((reinterpret_cast<uintptr_t>(A.data) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(W_packed.data) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(C.data) & 15u) == 0);
+    if (fast_ptr_aligned && (M % kQFBM == 0) && (N % kQFBN == 0) && (K % kQFBK == 0) && group_size == 64) {
         const int fgrid_m = M / kQFBM;
         const int fgrid_n = N / kQFBN;
         ctx.sycl_queue().parallel_for(
@@ -2287,14 +2358,41 @@ static std::string append_gemv_nf4_cmap_impl(Context& ctx, ze_command_list_handl
     return key;
 }
 
+template <int ReuseRows>
+static std::string append_gemv_nf4_gate_up_fallback_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const uint8_t* wp, const float* sp, const float* qp,
+    const bf16* xp, bf16* yp, int ff_dim, int K, int group_size) {
+    const std::string key = "gemv_nf4_gate_up_swiglu_r" + std::to_string(ReuseRows);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<GemvNf4GateUpSwiGLUKernel<ReuseRows>>(ctx, key, 8)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4_gu arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4_gu arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4_gu arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4_gu arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4_gu arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(ff_dim), &ff_dim), "nf4_gu arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4_gu arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4_gu arg7");
+    const uint32_t wgs = static_cast<uint32_t>((ff_dim + 15) / 16);
+    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4_gu)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(nf4_gu)");
+    return key;
+}
+
 std::string append_gemv_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                     const TensorView& W_packed, const TensorView& absmax,
                                     const TensorView& x, const TensorView& y,
                                     int group_size, const TensorView* quant_map) {
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    if (!cmd_list) throw AurexException("append_gemv_nf4_bf16_l0: null cmd_list");
+    int N = 0, K = 0, rows = 0;
+    validate_4bit_weights(W_packed, absmax, group_size, quant_map, true, false, "append_gemv_nf4_bf16_l0", N, K);
+    validate_4bit_gemv_io(x, y, N, K, "append_gemv_nf4_bf16_l0", rows);
     if (esimd_nf4_gemv_eligible(W_packed, absmax, x, group_size, rows)) {
-        const int N = static_cast<int>(W_packed.shape[0]);
-        const int K = static_cast<int>(W_packed.shape[1]) * 2;
         const uint8_t* wp = W_packed.ptr<uint8_t>();
         const void* sp = absmax.data;
         const float* qp = (quant_map && quant_map->valid()) ? quant_map->ptr<float>() : nullptr;
@@ -2332,9 +2430,11 @@ std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
                                                    const TensorView& W_packed, const TensorView& absmax,
                                                    const TensorView& x, const TensorView& y,
                                                    int group_size, const TensorView* quant_map) {
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
-    const int ff_dim = static_cast<int>(W_packed.shape[0] / 2);
-    const int K = static_cast<int>(W_packed.shape[1]) * 2;
+    if (!cmd_list) throw AurexException("append_gemv_nf4_gate_up_swiglu_bf16_l0: null cmd_list");
+    int N2 = 0, K = 0, rows = 0;
+    validate_4bit_weights(W_packed, absmax, group_size, quant_map, true, true, "append_gemv_nf4_gate_up_swiglu_bf16_l0", N2, K);
+    const int ff_dim = N2 / 2;
+    validate_4bit_gemv_io(x, y, ff_dim, K, "append_gemv_nf4_gate_up_swiglu_bf16_l0", rows);
     const uint8_t* wp = W_packed.ptr<uint8_t>();
     const float* qp = (quant_map && quant_map->valid()) ? quant_map->ptr<float>() : nullptr;
     const bf16* xp = x.ptr<bf16>();
@@ -2355,31 +2455,29 @@ std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
         throw AurexException("append_gemv_nf4_gate_up_swiglu_bf16_l0 with BF16 absmax requires group_size==64, K%256==0, rows in 1..4, aligned buffers");
     }
     const float* sp = absmax.ptr<float>();
-    ze_kernel_handle_t zk =
-        ctx.kernel_registry()
-            .get_or_load<GemvNf4GateUpSwiGLUKernel<1>>(ctx, "gemv_nf4_gate_up_swiglu_r1", 8)
-            .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4_gu arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4_gu arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4_gu arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4_gu arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4_gu arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(ff_dim), &ff_dim), "nf4_gu arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4_gu arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4_gu arg7");
-    const uint32_t wgs = static_cast<uint32_t>((ff_dim + 15) / 16);
-    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4_gu)");
-    ze_group_count_t d{wgs, 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(nf4_gu)");
-    return "gemv_nf4_gate_up_swiglu";
+    if (rows == 1) return append_gemv_nf4_gate_up_fallback_l0<1>(ctx, cmd_list, wp, sp, qp, xp, yp, ff_dim, K, group_size);
+    if (rows == 2) return append_gemv_nf4_gate_up_fallback_l0<2>(ctx, cmd_list, wp, sp, qp, xp, yp, ff_dim, K, group_size);
+    if (rows == 3) return append_gemv_nf4_gate_up_fallback_l0<3>(ctx, cmd_list, wp, sp, qp, xp, yp, ff_dim, K, group_size);
+    if (rows == 4) return append_gemv_nf4_gate_up_fallback_l0<4>(ctx, cmd_list, wp, sp, qp, xp, yp, ff_dim, K, group_size);
+    std::string label;
+    for (int r = 0; r < rows; ++r) {
+        label = append_gemv_nf4_gate_up_fallback_l0<1>(
+            ctx, cmd_list, wp, sp, qp,
+            xp + static_cast<size_t>(r) * K,
+            yp + static_cast<size_t>(r) * ff_dim,
+            ff_dim, K, group_size);
+    }
+    return label;
 }
 
 std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& W_packed, const TensorView& scales,
                                      const TensorView& x, const TensorView& y,
                                      int group_size) {
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    if (!cmd_list) throw AurexException("append_gemv_int4_bf16_l0: null cmd_list");
+    int N = 0, K = 0, rows = 0;
+    validate_4bit_weights(W_packed, scales, group_size, nullptr, false, false, "append_gemv_int4_bf16_l0", N, K);
+    validate_4bit_gemv_io(x, y, N, K, "append_gemv_int4_bf16_l0", rows);
     if (rows == 1) return append_gemv_4bit_impl<QuantKind::INT4Sym, 1>(ctx, cmd_list, W_packed, scales, x, y, group_size, 1);
     if (rows == 2) return append_gemv_4bit_impl<QuantKind::INT4Sym, 2>(ctx, cmd_list, W_packed, scales, x, y, group_size, 2);
     if (rows == 4) return append_gemv_4bit_impl<QuantKind::INT4Sym, 4>(ctx, cmd_list, W_packed, scales, x, y, group_size, 4);
@@ -2390,6 +2488,10 @@ std::string append_gemm_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_l
                                     const TensorView& A, const TensorView& W_packed,
                                     const TensorView& absmax, const TensorView& C,
                                     int group_size, const TensorView* quant_map) {
+    if (!cmd_list) throw AurexException("append_gemm_nf4_bf16_l0: null cmd_list");
+    int N = 0, K = 0, M = 0;
+    validate_4bit_weights(W_packed, absmax, group_size, quant_map, true, false, "append_gemm_nf4_bf16_l0", N, K);
+    validate_4bit_gemm_io(A, C, N, K, "append_gemm_nf4_bf16_l0", M);
     if (!quant_map || !quant_map->valid()) {
         std::string label;
         if (detail::try_append_esimd_nf4_gemm_bf16_l0(ctx, cmd_list, A, W_packed, absmax, C, group_size, label)) {
@@ -2409,6 +2511,10 @@ std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
                                      const TensorView& A, const TensorView& W_packed,
                                      const TensorView& scales, const TensorView& C,
                                      int group_size) {
+    if (!cmd_list) throw AurexException("append_gemm_int4_bf16_l0: null cmd_list");
+    int N = 0, K = 0, M = 0;
+    validate_4bit_weights(W_packed, scales, group_size, nullptr, false, false, "append_gemm_int4_bf16_l0", N, K);
+    validate_4bit_gemm_io(A, C, N, K, "append_gemm_int4_bf16_l0", M);
     return append_gemm_4bit_nomap_impl<QuantKind::INT4Sym>(ctx, cmd_list, A, W_packed, scales, C, group_size);
 }
 

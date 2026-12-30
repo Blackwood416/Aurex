@@ -168,7 +168,9 @@ sycl::event moe_mlx4_gate_up_swiglu_bf16(
     int num_experts,
     int hidden,
     int intermediate,
-    const sycl::event* dep_event = nullptr);
+    const sycl::event* dep_event = nullptr,
+    int slot_capacity = 0,
+    int max_tokens = 0);
 
 // Grouped MLX 4-bit MoE Down projection to F32 rank accumulator (explicit slots).
 sycl::event moe_mlx4_down_to_rank_f32(
@@ -183,7 +185,9 @@ sycl::event moe_mlx4_down_to_rank_f32(
     int top_k,
     int intermediate,
     int hidden,
-    const sycl::event* dep_event = nullptr);
+    const sycl::event* dep_event = nullptr,
+    int slot_capacity = 0,
+    int max_tokens = 0);
 
 // Device-routed MLX 4-bit MoE decode (reads router_ids & layer_slot_map directly,
 // skipping non-resident cold experts with zero host round-trip).
@@ -197,7 +201,9 @@ sycl::event moe_mlx4_gate_up_swiglu_routed_bf16(
     int num_tokens,
     int top_k,
     int hidden,
-    int intermediate);
+    int intermediate,
+    int total_experts = 0,
+    int slot_capacity = 0);
 
 sycl::event moe_mlx4_down_to_rank_routed_f32(
     Context& ctx,
@@ -209,7 +215,9 @@ sycl::event moe_mlx4_down_to_rank_routed_f32(
     int num_tokens,
     int top_k,
     int intermediate,
-    int hidden);
+    int hidden,
+    int total_experts = 0,
+    int slot_capacity = 0);
 
 // Online-dequant MLX 4-bit (group_size=64, BF16 scales/biases) Grouped SwiGLU GEMM:
 //   For each expert e in [0, num_experts), rows [offsets[e], offsets[e+1]):
@@ -293,13 +301,15 @@ std::string append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeMlx4SlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const bf16* x, bf16* h,
-    int num_tokens, int top_k, int hidden, int intermediate);
+    int num_tokens, int top_k, int hidden, int intermediate,
+    int total_experts = 0, int slot_capacity = 0);
 
 std::string append_moe_mlx4_down_to_rank_routed_f32_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeMlx4SlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const bf16* h, float* down_acc,
-    int num_tokens, int top_k, int intermediate, int hidden);
+    int num_tokens, int top_k, int intermediate, int hidden,
+    int total_experts = 0, int slot_capacity = 0);
 
 } // namespace detail
 

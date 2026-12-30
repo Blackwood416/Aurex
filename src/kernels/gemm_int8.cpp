@@ -902,14 +902,24 @@ void validate_int8_gemm(const TensorView& A, const TensorView& B, const TensorVi
     if (A.dtype != DType::I8 || C.dtype != DType::I32) {
         throw AurexException("gemm_int8 requires I8 A and I32 C");
     }
+    if (B.layout != BLayout::RowMajor && B.layout != BLayout::Btile192) {
+        throw AurexException("gemm_int8 supports only RowMajor and Btile192 B layouts");
+    }
     if (B.layout == BLayout::RowMajor && B.dtype != DType::I8) {
         throw AurexException("gemm_int8 RowMajor B must be I8");
     }
-    if (A.shape[1] != B.shape[0] || C.shape[0] != A.shape[0] || C.shape[1] != B.shape[1]) {
+    if (A.shape[0] <= 0 || A.shape[1] <= 0 || B.shape[1] <= 0 ||
+        A.shape[1] != B.shape[0] || C.shape[0] != A.shape[0] || C.shape[1] != B.shape[1]) {
         throw AurexException("gemm_int8 dimension mismatch");
     }
-    if (epi == EpilogueKind::SiLU || epi == EpilogueKind::BiasSiLU) {
-        throw AurexException("gemm_int8 does not support float SiLU epilogue on I32 output");
+    switch (epi) {
+        case EpilogueKind::None:
+        case EpilogueKind::Bias:
+        case EpilogueKind::ResidualAdd:
+        case EpilogueKind::BiasResidualAdd:
+            break;
+        default:
+            throw AurexException("gemm_int8 supports only None/Bias/ResidualAdd/BiasResidualAdd epilogues on I32 output");
     }
     const bool needs_bias = (epi == EpilogueKind::Bias || epi == EpilogueKind::BiasResidualAdd);
     const bool needs_res = (epi == EpilogueKind::ResidualAdd ||
@@ -1147,6 +1157,7 @@ std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& C, EpilogueKind epi,
                                 const TensorView* bias,
                                 const TensorView* residual) {
+    if (!cmd_list) throw AurexException("append_gemm_int8_l0: null cmd_list");
     validate_int8_gemm(A, B, C, epi, bias, residual);
     const int64_t M = A.shape[0];
     const int64_t K = A.shape[1];

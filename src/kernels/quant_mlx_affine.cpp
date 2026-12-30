@@ -128,6 +128,9 @@ inline void validate_mlx_params_fmt(const TensorView& W_packed,
     }
     const int K = resolve_mlx_k(W_packed, bits);
     const int N = static_cast<int>(W_packed.shape[0]);
+    if (N <= 0 || K <= 0) {
+        throw AurexException("MLX affine requires positive N and K");
+    }
     if ((K % group_size) != 0) {
         throw AurexException("MLX affine K must be divisible by group_size");
     }
@@ -5995,10 +5998,18 @@ std::string append_embedding_lookup_mlx_affine_bf16_l0(
     const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
     const TensorView& token_ids, const TensorView& out,
     int bits, int group_size) {
+    if (!cmd_list) throw AurexException("append_embedding_lookup_mlx_affine_bf16_l0: null cmd_list");
     int vocab = 0, K = 0;
     bool param_bf16 = false;
     validate_mlx_params(W_packed, scales, biases, bits, group_size, vocab, K, param_bf16);
+    if (!token_ids.valid() || token_ids.dtype != DType::I32 ||
+        !out.valid() || out.dtype != DType::BF16) {
+        throw AurexException("append_embedding_lookup_mlx_affine_bf16_l0 requires valid I32 token_ids and BF16 out");
+    }
     const int count = static_cast<int>(token_ids.numel());
+    if (count <= 0 || out.numel() != static_cast<int64_t>(count) * K) {
+        throw AurexException("append_embedding_lookup_mlx_affine_bf16_l0 output size mismatch");
+    }
     const auto* wp = static_cast<const uint8_t*>(W_packed.data);
     const void* sp = scales.data;
     const void* bp = biases.data;
@@ -6037,10 +6048,19 @@ std::string append_gemv_mlx_affine_bf16_l0(
     const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
     const TensorView& x, const TensorView& y,
     int bits, int group_size) {
+    if (!cmd_list) throw AurexException("append_gemv_mlx_affine_bf16_l0: null cmd_list");
     int N = 0, K = 0;
     int param_fmt = 0;
     validate_mlx_params_fmt(W_packed, scales, biases, bits, group_size, N, K, param_fmt, true);
+    if (!x.valid() || !y.valid() || x.dtype != DType::BF16 || y.dtype != DType::BF16 ||
+        (x.ndim != 1 && x.ndim != 2)) {
+        throw AurexException("append_gemv_mlx_affine_bf16_l0 requires valid 1D/2D BF16 x and BF16 y");
+    }
     const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    const int x_cols = (x.ndim == 1) ? static_cast<int>(x.shape[0]) : static_cast<int>(x.shape[1]);
+    if (rows <= 0 || x_cols != K || y.numel() != static_cast<int64_t>(rows) * N) {
+        throw AurexException("append_gemv_mlx_affine_bf16_l0 x/y dimension mismatch");
+    }
     const auto* wp = static_cast<const uint8_t*>(W_packed.data);
     const void* sp = scales.data;
     const void* bp = biases.data;
@@ -6141,11 +6161,23 @@ std::string append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(
     const TensorView& W_packed, const TensorView& scales, const TensorView& biases,
     const TensorView& x, const TensorView& y,
     int bits, int group_size) {
+    if (!cmd_list) throw AurexException("append_gemv_mlx_affine_gate_up_swiglu_bf16_l0: null cmd_list");
     int N2 = 0, K = 0;
     bool param_bf16 = false;
     validate_mlx_params(W_packed, scales, biases, bits, group_size, N2, K, param_bf16);
+    if ((N2 & 1) != 0) {
+        throw AurexException("append_gemv_mlx_affine_gate_up_swiglu_bf16_l0 requires even W_packed rows");
+    }
     const int ff_dim = N2 / 2;
+    if (!x.valid() || !y.valid() || x.dtype != DType::BF16 || y.dtype != DType::BF16 ||
+        (x.ndim != 1 && x.ndim != 2)) {
+        throw AurexException("append_gemv_mlx_affine_gate_up_swiglu_bf16_l0 requires valid 1D/2D BF16 x and BF16 y");
+    }
     const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    const int x_cols = (x.ndim == 1) ? static_cast<int>(x.shape[0]) : static_cast<int>(x.shape[1]);
+    if (rows <= 0 || x_cols != K || y.numel() != static_cast<int64_t>(rows) * ff_dim) {
+        throw AurexException("append_gemv_mlx_affine_gate_up_swiglu_bf16_l0 x/y dimension mismatch");
+    }
     const auto* wp = static_cast<const uint8_t*>(W_packed.data);
     const void* sp = scales.data;
     const void* bp = biases.data;
@@ -6227,10 +6259,18 @@ std::string append_gemm_mlx_affine_bf16_l0(
     const TensorView& A, const TensorView& W_packed,
     const TensorView& scales, const TensorView& biases,
     const TensorView& C, int bits, int group_size) {
+    if (!cmd_list) throw AurexException("append_gemm_mlx_affine_bf16_l0: null cmd_list");
     int N = 0, K = 0;
     int param_fmt = 0;
     validate_mlx_params_fmt(W_packed, scales, biases, bits, group_size, N, K, param_fmt, true);
+    if (!A.valid() || !C.valid() || A.dtype != DType::BF16 || C.dtype != DType::BF16 ||
+        A.ndim != 2 || C.ndim != 2) {
+        throw AurexException("append_gemm_mlx_affine_bf16_l0 requires 2D BF16 A and C");
+    }
     const int M = static_cast<int>(A.shape[0]);
+    if (M <= 0 || A.shape[1] != K || C.shape[0] != M || C.shape[1] != N) {
+        throw AurexException("append_gemm_mlx_affine_bf16_l0 A/C dimension mismatch");
+    }
     if (M <= 4) {
         return append_gemv_mlx_affine_bf16_l0(ctx, cmd_list, W_packed, scales, biases, A, C, bits, group_size);
     }
@@ -6316,6 +6356,7 @@ std::string append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
     const TensorView& A, const TensorView& W_packed,
     const TensorView& scales, const TensorView& biases,
     const TensorView& C, int bits, int group_size) {
+    if (!cmd_list) throw AurexException("append_gemm_mlx_affine_gate_up_swiglu_bf16_l0: null cmd_list");
     int N2 = 0, K = 0;
     bool param_bf16 = false;
     validate_mlx_params(W_packed, scales, biases, bits, group_size, N2, K, param_bf16);
@@ -6328,7 +6369,7 @@ std::string append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
         throw AurexException("append_gemm_mlx_affine_gate_up_swiglu_bf16_l0 requires 2D BF16 A and C");
     }
     const int M = static_cast<int>(A.shape[0]);
-    if (A.shape[1] != K || C.shape[0] != M || C.shape[1] != ff_dim) {
+    if (M <= 0 || A.shape[1] != K || C.shape[0] != M || C.shape[1] != ff_dim) {
         throw AurexException("append_gemm_mlx_affine_gate_up_swiglu_bf16_l0 A/C dimension mismatch");
     }
     if (M <= 4) {
@@ -6671,11 +6712,12 @@ struct EsimdHcDecodeUpMixMlx4Kernel {
                     auto wu0 = esimd::block_load<uint32_t, 32>(
                         reinterpret_cast<const uint32_t*>(w_row));
                     auto w0_128 = wu0.template bit_cast_view<uint8_t>();
-                    const uint64_t sr0 = *reinterpret_cast<const uint64_t*>(s_up + s_row_off);
-                    const uint64_t br0 = *reinterpret_cast<const uint64_t*>(b_up + s_row_off);
-                    esimd_simd<uint64_t, 1> us0(sr0), ub0(br0);
-                    esimd_simd<float, 4> sc4 = esimd::convert<float>(us0.template bit_cast_view<bf16>().read());
-                    esimd_simd<float, 4> bi4 = esimd::convert<float>(ub0.template bit_cast_view<bf16>().read());
+                    esimd_simd<float, 4> sc4, bi4;
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        sc4[c] = static_cast<float>(s_up[s_row_off + c]);
+                        bi4[c] = static_cast<float>(b_up[s_row_off + c]);
+                    }
 #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         const float sc = sc4[c];
@@ -7056,6 +7098,8 @@ struct EsimdMoeMlx4GateUpSwigluKernel {
     int num_experts;
     int hidden;
     int intermediate;
+    int slot_capacity;
+    int max_tokens;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         const int global_row = static_cast<int>(it.get_global_linear_id());
@@ -7064,9 +7108,12 @@ struct EsimdMoeMlx4GateUpSwigluKernel {
         const int expert_idx = global_row / intermediate;
         const int row = global_row % intermediate;
         const int slot_idx = selected ? selected[expert_idx] : expert_idx;
-        if (slot_idx < 0) return;
+        if (slot_idx < 0 || (slot_capacity > 0 && slot_idx >= slot_capacity)) return;
         const int token = token_ids ? token_ids[expert_idx] : 0;
-        run_mlx4_gate_up_row(slots[slot_idx], x + static_cast<size_t>(token) * hidden,
+        if (token < 0 || (max_tokens > 0 && token >= max_tokens)) return;
+        const MoeMlx4SlotDesc slot = slots[slot_idx];
+        if (!slot.gate_up_weight || !slot.gate_up_scales || !slot.gate_up_biases) return;
+        run_mlx4_gate_up_row(slot, x + static_cast<size_t>(token) * hidden,
                              h + static_cast<size_t>(global_row), row, hidden, intermediate);
     }
 };
@@ -7084,6 +7131,8 @@ struct EsimdMoeMlx4DownToRankF32Kernel {
     int top_k;
     int intermediate;
     int hidden;
+    int slot_capacity;
+    int max_tokens;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         const int row_quads_per_exp = hidden >> 2;
@@ -7092,11 +7141,15 @@ struct EsimdMoeMlx4DownToRankF32Kernel {
         const int expert_idx = global_quad / row_quads_per_exp;
         const int row0 = (global_quad % row_quads_per_exp) << 2;
         const int slot_idx = selected ? selected[expert_idx] : expert_idx;
-        if (slot_idx < 0) return;
+        if (slot_idx < 0 || (slot_capacity > 0 && slot_idx >= slot_capacity)) return;
         const int token = token_ids ? token_ids[expert_idx] : 0;
+        if (token < 0 || (max_tokens > 0 && token >= max_tokens)) return;
         const int rank = ranks ? ranks[expert_idx] : expert_idx;
+        if (rank < 0 || rank >= top_k) return;
+        const MoeMlx4SlotDesc slot = slots[slot_idx];
+        if (!slot.down_weight || !slot.down_scales || !slot.down_biases) return;
         float* dst = down_acc + (static_cast<size_t>(token) * top_k + rank) * hidden + row0;
-        run_mlx4_down_quad(slots[slot_idx], h + static_cast<size_t>(expert_idx) * intermediate,
+        run_mlx4_down_quad(slot, h + static_cast<size_t>(expert_idx) * intermediate,
                            dst, row0, intermediate);
     }
 };
@@ -7113,6 +7166,8 @@ struct EsimdMoeMlx4GateUpSwigluRoutedKernel {
     int top_k;
     int hidden;
     int intermediate;
+    int total_experts;
+    int slot_capacity;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         const int lid = static_cast<int>(it.get_local_linear_id());
@@ -7123,11 +7178,14 @@ struct EsimdMoeMlx4GateUpSwigluRoutedKernel {
         const int expert_idx = aligned_exp ? (wg_row0 / intermediate) : (global_row / intermediate);
         if (expert_idx >= total_slots) return;
         const int exp_id = router_ids[expert_idx];
-        const int slot_idx = (exp_id >= 0) ? layer_slot_map[exp_id] : -1;
-        if (slot_idx < 0) return;
+        if (exp_id < 0 || (total_experts > 0 && exp_id >= total_experts)) return;
+        const int slot_idx = layer_slot_map[exp_id];
+        if (slot_idx < 0 || (slot_capacity > 0 && slot_idx >= slot_capacity)) return;
         const int row = global_row - expert_idx * intermediate;
         const int token = expert_idx / top_k;
-        run_mlx4_gate_up_row(resident_slots[slot_idx], x + static_cast<size_t>(token) * hidden,
+        const MoeMlx4SlotDesc slot = resident_slots[slot_idx];
+        if (!slot.gate_up_weight || !slot.gate_up_scales || !slot.gate_up_biases) return;
+        run_mlx4_gate_up_row(slot, x + static_cast<size_t>(token) * hidden,
                              h + static_cast<size_t>(global_row), row, hidden, intermediate);
     }
 };
@@ -7144,6 +7202,8 @@ struct EsimdMoeMlx4DownToRankRoutedF32Kernel {
     int top_k;
     int intermediate;
     int hidden;
+    int total_experts;
+    int slot_capacity;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         const int row_quads_per_exp = hidden >> 2;
@@ -7155,11 +7215,14 @@ struct EsimdMoeMlx4DownToRankRoutedF32Kernel {
         const int expert_idx = aligned_exp ? (wg_quad0 / row_quads_per_exp) : (global_quad / row_quads_per_exp);
         if (expert_idx >= total_slots) return;
         const int exp_id = router_ids[expert_idx];
-        const int slot_idx = (exp_id >= 0) ? layer_slot_map[exp_id] : -1;
-        if (slot_idx < 0) return;
+        if (exp_id < 0 || (total_experts > 0 && exp_id >= total_experts)) return;
+        const int slot_idx = layer_slot_map[exp_id];
+        if (slot_idx < 0 || (slot_capacity > 0 && slot_idx >= slot_capacity)) return;
         const int row0 = (global_quad - expert_idx * row_quads_per_exp) << 2;
+        const MoeMlx4SlotDesc slot = resident_slots[slot_idx];
+        if (!slot.down_weight || !slot.down_scales || !slot.down_biases) return;
         float* dst = down_acc + static_cast<size_t>(expert_idx) * hidden + row0;
-        run_mlx4_down_quad(resident_slots[slot_idx], h + static_cast<size_t>(expert_idx) * intermediate,
+        run_mlx4_down_quad(slot, h + static_cast<size_t>(expert_idx) * intermediate,
                            dst, row0, intermediate);
     }
 };
@@ -7230,8 +7293,14 @@ void hc_decode_down_inject_mlx4_bf16(
     int groups,
     int rows) {
     if (!N || !w_down_packed || !s_down || !b_down || !act ||
+        (w_inject != nullptr && inj == nullptr) ||
         lowrank <= 0 || group_dim <= 0 || groups <= 0 || ((groups * group_dim) % 256) != 0 ||
-        rows < 1 || rows > 4) {
+        rows < 1 || rows > 4 ||
+        ((reinterpret_cast<uintptr_t>(N) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(w_down_packed) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(s_down) & 7u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(b_down) & 7u) != 0) ||
+        (w_inject != nullptr && ((reinterpret_cast<uintptr_t>(w_inject) & 63u) != 0))) {
         throw AurexException("hc_decode_down_inject_mlx4_bf16: invalid args or alignment");
     }
     const auto* wp = static_cast<const uint8_t*>(w_down_packed);
@@ -7258,9 +7327,16 @@ sycl::event hc_decode_up_mix_mlx4_bf16(
     int group_dim,
     int groups,
     int rows) {
+    const bool up_aligned =
+        ((reinterpret_cast<uintptr_t>(act) & 15u) == 0) &&
+        (lowrank == 256
+             ? (((reinterpret_cast<uintptr_t>(w_up_packed) & 63u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(s_up) & 7u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(b_up) & 7u) == 0))
+             : ((reinterpret_cast<uintptr_t>(w_up_packed) & 15u) == 0));
     if (!act || !w_up_packed || !s_up || !b_up || !N || !x ||
         (lowrank != 256 && lowrank != 320) || groups != 4 || group_dim <= 0 ||
-        rows < 1 || rows > 4) {
+        rows < 1 || rows > 4 || !up_aligned) {
         throw AurexException("hc_decode_up_mix_mlx4_bf16: invalid args or alignment");
     }
     const auto* wp = static_cast<const uint8_t*>(w_up_packed);
@@ -7295,10 +7371,14 @@ sycl::event moe_mlx4_gate_up_swiglu_bf16(
     int num_experts,
     int hidden,
     int intermediate,
-    const sycl::event* dep_event) {
+    const sycl::event* dep_event,
+    int slot_capacity,
+    int max_tokens) {
     if (!slots || !x || !h || num_experts <= 0 || hidden <= 0 || intermediate <= 0 ||
-        (hidden % 256) != 0 || (intermediate % 32) != 0) {
-        throw AurexException("moe_mlx4_gate_up_swiglu_bf16: invalid args");
+        (hidden % 256) != 0 || (intermediate % 32) != 0 ||
+        slot_capacity < 0 || max_tokens < 0 ||
+        ((reinterpret_cast<uintptr_t>(x) & 63u) != 0)) {
+        throw AurexException("moe_mlx4_gate_up_swiglu_bf16: invalid args or alignment");
     }
     const size_t total_rows = static_cast<size_t>(num_experts) * intermediate;
     const size_t wgs = (total_rows + 31) / 32;
@@ -7306,7 +7386,7 @@ sycl::event moe_mlx4_gate_up_swiglu_bf16(
     return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
         if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
         cgh.parallel_for(ndr, EsimdMoeMlx4GateUpSwigluKernel{
-            slots, selected, token_ids, x, h, num_experts, hidden, intermediate});
+            slots, selected, token_ids, x, h, num_experts, hidden, intermediate, slot_capacity, max_tokens});
     });
 }
 
@@ -7322,10 +7402,15 @@ sycl::event moe_mlx4_down_to_rank_f32(
     int top_k,
     int intermediate,
     int hidden,
-    const sycl::event* dep_event) {
+    const sycl::event* dep_event,
+    int slot_capacity,
+    int max_tokens) {
     if (!slots || !h || !down_acc || num_experts <= 0 || top_k <= 0 ||
-        intermediate <= 0 || hidden <= 0 || (intermediate % 128) != 0 || (hidden % 128) != 0) {
-        throw AurexException("moe_mlx4_down_to_rank_f32: invalid args");
+        intermediate <= 0 || hidden <= 0 || (intermediate % 128) != 0 || (hidden % 128) != 0 ||
+        slot_capacity < 0 || max_tokens < 0 ||
+        ((reinterpret_cast<uintptr_t>(h) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(down_acc) & 15u) != 0)) {
+        throw AurexException("moe_mlx4_down_to_rank_f32: invalid args or alignment");
     }
     const size_t total_quads = static_cast<size_t>(num_experts) * (hidden >> 2);
     const size_t wgs = (total_quads + 31) / 32;
@@ -7333,7 +7418,7 @@ sycl::event moe_mlx4_down_to_rank_f32(
     return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
         if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
         cgh.parallel_for(ndr, EsimdMoeMlx4DownToRankF32Kernel{
-            slots, selected, ranks, token_ids, h, down_acc, num_experts, top_k, intermediate, hidden});
+            slots, selected, ranks, token_ids, h, down_acc, num_experts, top_k, intermediate, hidden, slot_capacity, max_tokens});
     });
 }
 
@@ -7347,16 +7432,21 @@ sycl::event moe_mlx4_gate_up_swiglu_routed_bf16(
     int num_tokens,
     int top_k,
     int hidden,
-    int intermediate) {
+    int intermediate,
+    int total_experts,
+    int slot_capacity) {
     if (!resident_slots || !layer_slot_map || !router_ids || !x || !h ||
-        num_tokens <= 0 || top_k <= 0 || (hidden % 256) != 0 || (intermediate % 32) != 0) {
-        throw AurexException("moe_mlx4_gate_up_swiglu_routed_bf16: invalid args");
+        num_tokens <= 0 || top_k <= 0 || hidden <= 0 || intermediate <= 0 ||
+        (hidden % 256) != 0 || (intermediate % 32) != 0 ||
+        total_experts < 0 || slot_capacity < 0 ||
+        ((reinterpret_cast<uintptr_t>(x) & 63u) != 0)) {
+        throw AurexException("moe_mlx4_gate_up_swiglu_routed_bf16: invalid args or alignment");
     }
     const size_t total_rows = static_cast<size_t>(num_tokens) * top_k * intermediate;
     const size_t wgs = (total_rows + 31) / 32;
     auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32));
     return ctx.sycl_queue().parallel_for(ndr, EsimdMoeMlx4GateUpSwigluRoutedKernel{
-        resident_slots, layer_slot_map, router_ids, x, h, num_tokens, top_k, hidden, intermediate});
+        resident_slots, layer_slot_map, router_ids, x, h, num_tokens, top_k, hidden, intermediate, total_experts, slot_capacity});
 }
 
 sycl::event moe_mlx4_down_to_rank_routed_f32(
@@ -7369,16 +7459,22 @@ sycl::event moe_mlx4_down_to_rank_routed_f32(
     int num_tokens,
     int top_k,
     int intermediate,
-    int hidden) {
+    int hidden,
+    int total_experts,
+    int slot_capacity) {
     if (!resident_slots || !layer_slot_map || !router_ids || !h || !down_acc ||
-        num_tokens <= 0 || top_k <= 0 || (intermediate % 128) != 0 || (hidden % 128) != 0) {
-        throw AurexException("moe_mlx4_down_to_rank_routed_f32: invalid args");
+        num_tokens <= 0 || top_k <= 0 || intermediate <= 0 || hidden <= 0 ||
+        (intermediate % 128) != 0 || (hidden % 128) != 0 ||
+        total_experts < 0 || slot_capacity < 0 ||
+        ((reinterpret_cast<uintptr_t>(h) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(down_acc) & 15u) != 0)) {
+        throw AurexException("moe_mlx4_down_to_rank_routed_f32: invalid args or alignment");
     }
     const size_t total_quads = static_cast<size_t>(num_tokens) * top_k * (hidden >> 2);
     const size_t wgs = (total_quads + 31) / 32;
     auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32));
     return ctx.sycl_queue().parallel_for(ndr, EsimdMoeMlx4DownToRankRoutedF32Kernel{
-        resident_slots, layer_slot_map, router_ids, h, down_acc, num_tokens, top_k, intermediate, hidden});
+        resident_slots, layer_slot_map, router_ids, h, down_acc, num_tokens, top_k, intermediate, hidden, total_experts, slot_capacity});
 }
 
 // =========================================================================
@@ -7427,8 +7523,12 @@ SYCL_ESIMD_FUNCTION inline void esimd_grouped_mlx4_xmx_body(
     int e_start = 0;
     int e_end = 0;
     for (int e = 0; e < num_experts; ++e) {
-        const int s = offsets[e];
-        const int t = offsets[e + 1];
+        int s = offsets[e];
+        int t = offsets[e + 1];
+        if (s < 0) s = 0;
+        if (s > total_tokens) s = total_tokens;
+        if (t < s) t = s;
+        if (t > total_tokens) t = total_tokens;
         const int cnt = t - s;
         const int tiles = (cnt > 0) ? ((cnt + kBM - 1) / kBM) : 0;
         if (m_tile_idx < tile_acc + tiles) {
@@ -7450,6 +7550,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_grouped_mlx4_xmx_body(
     const uint32_t* w_base = IsSwiglu ? slot.gate_up_weight : slot.down_weight;
     const bf16* s_base = IsSwiglu ? slot.gate_up_scales : slot.down_scales;
     const bf16* b_base = IsSwiglu ? slot.gate_up_biases : slot.down_biases;
+    if (!w_base || !s_base || !b_base) return;
 
     const int tid_m = tid >> 3;    // 0..3 (each owns 16 rows = 2 M-blocks)
     const int tid_n = tid & 7;     // 0..7
@@ -7732,8 +7833,10 @@ sycl::event grouped_swiglu_gemm_mlx4_bf16(
     int K,
     const sycl::event* dep_event) {
     if (!A || !slots || !offsets || !Out || num_experts <= 0 || total_tokens <= 0 ||
-        I <= 0 || (I & 63) != 0 || K <= 0 || (K & 63) != 0) {
-        throw AurexException("grouped_swiglu_gemm_mlx4_bf16: invalid args");
+        I <= 0 || (I & 63) != 0 || K <= 0 || (K & 63) != 0 ||
+        ((reinterpret_cast<uintptr_t>(A) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(Out) & 15u) != 0)) {
+        throw AurexException("grouped_swiglu_gemm_mlx4_bf16: invalid args or alignment");
     }
     const size_t grid_n = static_cast<size_t>(I / 64);
     const size_t max_m_tiles = static_cast<size_t>(total_tokens / 64) + static_cast<size_t>(num_experts);
@@ -7757,8 +7860,10 @@ sycl::event grouped_gemm_mlx4_down_f32(
     int K,
     const sycl::event* dep_event) {
     if (!A || !slots || !offsets || !Out || num_experts <= 0 || total_tokens <= 0 ||
-        N <= 0 || (N & 127) != 0 || K <= 0 || (K & 63) != 0) {
-        throw AurexException("grouped_gemm_mlx4_down_f32: invalid args");
+        N <= 0 || (N & 127) != 0 || K <= 0 || (K & 63) != 0 ||
+        ((reinterpret_cast<uintptr_t>(A) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(Out) & 63u) != 0)) {
+        throw AurexException("grouped_gemm_mlx4_down_f32: invalid args or alignment");
     }
     const size_t grid_n = static_cast<size_t>(N / 128);
     const size_t max_m_tiles = static_cast<size_t>(total_tokens / 64) + static_cast<size_t>(num_experts);
@@ -7777,10 +7882,16 @@ std::string append_hc_decode_down_inject_mlx4_bf16_l0(
     const bf16* N, const void* w_down_packed, const bf16* s_down, const bf16* b_down,
     const bf16* w_inject, bf16* act, float* inj,
     int lowrank, int group_dim, int groups, int rows) {
-    if (!N || !w_down_packed || !s_down || !b_down || !act ||
+    if (!cmd_list || !N || !w_down_packed || !s_down || !b_down || !act ||
+        (w_inject != nullptr && inj == nullptr) ||
         lowrank <= 0 || group_dim <= 0 || groups <= 0 || ((groups * group_dim) % 256) != 0 ||
-        rows < 1 || rows > 4) {
-        throw AurexException("append_hc_decode_down_inject_mlx4_bf16_l0: invalid args");
+        rows < 1 || rows > 4 ||
+        ((reinterpret_cast<uintptr_t>(N) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(w_down_packed) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(s_down) & 7u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(b_down) & 7u) != 0) ||
+        (w_inject != nullptr && ((reinterpret_cast<uintptr_t>(w_inject) & 63u) != 0))) {
+        throw AurexException("append_hc_decode_down_inject_mlx4_bf16_l0: invalid args or alignment");
     }
     const auto* wp = static_cast<const uint8_t*>(w_down_packed);
     switch (rows) {
@@ -7797,10 +7908,17 @@ std::string append_hc_decode_up_mix_mlx4_bf16_l0(
     const bf16* act, const void* w_up_packed, const bf16* s_up, const bf16* b_up,
     const bf16* N, bf16* x,
     int lowrank, int group_dim, int groups, int rows) {
-    if (!act || !w_up_packed || !s_up || !b_up || !N || !x ||
+    const bool up_aligned =
+        ((reinterpret_cast<uintptr_t>(act) & 15u) == 0) &&
+        (lowrank == 256
+             ? (((reinterpret_cast<uintptr_t>(w_up_packed) & 63u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(s_up) & 7u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(b_up) & 7u) == 0))
+             : ((reinterpret_cast<uintptr_t>(w_up_packed) & 15u) == 0));
+    if (!cmd_list || !act || !w_up_packed || !s_up || !b_up || !N || !x ||
         (lowrank != 256 && lowrank != 320) || groups != 4 || group_dim <= 0 ||
-        rows < 1 || rows > 4) {
-        throw AurexException("append_hc_decode_up_mix_mlx4_bf16_l0: invalid args");
+        rows < 1 || rows > 4 || !up_aligned) {
+        throw AurexException("append_hc_decode_up_mix_mlx4_bf16_l0: invalid args or alignment");
     }
     const auto* wp = static_cast<const uint8_t*>(w_up_packed);
     if (lowrank == 256) {
@@ -7825,14 +7943,18 @@ std::string append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeMlx4SlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const bf16* x, bf16* h,
-    int num_tokens, int top_k, int hidden, int intermediate) {
-    if (!resident_slots || !layer_slot_map || !router_ids || !x || !h ||
-        num_tokens <= 0 || top_k <= 0 || (hidden % 256) != 0 || (intermediate % 32) != 0) {
-        throw AurexException("append_moe_mlx4_gate_up_swiglu_routed_bf16_l0: invalid args");
+    int num_tokens, int top_k, int hidden, int intermediate,
+    int total_experts, int slot_capacity) {
+    if (!cmd_list || !resident_slots || !layer_slot_map || !router_ids || !x || !h ||
+        num_tokens <= 0 || top_k <= 0 || hidden <= 0 || intermediate <= 0 ||
+        (hidden % 256) != 0 || (intermediate % 32) != 0 ||
+        total_experts < 0 || slot_capacity < 0 ||
+        ((reinterpret_cast<uintptr_t>(x) & 63u) != 0)) {
+        throw AurexException("append_moe_mlx4_gate_up_swiglu_routed_bf16_l0: invalid args or alignment");
     }
     using K = EsimdMoeMlx4GateUpSwigluRoutedKernel;
     const std::string key = "esimd_moe_mlx4_gu_routed_bf16";
-    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 9).ze_kernel;
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 11).ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_mlx4_gu arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_mlx4_gu arg1");
     ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_mlx4_gu arg2");
@@ -7842,6 +7964,8 @@ std::string append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
     ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(top_k), &top_k), "moe_mlx4_gu arg6");
     ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(hidden), &hidden), "moe_mlx4_gu arg7");
     ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(intermediate), &intermediate), "moe_mlx4_gu arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(total_experts), &total_experts), "moe_mlx4_gu arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(slot_capacity), &slot_capacity), "moe_mlx4_gu arg10");
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_mlx4_gu)");
     const uint32_t wgs = static_cast<uint32_t>((static_cast<size_t>(num_tokens) * top_k * intermediate + 31) / 32);
     ze_group_count_t d{wgs, 1, 1};
@@ -7854,14 +7978,19 @@ std::string append_moe_mlx4_down_to_rank_routed_f32_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const MoeMlx4SlotDesc* resident_slots, const int* layer_slot_map,
     const int* router_ids, const bf16* h, float* down_acc,
-    int num_tokens, int top_k, int intermediate, int hidden) {
-    if (!resident_slots || !layer_slot_map || !router_ids || !h || !down_acc ||
-        num_tokens <= 0 || top_k <= 0 || (intermediate % 128) != 0 || (hidden % 128) != 0) {
-        throw AurexException("append_moe_mlx4_down_to_rank_routed_f32_l0: invalid args");
+    int num_tokens, int top_k, int intermediate, int hidden,
+    int total_experts, int slot_capacity) {
+    if (!cmd_list || !resident_slots || !layer_slot_map || !router_ids || !h || !down_acc ||
+        num_tokens <= 0 || top_k <= 0 || intermediate <= 0 || hidden <= 0 ||
+        (intermediate % 128) != 0 || (hidden % 128) != 0 ||
+        total_experts < 0 || slot_capacity < 0 ||
+        ((reinterpret_cast<uintptr_t>(h) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(down_acc) & 15u) != 0)) {
+        throw AurexException("append_moe_mlx4_down_to_rank_routed_f32_l0: invalid args or alignment");
     }
     using K = EsimdMoeMlx4DownToRankRoutedF32Kernel;
     const std::string key = "esimd_moe_mlx4_down_routed_f32";
-    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 9).ze_kernel;
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 11).ze_kernel;
     ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_mlx4_down arg0");
     ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_mlx4_down arg1");
     ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_mlx4_down arg2");
@@ -7871,6 +8000,8 @@ std::string append_moe_mlx4_down_to_rank_routed_f32_l0(
     ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(top_k), &top_k), "moe_mlx4_down arg6");
     ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(intermediate), &intermediate), "moe_mlx4_down arg7");
     ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(hidden), &hidden), "moe_mlx4_down arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(total_experts), &total_experts), "moe_mlx4_down arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(slot_capacity), &slot_capacity), "moe_mlx4_down arg10");
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_mlx4_down)");
     const uint32_t wgs = static_cast<uint32_t>((static_cast<size_t>(num_tokens) * top_k * (hidden >> 2) + 31) / 32);
     ze_group_count_t d{wgs, 1, 1};

@@ -1146,46 +1146,20 @@ SYCL_ESIMD_FUNCTION inline void bf16_gemm_128x128_db32k_body(
         }
     };
 
-    if constexpr (IsNT) {
+    // Keep stage_load() + compute_stage() + stage_store() inside a single loop
+    // basic block so IGC -SWSBDepReduction never drops live-out UGM SBID waits
+    // across multi-predecessor loop-exit join blocks on DG2.
+    stage_load();
+    stage_store(0);
+    esimd::barrier();
+    for (int kt = 0; kt < nk - 1; ++kt) {
+        const int cur = kt & 1;
         stage_load();
-        stage_store(0);
-        ext_slm_fence_group();
-        ext_sbar_signal();
-        if (nk > 1) stage_load();
-        ext_sbar_wait();
-        if (nk == 1) {
-            compute_stage(0);
-        } else {
-            for (int kt = 0; kt < nk - 2; ++kt) {
-                const int cur = kt & 1;
-                compute_stage(cur);
-                stage_store(cur ^ 1);
-                ext_slm_fence_group();
-                ext_sbar_signal();
-                stage_load();
-                ext_sbar_wait();
-            }
-            const int penult = (nk - 2) & 1;
-            compute_stage(penult);
-            stage_store(penult ^ 1);
-            ext_slm_fence_group();
-            ext_sbar_signal();
-            ext_sbar_wait();
-            compute_stage((nk - 1) & 1);
-        }
-    } else {
-        stage_load();
-        stage_store(0);
+        compute_stage(cur);
+        stage_store(cur ^ 1);
         esimd::barrier();
-        for (int kt = 0; kt < nk - 1; ++kt) {
-            const int cur = kt & 1;
-            stage_load();
-            compute_stage(cur);
-            stage_store(cur ^ 1);
-            esimd::barrier();
-        }
-        compute_stage((nk - 1) & 1);
     }
+    compute_stage((nk - 1) & 1);
 
     const int m_base = bm * kBM_ + tid_m * 16;
     const int n_base = bn * kBN_ + tid_n * 32;
@@ -2556,11 +2530,35 @@ void validate_gemm_ext_args(const TensorView& A, const TensorView& B, const Tens
     if (A.dtype != DType::BF16 || B.dtype != DType::BF16 || C.dtype != DType::BF16) {
         throw AurexException(std::string(op_name) + ": A, B, C must be BF16");
     }
+    if (is_nt) {
+        if (B.layout != BLayout::RowMajor && B.layout != BLayout::ColMajorNT) {
+            throw AurexException(std::string(op_name) + ": unsupported B layout (Btile192 not supported)");
+        }
+    } else {
+        if (B.layout != BLayout::RowMajor) {
+            throw AurexException(std::string(op_name) + ": non-transposed path requires RowMajor B");
+        }
+    }
+    switch (epi) {
+        case EpilogueKind::None:
+        case EpilogueKind::Bias:
+        case EpilogueKind::SiLU:
+        case EpilogueKind::BiasSiLU:
+        case EpilogueKind::ResidualAdd:
+        case EpilogueKind::BiasResidualAdd:
+        case EpilogueKind::GELU:
+        case EpilogueKind::BiasGELU:
+        case EpilogueKind::ReLU:
+        case EpilogueKind::BiasReLU:
+            break;
+        default:
+            throw AurexException(std::string(op_name) + ": unsupported epilogue");
+    }
     const int64_t M = A.shape[0];
     const int64_t K = A.shape[1];
     const int64_t N = is_nt ? B.shape[0] : B.shape[1];
     const int64_t BK = is_nt ? B.shape[1] : B.shape[0];
-    if (K != BK || C.shape[0] != M || C.shape[1] != N) {
+    if (M <= 0 || K <= 0 || N <= 0 || K != BK || C.shape[0] != M || C.shape[1] != N) {
         throw AurexException(std::string(op_name) + ": shape mismatch");
     }
     if (epilogue_needs_bias(epi)) {
@@ -3286,6 +3284,7 @@ std::string append_gemm_bf16_nt_l0(Context& ctx, ze_command_list_handle_t cmd_li
                                    const TensorView& C, EpilogueKind epi,
                                    const TensorView* bias, const TensorView* residual,
                                    float alpha) {
+    if (!cmd_list) throw AurexException("append_gemm_bf16_nt_l0: null cmd_list");
     validate_gemm_ext_args(A, B_nk, C, epi, bias, residual, true, "append_gemm_bf16_nt_l0");
     return append_gemm_ext_l0_impl<true>(ctx, cmd_list, A, B_nk, C, epi, bias, residual, alpha);
 }
@@ -3295,6 +3294,7 @@ std::string append_gemm_bf16_ext_l0(Context& ctx, ze_command_list_handle_t cmd_l
                                     const TensorView& C, EpilogueKind epi,
                                     const TensorView* bias, const TensorView* residual,
                                     float alpha, bool trans_b) {
+    if (!cmd_list) throw AurexException("append_gemm_bf16_ext_l0: null cmd_list");
     const bool is_nt = trans_b || (B.layout == BLayout::ColMajorNT);
     if (is_nt) {
         return append_gemm_bf16_nt_l0(ctx, cmd_list, A, B, C, epi, bias, residual, alpha);
@@ -3311,6 +3311,7 @@ std::string append_bmm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& A, const TensorView& B,
                                const TensorView& C, bool trans_b, float alpha,
                                bool broadcast_b) {
+    if (!cmd_list) throw AurexException("append_bmm_bf16_l0: null cmd_list");
     const BmmDims d = validate_and_parse_bmm(A, B, C, trans_b, broadcast_b);
     if (d.is_nt) return append_bmm_l0_impl<true>(ctx, cmd_list, A, B, C, d, alpha);
     return append_bmm_l0_impl<false>(ctx, cmd_list, A, B, C, d, alpha);

@@ -11,6 +11,21 @@
 
 using namespace aurex;
 
+namespace aurex::detail {
+std::string append_gemm_bf16_grf256_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& A, const TensorView& B,
+                                       const TensorView& C, EpilogueKind epi,
+                                       const TensorView* bias, const TensorView* residual);
+std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& A, const TensorView& B,
+                                const TensorView& C, EpilogueKind epi,
+                                const TensorView* bias, const TensorView* residual);
+std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                     const TensorView& A, const TensorView& W_packed,
+                                     const TensorView& scales, const TensorView& C,
+                                     int group_size);
+} // namespace aurex::detail
+
 namespace {
 
 void check_true(bool cond, const char* msg) {
@@ -2867,6 +2882,187 @@ void test_f5_esimd_nf4_gdn_argmax(Context& ctx) {
     std::printf("  [PASS] Test F5 (ESIMD NF4 GEMV/GEMM/SwiGLU, GDN Chunk Scan & Argmax: 0 errors)\n");
 }
 
+void test_f6_batch2_safety_regressions(Context& ctx) {
+    std::printf("[Test F6] Batch 2 Safety Regressions (NF4 GateUp tail/multi-row L0 + GEMM dispatcher guards)...\n");
+    DeviceArena arena(ctx, 16 * 1024 * 1024);
+
+    auto expect_throws = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const AurexException&) {
+            threw = true;
+        }
+        check_true(threw, msg);
+    };
+
+    // F6-1: NF4 Gate+Up SwiGLU GEMV with K % group_size != 0 (partial tail group & non-4B packed tail)
+    // and multi-row fallback (rows=1,2,3,5) in both Eager and Native L0 paths.
+    {
+        const int ff_dim = 32;
+        const int K = 70;          // half_k = 35 (3 trailing bytes!), num_groups = ceil(70/64) = 2
+        const int group_size = 64;
+        const int half_k = K / 2;
+        const int num_groups = (K + group_size - 1) / group_size;
+
+        std::vector<float> hW_f32(static_cast<size_t>(2 * ff_dim) * K);
+        fill_f32(hW_f32, 6011, -0.4f, 0.4f);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hScales;
+        quantize_nf4_host(hW_f32.data(), 2 * ff_dim, K, group_size, hWp, hScales);
+
+        for (int rows : {1, 2, 3, 5}) {
+            arena.reset();
+            std::vector<bf16> hX(static_cast<size_t>(rows) * K);
+            fill_bf16(hX, 6100 + rows, -0.5f, 0.5f);
+
+            // Exact CPU reference matching NF4 packing (high nibble = even, low nibble = odd).
+            std::vector<float> ref(static_cast<size_t>(rows) * ff_dim, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int o = 0; o < ff_dim; ++o) {
+                    float g_acc = 0.0f, u_acc = 0.0f;
+                    for (int b = 0; b < half_k; ++b) {
+                        const uint8_t gb = hWp[static_cast<size_t>(o) * half_k + b];
+                        const uint8_t ub = hWp[static_cast<size_t>(ff_dim + o) * half_k + b];
+                        const int k0 = b * 2;
+                        const int k1 = k0 + 1;
+                        const float gs0 = hScales[static_cast<size_t>(o) * num_groups + (k0 / group_size)];
+                        const float gs1 = hScales[static_cast<size_t>(o) * num_groups + (k1 / group_size)];
+                        const float us0 = hScales[static_cast<size_t>(ff_dim + o) * num_groups + (k0 / group_size)];
+                        const float us1 = hScales[static_cast<size_t>(ff_dim + o) * num_groups + (k1 / group_size)];
+                        const float x0 = static_cast<float>(hX[static_cast<size_t>(r) * K + k0]);
+                        const float x1 = static_cast<float>(hX[static_cast<size_t>(r) * K + k1]);
+                        g_acc += x0 * (kDefaultNf4QuantMap[gb >> 4] * gs0) + x1 * (kDefaultNf4QuantMap[gb & 0xFu] * gs1);
+                        u_acc += x0 * (kDefaultNf4QuantMap[ub >> 4] * us0) + x1 * (kDefaultNf4QuantMap[ub & 0xFu] * us1);
+                    }
+                    const float silu_g = g_acc / (1.0f + std::exp(-g_acc));
+                    ref[static_cast<size_t>(r) * ff_dim + o] = static_cast<float>(bf16(silu_g * u_acc));
+                }
+            }
+
+            auto dWp = TensorView::make_2d(arena.allocate(hWp.size()), 2 * ff_dim, half_k, DType::U8);
+            auto dSc = TensorView::make_2d(arena.allocate(hScales.size() * sizeof(float)), 2 * ff_dim, num_groups, DType::F32);
+            auto dX = TensorView::make_2d(arena.allocate(hX.size() * sizeof(bf16)), rows, K, DType::BF16);
+            auto dY_eager = TensorView::make_2d(arena.allocate(static_cast<size_t>(rows) * ff_dim * sizeof(bf16)), rows, ff_dim, DType::BF16);
+            auto dY_l0 = TensorView::make_2d(arena.allocate(static_cast<size_t>(rows) * ff_dim * sizeof(bf16)), rows, ff_dim, DType::BF16);
+            ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+            ctx.copy_sync(dSc.data, hScales.data(), dSc.nbytes());
+            ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+            ctx.sycl_queue().memset(dY_eager.data, 0x55, dY_eager.nbytes()).wait_and_throw();
+            ctx.sycl_queue().memset(dY_l0.data, 0x55, dY_l0.nbytes()).wait_and_throw();
+
+            gemv_nf4_gate_up_swiglu_bf16(ctx, dWp, dSc, dX, dY_eager, group_size, nullptr);
+            ctx.sync_compute();
+
+            ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+            ze_command_list_handle_t cl = nullptr;
+            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create f6");
+            (void)detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(ctx, cl, dWp, dSc, dX, dY_l0, group_size, nullptr);
+            ze_check(zeCommandListClose(cl), "cl close f6");
+            ctx.execute_command_list(cl, true);
+            zeCommandListDestroy(cl);
+
+            std::vector<bf16> hYe(ref.size()), hYl(ref.size());
+            ctx.copy_sync(hYe.data(), dY_eager.data, dY_eager.nbytes());
+            ctx.copy_sync(hYl.data(), dY_l0.data, dY_l0.nbytes());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const float re = ref[i];
+                const float tol = 0.05f + 0.03f * std::abs(re);
+                check_true(std::abs(static_cast<float>(hYe[i]) - re) <= tol,
+                           "F6-1: NF4 GateUp eager tail/multi-row mismatch");
+                check_true(std::abs(static_cast<float>(hYl[i]) - re) <= tol,
+                           "F6-1: NF4 GateUp L0 multi-row fallback mismatch");
+            }
+        }
+
+        // Validation guards on NF4/INT4 Eager & L0
+        arena.reset();
+        auto dWp = TensorView::make_2d(arena.allocate(64 * 32), 64, 32, DType::U8);
+        auto dWpOdd = TensorView::make_2d(arena.allocate(63 * 32), 63, 32, DType::U8);
+        auto dSc = TensorView::make_2d(arena.allocate(64 * sizeof(float)), 64, 1, DType::F32);
+        auto dScOdd = TensorView::make_2d(arena.allocate(63 * sizeof(float)), 63, 1, DType::F32);
+        auto dX = TensorView::make_2d(arena.allocate(2 * 64 * sizeof(bf16)), 2, 64, DType::BF16);
+        auto dY = TensorView::make_2d(arena.allocate(2 * 64 * sizeof(bf16)), 2, 64, DType::BF16);
+        auto dYgu = TensorView::make_2d(arena.allocate(2 * 32 * sizeof(bf16)), 2, 32, DType::BF16);
+        auto dShortMap = TensorView::make_1d(arena.allocate(8 * sizeof(float)), 8, DType::F32);
+
+        expect_throws([&]() { gemv_nf4_bf16(ctx, dWp, dSc, dX, dY, 0, nullptr); },
+                      "F6-1: gemv_nf4_bf16 must reject group_size <= 0");
+        expect_throws([&]() { gemv_nf4_bf16(ctx, dWp, dSc, dX, dY, 64, &dShortMap); },
+                      "F6-1: gemv_nf4_bf16 must reject quant_map < 16");
+        expect_throws([&]() { gemv_nf4_gate_up_swiglu_bf16(ctx, dWpOdd, dScOdd, dX, dYgu, 64, nullptr); },
+                      "F6-1: gemv_nf4_gate_up_swiglu_bf16 must reject odd W rows");
+        expect_throws([&]() { detail::append_gemv_nf4_bf16_l0(ctx, nullptr, dWp, dSc, dX, dY, 64, nullptr); },
+                      "F6-1: append_gemv_nf4_bf16_l0 must reject null cmd_list");
+        expect_throws([&]() { detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(ctx, nullptr, dWp, dSc, dX, dYgu, 64, nullptr); },
+                      "F6-1: append_gemv_nf4_gate_up_swiglu_bf16_l0 must reject null cmd_list");
+        expect_throws([&]() { detail::append_gemm_int4_bf16_l0(ctx, nullptr, dX, dWp, dSc, dY, 64); },
+                      "F6-1: append_gemm_int4_bf16_l0 must reject null cmd_list");
+    }
+
+    // F6-2: GEMM dispatcher validation guards (grf256, tiled_tail, int8, gemm_ext, gemm_f16)
+    {
+        arena.reset();
+        auto dA = TensorView::make_2d(arena.allocate(64 * 64 * 2), 64, 64, DType::BF16);
+        auto dB = TensorView::make_2d(arena.allocate(64 * 64 * 2), 64, 64, DType::BF16);
+        auto dC = TensorView::make_2d(arena.allocate(64 * 64 * 2), 64, 64, DType::BF16);
+        auto dB_unalignedN = TensorView::make_2d(arena.allocate(64 * 33 * 2), 64, 33, DType::BF16);
+        auto dC_unalignedN = TensorView::make_2d(arena.allocate(64 * 33 * 2), 64, 33, DType::BF16);
+        auto dB_btile = TensorView::make_2d(dB.data, 64, 64, DType::BF16, BLayout::Btile192);
+        auto dB_nt = TensorView::make_2d(dB.data, 64, 64, DType::BF16, BLayout::ColMajorNT);
+
+        // gemm_bf16_grf256: unaligned N, missing bias, null L0 cmd_list
+        expect_throws([&]() { gemm_bf16_grf256(ctx, dA, dB_unalignedN, dC_unalignedN); },
+                      "F6-2: gemm_bf16_grf256 must reject N % 32 != 0");
+        expect_throws([&]() { gemm_bf16_grf256(ctx, dA, dB, dC, EpilogueKind::Bias, nullptr, nullptr); },
+                      "F6-2: gemm_bf16_grf256 must reject null bias when EpilogueKind::Bias");
+        expect_throws([&]() { detail::append_gemm_bf16_grf256_l0(ctx, nullptr, dA, dB, dC, EpilogueKind::None, nullptr, nullptr); },
+                      "F6-2: append_gemm_bf16_grf256_l0 must reject null cmd_list");
+
+        // gemm_bf16_tiled_tail: Btile192 / ColMajorNT / GELU
+        expect_throws([&]() { gemm_bf16_tiled_tail(ctx, dA, dB_btile, dC); },
+                      "F6-2: gemm_bf16_tiled_tail must reject Btile192");
+        expect_throws([&]() { gemm_bf16_tiled_tail(ctx, dA, dB_nt, dC); },
+                      "F6-2: gemm_bf16_tiled_tail must reject ColMajorNT");
+        expect_throws([&]() { gemm_bf16_tiled_tail(ctx, dA, dB, dC, EpilogueKind::GELU); },
+                      "F6-2: gemm_bf16_tiled_tail must reject GELU epilogue");
+
+        // gemm_int8: GELU / BiasReLU / ColMajorNT / null L0 cmd_list
+        auto dAi8 = TensorView::make_2d(arena.allocate(64 * 64), 64, 64, DType::I8);
+        auto dBi8 = TensorView::make_2d(arena.allocate(64 * 64), 64, 64, DType::I8);
+        auto dBi8_nt = TensorView::make_2d(dBi8.data, 64, 64, DType::I8, BLayout::ColMajorNT);
+        auto dCi32 = TensorView::make_2d(arena.allocate(64 * 64 * 4), 64, 64, DType::I32);
+        auto dBi32 = TensorView::make_1d(arena.allocate(64 * 4), 64, DType::I32);
+        expect_throws([&]() { gemm_int8(ctx, dAi8, dBi8, dCi32, EpilogueKind::GELU); },
+                      "F6-2: gemm_int8 must reject GELU");
+        expect_throws([&]() { gemm_int8(ctx, dAi8, dBi8, dCi32, EpilogueKind::BiasReLU, &dBi32); },
+                      "F6-2: gemm_int8 must reject BiasReLU");
+        expect_throws([&]() { gemm_int8(ctx, dAi8, dBi8_nt, dCi32); },
+                      "F6-2: gemm_int8 must reject ColMajorNT");
+        expect_throws([&]() { detail::append_gemm_int8_l0(ctx, nullptr, dAi8, dBi8, dCi32, EpilogueKind::None, nullptr, nullptr); },
+                      "F6-2: append_gemm_int8_l0 must reject null cmd_list");
+
+        // gemm_bf16_ext: Btile192 & invalid EpilogueKind
+        expect_throws([&]() { gemm_bf16_ext(ctx, dA, dB_btile, dC, EpilogueKind::GELU, nullptr, nullptr, 1.0f, false); },
+                      "F6-2: gemm_bf16_ext must reject Btile192");
+        expect_throws([&]() { gemm_bf16_ext(ctx, dA, dB, dC, static_cast<EpilogueKind>(99), nullptr, nullptr, 1.0f, false); },
+                      "F6-2: gemm_bf16_ext must reject invalid EpilogueKind");
+        expect_throws([&]() { detail::append_gemm_bf16_ext_l0(ctx, nullptr, dA, dB, dC, EpilogueKind::GELU, nullptr, nullptr, 1.0f, false); },
+                      "F6-2: append_gemm_bf16_ext_l0 must reject null cmd_list");
+
+        // gemm_f16: invalid EpilogueKind & null L0 cmd_list
+        auto dAf16 = TensorView::make_2d(arena.allocate(128 * 64 * 2), 128, 64, DType::F16);
+        auto dBf16 = TensorView::make_2d(arena.allocate(64 * 256 * 2), 64, 256, DType::F16);
+        auto dCf16 = TensorView::make_2d(arena.allocate(128 * 256 * 2), 128, 256, DType::F16);
+        expect_throws([&]() { gemm_f16(ctx, dAf16, dBf16, dCf16, static_cast<EpilogueKind>(99)); },
+                      "F6-2: gemm_f16 must reject invalid EpilogueKind");
+        expect_throws([&]() { detail::append_gemm_f16_l0(ctx, nullptr, dAf16, dBf16, dCf16); },
+                      "F6-2: append_gemm_f16_l0 must reject null cmd_list");
+    }
+
+    std::printf("  [PASS] Test F6 (Batch 2 NF4 GateUp & GEMM dispatcher safety regressions: 0 errors)\n");
+}
+
 } // namespace
 
 int main() {
@@ -2891,6 +3087,7 @@ int main() {
         test_f3_hybrid_decode_graph(ctx);
         test_f4_review_p0_regressions(ctx);
         test_f5_esimd_nf4_gdn_argmax(ctx);
+        test_f6_batch2_safety_regressions(ctx);
         std::printf("\n--- Kernel Registry Diagnostics ---\n");
         ctx.dump_kernel_diagnostics();
         std::printf("\nALL 14 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");

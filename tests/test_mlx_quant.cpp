@@ -1475,6 +1475,157 @@ int main(int argc, char** argv) {
         run_mlx8_f16(170, 512, 512, 64, "mlx8_f16_m170_128x128g");
         run_mlx8_f16(1, 128, 192, 64, "mlx8_f16_m1_fb_128x192");
     }
+
+    // === Batch 2 Safety Regressions (HC lowrank=320 2B alignment, MoE bounds, L0 validation) ===
+    {
+        std::printf("\n=== MLX Batch 2 Safety Regressions ===\n");
+        auto expect_throws = [&](auto&& fn, const char* msg) {
+            bool threw = false;
+            try {
+                fn();
+            } catch (const AurexException&) {
+                threw = true;
+            }
+            if (!threw) {
+                std::printf("[FAIL] %s (did not throw)\n", msg);
+                ++g_failures;
+            }
+        };
+
+        // 1. HC decode up-mix with lowrank=320 (kChunks=5 -> 10B/row scales/biases, 75% non-8B aligned)
+        {
+            const int rows = 2, lowrank = 320, groups = 4, group_dim = 19;
+            const int total_out = groups * group_dim; // 76 rows
+            const int chunks = lowrank / 64;          // 5
+            std::mt19937 rng(9320);
+            std::uniform_real_distribution<float> dist(-0.4f, 0.4f);
+
+            std::vector<float> hW_f32(static_cast<size_t>(total_out) * lowrank);
+            for (auto& v : hW_f32) v = dist(rng);
+            std::vector<uint32_t> hWp;
+            std::vector<float> hSc_f32, hBi_f32;
+            quantize_mlx_affine_host(hW_f32.data(), total_out, lowrank, 4, 64, hWp, hSc_f32, hBi_f32);
+
+            std::vector<bf16> hSc(hSc_f32.size()), hBi(hBi_f32.size());
+            std::vector<float> hSc_e(hSc_f32.size()), hBi_e(hBi_f32.size());
+            for (size_t i = 0; i < hSc.size(); ++i) {
+                hSc[i] = bf16(hSc_f32[i]); hSc_e[i] = static_cast<float>(hSc[i]);
+                hBi[i] = bf16(hBi_f32[i]); hBi_e[i] = static_cast<float>(hBi[i]);
+            }
+            const auto w_ref = ref_dequant_mlx(hWp, hSc_e, hBi_e, total_out, lowrank, 4, 64);
+
+            std::vector<bf16> hAct(rows * lowrank), hN(rows * total_out);
+            for (auto& v : hAct) v = bf16(dist(rng));
+            for (auto& v : hN) v = bf16(dist(rng));
+
+            // CPU ref matching EsimdHcDecodeUpMixMlx4Kernel
+            std::vector<float> refX(rows * group_dim, 0.0f);
+            for (int r = 0; r < rows; ++r) {
+                for (int d = 0; d < group_dim; ++d) {
+                    float mixed = 0.0f;
+                    for (int g = 0; g < groups; ++g) {
+                        const size_t w_row = static_cast<size_t>(g) * group_dim + d;
+                        float dot = 0.0f;
+                        for (int k = 0; k < lowrank; ++k) {
+                            dot += w_ref[w_row * lowrank + k] * static_cast<float>(hAct[r * lowrank + k]);
+                        }
+                        const float u = static_cast<float>(bf16(dot));
+                        const float m = static_cast<float>(bf16(1.0f / (1.0f + std::exp(-u))));
+                        mixed += m * static_cast<float>(hN[r * total_out + w_row]);
+                    }
+                    refX[r * group_dim + d] = static_cast<float>(bf16(mixed * 0.25f));
+                }
+            }
+
+            DeviceArena hc_arena(ctx, 4 * 1024 * 1024);
+            auto* dAct = static_cast<bf16*>(hc_arena.allocate(hAct.size() * 2));
+            auto* dWp = hc_arena.allocate(hWp.size() * 4);
+            auto* dSc = static_cast<bf16*>(hc_arena.allocate(hSc.size() * 2));
+            auto* dBi = static_cast<bf16*>(hc_arena.allocate(hBi.size() * 2));
+            auto* dN = static_cast<bf16*>(hc_arena.allocate(hN.size() * 2));
+            auto* dX_e = static_cast<bf16*>(hc_arena.allocate(refX.size() * 2));
+            auto* dX_l = static_cast<bf16*>(hc_arena.allocate(refX.size() * 2));
+            ctx.copy_sync(dAct, hAct.data(), hAct.size() * 2);
+            ctx.copy_sync(dWp, hWp.data(), hWp.size() * 4);
+            ctx.copy_sync(dSc, hSc.data(), hSc.size() * 2);
+            ctx.copy_sync(dBi, hBi.data(), hBi.size() * 2);
+            ctx.copy_sync(dN, hN.data(), hN.size() * 2);
+
+            hc_decode_up_mix_mlx4_bf16(ctx, dAct, dWp, dSc, dBi, dN, dX_e, lowrank, group_dim, groups, rows).wait_and_throw();
+            std::vector<bf16> hXe(refX.size()), hXl(refX.size());
+            ctx.copy_sync(hXe.data(), dX_e, hXe.size() * 2);
+            check_close("hc_up_mix_mlx4_r320_eager", hXe, refX, 2e-2f, 2e-2f);
+
+            ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+            ze_command_list_handle_t cl = nullptr;
+            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create hc320");
+            detail::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, cl, dAct, dWp, dSc, dBi, dN, dX_l, lowrank, group_dim, groups, rows);
+            ze_check(zeCommandListClose(cl), "cl close hc320");
+            ctx.execute_command_list(cl, true);
+            zeCommandListDestroy(cl);
+            ctx.copy_sync(hXl.data(), dX_l, hXl.size() * 2);
+            check_close("hc_up_mix_mlx4_r320_l0", hXl, refX, 2e-2f, 2e-2f);
+
+            // Validation checks: null inj with non-null w_inject, unaligned pointers, hidden==0, null cmd_list
+            auto* dDummy = static_cast<bf16*>(hc_arena.allocate(4096));
+            expect_throws([&]() {
+                hc_decode_down_inject_mlx4_bf16(ctx, dDummy, dWp, dSc, dBi, dDummy, dAct, nullptr, 256, 64, 4, 1);
+            }, "hc_decode_down_inject_mlx4_bf16 must reject w_inject != null with inj == null");
+            expect_throws([&]() {
+                hc_decode_up_mix_mlx4_bf16(ctx, dAct + 1, dWp, dSc, dBi, dN, dX_e, 320, group_dim, 4, 1);
+            }, "hc_decode_up_mix_mlx4_bf16 must reject unaligned act");
+            expect_throws([&]() {
+                detail::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, nullptr, dAct, dWp, dSc, dBi, dN, dX_l, 320, group_dim, 4, 1);
+            }, "append_hc_decode_up_mix_mlx4_bf16_l0 must reject null cmd_list");
+
+            // Routed MoE: hidden==0 rejected; OOB router_ids guarded by total_experts/slot_capacity
+            auto* dSlots = static_cast<MoeMlx4SlotDesc*>(hc_arena.allocate(sizeof(MoeMlx4SlotDesc) * 2));
+            auto* dMap = static_cast<int*>(hc_arena.allocate(sizeof(int) * 4));
+            auto* dRids = static_cast<int*>(hc_arena.allocate(sizeof(int) * 4));
+            auto* dH = static_cast<bf16*>(hc_arena.allocate(4096));
+            auto* dAcc = static_cast<float*>(hc_arena.allocate(4096));
+            MoeMlx4SlotDesc zero_slots[2]{};
+            int hMap[4] = {99, 0, -1, 0};
+            int hRids[4] = {999, 0, 1, -1};
+            ctx.copy_sync(dSlots, zero_slots, sizeof(zero_slots));
+            ctx.copy_sync(dMap, hMap, sizeof(hMap));
+            ctx.copy_sync(dRids, hRids, sizeof(hRids));
+
+            expect_throws([&]() {
+                moe_mlx4_gate_up_swiglu_routed_bf16(ctx, dSlots, dMap, dRids, dDummy, dH, 1, 2, 0, 32);
+            }, "moe_mlx4_gate_up_swiglu_routed_bf16 must reject hidden == 0");
+            expect_throws([&]() {
+                detail::append_moe_mlx4_down_to_rank_routed_f32_l0(ctx, nullptr, dSlots, dMap, dRids, dH, dAcc, 1, 2, 128, 128);
+            }, "append_moe_mlx4_down_to_rank_routed_f32_l0 must reject null cmd_list");
+
+            // Safe OOB execution with capacity bounds (must skip all invalid entries without faulting)
+            moe_mlx4_gate_up_swiglu_routed_bf16(ctx, dSlots, dMap, dRids, dDummy, dH, 2, 2, 256, 32, 4, 2).wait_and_throw();
+            moe_mlx4_down_to_rank_routed_f32(ctx, dSlots, dMap, dRids, dH, dAcc, 2, 2, 128, 128, 4, 2).wait_and_throw();
+
+            // L0 MLX dispatcher validation checks
+            auto vw = TensorView::make_2d(dWp, total_out, lowrank / 8, DType::U32);
+            auto vs = TensorView::make_2d(dSc, total_out, chunks, DType::BF16);
+            auto vb = TensorView::make_2d(dBi, total_out, chunks, DType::BF16);
+            auto vx_bad = TensorView::make_2d(dAct, 1, 64, DType::BF16);
+            auto vy = TensorView::make_2d(dH, 1, total_out, DType::BF16);
+            auto vtids = TensorView::make_1d(dRids, 2, DType::I32);
+            ze_command_list_handle_t cl2 = nullptr;
+            ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl2), "cl create mlx val");
+            expect_throws([&]() { detail::append_embedding_lookup_mlx_affine_bf16_l0(ctx, cl2, vw, vs, vb, vtids, vy, 4, 64); },
+                          "append_embedding_lookup_mlx_affine_bf16_l0 must reject output size mismatch");
+            expect_throws([&]() { detail::append_gemv_mlx_affine_bf16_l0(ctx, cl2, vw, vs, vb, vx_bad, vy, 4, 64); },
+                          "append_gemv_mlx_affine_bf16_l0 must reject x K mismatch");
+            expect_throws([&]() { detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl2, vw, vs, vb, vx_bad, vy, 4, 64); },
+                          "append_gemv_mlx_affine_gate_up_swiglu_bf16_l0 must reject x/y mismatch");
+            expect_throws([&]() { detail::append_gemm_mlx_affine_bf16_l0(ctx, cl2, vx_bad, vw, vs, vb, vy, 4, 64); },
+                          "append_gemm_mlx_affine_bf16_l0 must reject A K mismatch");
+            expect_throws([&]() { detail::append_gemv_mlx_affine_bf16_l0(ctx, nullptr, vw, vs, vb, vx_bad, vy, 4, 64); },
+                          "append_gemv_mlx_affine_bf16_l0 must reject null cmd_list");
+            zeCommandListDestroy(cl2);
+            std::printf("[PASS] MLX Batch 2 Safety Regressions completed.\n");
+        }
+    }
+
     } // !bench_only
 
     if (do_bench) {

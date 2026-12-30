@@ -1888,11 +1888,26 @@ void validate_bf16_gemm(const TensorView& A, const TensorView& B, const TensorVi
     if (A.dtype != DType::BF16 || C.dtype != DType::BF16) {
         throw AurexException("gemm_bf16 requires BF16 A and C");
     }
+    if (B.layout != BLayout::RowMajor && B.layout != BLayout::Btile192) {
+        throw AurexException("gemm_bf16 supports only RowMajor and Btile192 B layouts");
+    }
     if (B.layout == BLayout::RowMajor && B.dtype != DType::BF16) {
         throw AurexException("gemm_bf16 RowMajor B must be BF16");
     }
-    if (A.shape[1] != B.shape[0] || C.shape[0] != A.shape[0] || C.shape[1] != B.shape[1]) {
+    if (A.shape[0] <= 0 || A.shape[1] <= 0 || B.shape[1] <= 0 ||
+        A.shape[1] != B.shape[0] || C.shape[0] != A.shape[0] || C.shape[1] != B.shape[1]) {
         throw AurexException("gemm_bf16 dimension mismatch");
+    }
+    switch (epi) {
+        case EpilogueKind::None:
+        case EpilogueKind::Bias:
+        case EpilogueKind::SiLU:
+        case EpilogueKind::BiasSiLU:
+        case EpilogueKind::ResidualAdd:
+        case EpilogueKind::BiasResidualAdd:
+            break;
+        default:
+            throw AurexException("gemm_bf16 unsupported epilogue");
     }
     const bool needs_bias = (epi == EpilogueKind::Bias || epi == EpilogueKind::BiasSiLU ||
                              epi == EpilogueKind::BiasResidualAdd);
@@ -2148,6 +2163,9 @@ void gemm_bf16_tiled_tail(Context& ctx, const TensorView& A, const TensorView& B
                           const TensorView& C, EpilogueKind epi,
                           const TensorView* bias, const TensorView* residual) {
     validate_bf16_gemm(A, B, C, epi, bias, residual);
+    if (B.layout != BLayout::RowMajor) {
+        throw AurexException("gemm_bf16_tiled_tail requires RowMajor B");
+    }
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(B.shape[1]);
@@ -2176,8 +2194,14 @@ void gemm_bf16(Context& ctx, const TensorView& A, const TensorView& B,
     const int64_t K = A.shape[1];
     const int64_t N = B.shape[1];
     const bool aligned_fast = (M % kBM == 0) && (N % kBN == 0) && (K % kBK == 0);
+    const bool grf256_ptrs_ok =
+        ((reinterpret_cast<uintptr_t>(A.data) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(B.data) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(C.data) & 63u) == 0) &&
+        (!bias || !bias->valid() || ((reinterpret_cast<uintptr_t>(bias->data) & 63u) == 0)) &&
+        (!residual || !residual->valid() || ((reinterpret_cast<uintptr_t>(residual->data) & 63u) == 0));
     const bool grf256_elig =
-        (B.layout == BLayout::RowMajor) &&
+        (B.layout == BLayout::RowMajor) && grf256_ptrs_ok &&
         ((M == 64 && N % 64 == 0 && K % 64 == 0) ||
          (((M >= 128 && M % 128 == 0) || M >= 192) && N >= 128 && N % 32 == 0 && K % 32 == 0));
     // Use split-barrier multi-resident GRF=256 path (2 WGs/DSS = 64/64 HW threads!) for:
@@ -2223,14 +2247,15 @@ void swiglu_gemm_bf16(Context& ctx, const TensorView& A,
                       const TensorView& Out,
                       const TensorView* bias_gate, const TensorView* bias_up) {
     if (!A.valid() || !W_gate.valid() || !W_up.valid() || !Out.valid() ||
+        A.ndim != 2 || W_gate.ndim != 2 || W_up.ndim != 2 || Out.ndim != 2 ||
         A.dtype != DType::BF16 || W_gate.dtype != DType::BF16 ||
         W_up.dtype != DType::BF16 || Out.dtype != DType::BF16) {
-        throw AurexException("swiglu_gemm_bf16 requires valid BF16 A, W_gate, W_up, Out");
+        throw AurexException("swiglu_gemm_bf16 requires valid 2D BF16 A, W_gate, W_up, Out");
     }
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(W_gate.shape[1]);
-    if (W_gate.shape[0] != K || W_up.shape[0] != K || W_up.shape[1] != N ||
+    if (M <= 0 || K <= 0 || N <= 0 || W_gate.shape[0] != K || W_up.shape[0] != K || W_up.shape[1] != N ||
         Out.shape[0] != M || Out.shape[1] != N) {
         throw AurexException("swiglu_gemm_bf16 dimension mismatch");
     }
@@ -2250,8 +2275,9 @@ void swiglu_gemm_packed_bf16(Context& ctx, const TensorView& A,
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(Out.shape[1]);
-    if (W_gate_up.shape[0] != K || W_gate_up.shape[1] != 2 * N || Out.shape[0] != M) {
-        throw AurexException("swiglu_gemm_packed_bf16 requires W_gate_up[K, 2*N]");
+    if (A.ndim != 2 || W_gate_up.ndim != 2 || Out.ndim != 2 || M <= 0 || K <= 0 || N <= 0 ||
+        W_gate_up.shape[0] != K || W_gate_up.shape[1] != 2 * N || Out.shape[0] != M) {
+        throw AurexException("swiglu_gemm_packed_bf16 requires 2D W_gate_up[K, 2*N] and positive dims");
     }
     const bf16* wg = W_gate_up.ptr<bf16>();
     const bf16* wu = wg + N;
@@ -2267,6 +2293,7 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& C, EpilogueKind epi,
                                 const TensorView* bias,
                                 const TensorView* residual) {
+    if (!cmd_list) throw AurexException("append_gemm_bf16_l0: null cmd_list");
     if (B.layout == BLayout::ColMajorNT ||
         epi == EpilogueKind::GELU || epi == EpilogueKind::BiasGELU ||
         epi == EpilogueKind::ReLU || epi == EpilogueKind::BiasReLU) {
@@ -2278,8 +2305,14 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     const int64_t K = A.shape[1];
     const int64_t N = B.shape[1];
     const bool aligned_fast = (M % kBM == 0) && (N % kBN == 0) && (K % kBK == 0);
+    const bool grf256_ptrs_ok =
+        ((reinterpret_cast<uintptr_t>(A.data) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(B.data) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(C.data) & 63u) == 0) &&
+        (!bias || !bias->valid() || ((reinterpret_cast<uintptr_t>(bias->data) & 63u) == 0)) &&
+        (!residual || !residual->valid() || ((reinterpret_cast<uintptr_t>(residual->data) & 63u) == 0));
     const bool grf256_elig =
-        (B.layout == BLayout::RowMajor) &&
+        (B.layout == BLayout::RowMajor) && grf256_ptrs_ok &&
         ((M == 64 && N % 64 == 0 && K % 64 == 0) ||
          (((M >= 128 && M % 128 == 0) || M >= 192) && N >= 128 && N % 32 == 0 && K % 32 == 0));
     const bool prefer_grf256 = grf256_elig && (!aligned_fast || M >= 2048 || (M * N >= 1024LL * 3072LL));
@@ -2465,9 +2498,20 @@ std::string append_swiglu_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cm
                                        const TensorView& Out,
                                        const TensorView* bias_gate,
                                        const TensorView* bias_up) {
+    if (!cmd_list) throw AurexException("append_swiglu_gemm_bf16_l0: null cmd_list");
+    if (!A.valid() || !W_gate.valid() || !W_up.valid() || !Out.valid() ||
+        A.ndim != 2 || W_gate.ndim != 2 || W_up.ndim != 2 || Out.ndim != 2 ||
+        A.dtype != DType::BF16 || W_gate.dtype != DType::BF16 ||
+        W_up.dtype != DType::BF16 || Out.dtype != DType::BF16) {
+        throw AurexException("append_swiglu_gemm_bf16_l0 requires valid 2D BF16 A, W_gate, W_up, Out");
+    }
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(W_gate.shape[1]);
+    if (M <= 0 || K <= 0 || N <= 0 || W_gate.shape[0] != K || W_up.shape[0] != K ||
+        W_up.shape[1] != N || Out.shape[0] != M || Out.shape[1] != N) {
+        throw AurexException("append_swiglu_gemm_bf16_l0 dimension mismatch");
+    }
     const bf16* bg_ptr = (bias_gate && bias_gate->valid()) ? bias_gate->ptr<bf16>() : nullptr;
     const bf16* bu_ptr = (bias_up && bias_up->valid()) ? bias_up->ptr<bf16>() : nullptr;
     return append_swiglu_gemm_bf16_l0_impl(ctx, cmd_list, A.ptr<bf16>(), W_gate.ptr<bf16>(),
@@ -2480,14 +2524,17 @@ std::string append_swiglu_gemm_packed_bf16_l0(Context& ctx, ze_command_list_hand
                                               const TensorView& W_gate_up,
                                               const TensorView& Out,
                                               const TensorView* bias_gate_up) {
+    if (!cmd_list) throw AurexException("append_swiglu_gemm_packed_bf16_l0: null cmd_list");
     if (!A.valid() || !W_gate_up.valid() || !Out.valid() ||
+        A.ndim != 2 || W_gate_up.ndim != 2 || Out.ndim != 2 ||
         A.dtype != DType::BF16 || W_gate_up.dtype != DType::BF16 || Out.dtype != DType::BF16) {
-        throw AurexException("append_swiglu_gemm_packed_bf16_l0 requires valid BF16 tensors");
+        throw AurexException("append_swiglu_gemm_packed_bf16_l0 requires valid 2D BF16 tensors");
     }
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(Out.shape[1]);
-    if (W_gate_up.shape[0] != K || W_gate_up.shape[1] != 2 * N || Out.shape[0] != M) {
+    if (M <= 0 || K <= 0 || N <= 0 || W_gate_up.shape[0] != K ||
+        W_gate_up.shape[1] != 2 * N || Out.shape[0] != M) {
         throw AurexException("append_swiglu_gemm_packed_bf16_l0 requires W_gate_up[K, 2*N]");
     }
     const bf16* wg = W_gate_up.ptr<bf16>();

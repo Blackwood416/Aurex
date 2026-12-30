@@ -3129,8 +3129,24 @@ GemmF16Dims validate_gemm_f16(const TensorView& A, const TensorView& B,
     d.K = static_cast<int>(A.shape[1]);
     d.N = static_cast<int>(d.is_nt ? B.shape[0] : B.shape[1]);
     const int64_t b_k = d.is_nt ? B.shape[1] : B.shape[0];
-    if (b_k != d.K || C.shape[0] != d.M || C.shape[1] != d.N) {
+    if (d.M <= 0 || d.N <= 0 || d.K <= 0 || b_k != d.K || C.shape[0] != d.M || C.shape[1] != d.N) {
         throw AurexException("gemm_f16 dimension mismatch");
+    }
+
+    switch (epi) {
+        case EpilogueKind::None:
+        case EpilogueKind::Bias:
+        case EpilogueKind::SiLU:
+        case EpilogueKind::BiasSiLU:
+        case EpilogueKind::ResidualAdd:
+        case EpilogueKind::BiasResidualAdd:
+        case EpilogueKind::GELU:
+        case EpilogueKind::BiasGELU:
+        case EpilogueKind::ReLU:
+        case EpilogueKind::BiasReLU:
+            break;
+        default:
+            throw AurexException("gemm_f16 unsupported epilogue");
     }
 
     const int e = static_cast<int>(epi);
@@ -3174,7 +3190,8 @@ void launch_cab4_epi_eager(Context& ctx, sycl::nd_range<1> ndr,
             q.parallel_for(ndr, F16Gemm128x256Cab4Res<IsNT, OutT, StreamB, L1StreamB>{ap, bp, cp, res_p, N, K, grid_n, swz}); break;
         case EpilogueKind::BiasResidualAdd:
             q.parallel_for(ndr, F16Gemm128x256Cab4BiasRes<IsNT, OutT, StreamB, L1StreamB>{ap, bp, cp, bias_p, res_p, N, K, grid_n, swz}); break;
-        default: break;
+        default:
+            throw AurexException("gemm_f16 cab4 unsupported epilogue");
     }
 }
 
@@ -3247,7 +3264,8 @@ std::string append_cab4_epi_l0(Context& ctx, ze_command_list_handle_t cmd_list,
             ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "c4e a7");
             ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "c4e a8");
             break;
-        default: break;
+        default:
+            throw AurexException("append_gemm_f16_l0 cab4 unsupported epilogue");
     }
     ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(cab4_epi)");
     ze_group_count_t disp{wgs, 1, 1};
@@ -4110,6 +4128,7 @@ std::string append_gemm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& A, const TensorView& B,
                                const TensorView& C, EpilogueKind epi,
                                const TensorView* bias, const TensorView* residual) {
+    if (!cmd_list) throw AurexException("append_gemm_f16_l0: null cmd_list");
     const auto d = validate_gemm_f16(A, B, C, epi, bias, residual);
     if (d.out_f32) {
         return append_gemm_f16_l0_typed<float>(ctx, cmd_list, A, B, C, epi, bias, residual, d);
@@ -4120,6 +4139,7 @@ std::string append_gemm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 std::string append_gemv_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& W_nk, const TensorView& x,
                                const TensorView& y) {
+    if (!cmd_list) throw AurexException("append_gemv_f16_l0: null cmd_list");
     if (!W_nk.valid() || !x.valid() || !y.valid() || W_nk.ndim != 2 ||
         W_nk.dtype != DType::F16 || x.dtype != DType::F16 || y.dtype != DType::F16) {
         throw AurexException("append_gemv_f16_l0 requires valid F16 W[N,K], x, y");

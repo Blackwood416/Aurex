@@ -4602,6 +4602,214 @@ void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool re
     }
 }
 
+
+static void test_batch2_moe_safety_regressions(Context& ctx) {
+    std::printf("[Test Batch2] MoE/Quant Safety Regressions (GDN odd heads, NN grouped N%%64!=0, offsets clamp, W8A16 L0, QSA D256)...\n");
+    DeviceArena arena(ctx, 32 * 1024 * 1024);
+
+    auto expect_throws = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const AurexException&) {
+            threw = true;
+        }
+        check_true(threw, msg);
+    };
+
+    // 1. GDN Chunk Scan XMX with odd heads=3, count=19 (verifies 8B-aligned kP=386 OWORD loads)
+    {
+        arena.reset();
+        const int heads = 3, count = 19, D = 128, P = 3 * D + 2;
+        std::vector<float> hP(static_cast<size_t>(count) * heads * P);
+        std::vector<float> hS0(static_cast<size_t>(heads) * D * D);
+        fill_f32(hP, 7101, -0.15f, 0.15f);
+        fill_f32(hS0, 7102, -0.1f, 0.1f);
+        for (int t = 0; t < count; ++t) {
+            for (int h = 0; h < heads; ++h) {
+                float* r = hP.data() + (static_cast<size_t>(t) * heads + h) * P;
+                r[3 * D + 0] = 0.25f; // beta
+                r[3 * D + 1] = 0.92f; // alpha (decay)
+            }
+        }
+        std::vector<float> refS = hS0;
+        std::vector<float> refOut(static_cast<size_t>(count) * heads * D, 0.0f);
+        for (int t = 0; t < count; ++t) {
+            for (int h = 0; h < heads; ++h) {
+                const float* r = hP.data() + (static_cast<size_t>(t) * heads + h) * P;
+                const float* q = r;
+                const float* k = r + D;
+                const float* v = r + 2 * D;
+                const float beta = r[3 * D + 0];
+                const float alpha = r[3 * D + 1];
+                float* S = refS.data() + static_cast<size_t>(h) * D * D;
+                for (int i = 0; i < D * D; ++i) S[i] *= alpha;
+                std::vector<float> ks(D, 0.0f);
+                for (int i = 0; i < D; ++i) {
+                    const float ki = k[i];
+                    for (int j = 0; j < D; ++j) ks[j] += ki * S[i * D + j];
+                }
+                std::vector<float> delta(D, 0.0f);
+                for (int j = 0; j < D; ++j) delta[j] = beta * (v[j] - ks[j]);
+                for (int i = 0; i < D; ++i) {
+                    const float ki = k[i];
+                    for (int j = 0; j < D; ++j) S[i * D + j] += ki * delta[j];
+                }
+                float* out = refOut.data() + (static_cast<size_t>(t) * heads + h) * D;
+                for (int i = 0; i < D; ++i) {
+                    const float qi = q[i];
+                    for (int j = 0; j < D; ++j) out[j] += qi * S[i * D + j];
+                }
+            }
+        }
+        auto dP = TensorView::make_3d(arena.allocate(hP.size() * 4), count, heads, P, DType::F32);
+        auto dS = TensorView::make_3d(arena.allocate(hS0.size() * 4), heads, D, D, DType::F32);
+        auto dO = TensorView::make_3d(arena.allocate(refOut.size() * 4), count, heads, D, DType::F32);
+        ctx.copy_sync(dP.data, hP.data(), dP.nbytes());
+        ctx.copy_sync(dS.data, hS0.data(), dS.nbytes());
+        gdn_chunk_scan_xmx_f32(ctx, dP, dS, dO, heads, count);
+        ctx.sync_compute();
+        std::vector<float> hO(refOut.size());
+        ctx.copy_sync(hO.data(), dO.data, dO.nbytes());
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < refOut.size(); ++i) {
+            check_true(std::isfinite(hO[i]), "Batch2 GDN odd-head output must be finite");
+            max_diff = std::max(max_diff, std::abs(hO[i] - refOut[i]));
+        }
+        check_true(max_diff < 5e-2f, "Batch2 GDN odd-head output mismatch vs CPU ref");
+    }
+
+    // 2. Non-transposed grouped_gemm_bf16 (N=96, N%64!=0) & grouped_swiglu_gemm_bf16 (I=96, I%64!=0)
+    // plus out-of-range offsets clamping guard.
+    {
+        arena.reset();
+        const int E = 2, T = 10, N = 96, K = 64;
+        std::vector<bf16> hA(T * K), hW(E * K * N);
+        fill_bf16(hA, 7201, -0.5f, 0.5f);
+        fill_bf16(hW, 7202, -0.5f, 0.5f);
+        std::vector<int32_t> hOff = {0, 4, 10};
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2), T, K, DType::BF16);
+        auto dW = TensorView::make_3d(arena.allocate(hW.size() * 2), E, K, N, DType::BF16);
+        auto dOff = TensorView::make_1d(arena.allocate(hOff.size() * 4), E + 1, DType::I32);
+        auto dC = TensorView::make_2d(arena.allocate(T * N * 2), T, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+        ctx.copy_sync(dOff.data, hOff.data(), dOff.nbytes());
+        grouped_gemm_bf16(ctx, dA, dW, dOff, dC, false, nullptr);
+        ctx.sync_compute();
+        std::vector<bf16> hC(T * N);
+        ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+        for (int e = 0; e < E; ++e) {
+            for (int r = hOff[e]; r < hOff[e + 1]; ++r) {
+                for (int n = 0; n < N; ++n) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        acc += static_cast<float>(hA[r * K + k]) *
+                               static_cast<float>(hW[(e * K + k) * N + n]);
+                    }
+                    check_true(std::abs(static_cast<float>(hC[r * N + n]) - acc) < 0.08f + 0.02f * std::abs(acc),
+                               "Batch2 NN grouped_gemm_bf16 N=96 mismatch");
+                }
+            }
+        }
+
+        // Clamped out-of-range offsets must not page fault
+        std::vector<int32_t> badOff = {-5, 4, 999};
+        ctx.copy_sync(dOff.data, badOff.data(), dOff.nbytes());
+        grouped_gemm_bf16(ctx, dA, dW, dOff, dC, false, nullptr);
+        ctx.sync_compute();
+
+        // Grouped SwiGLU NN with I=96 (I%64!=0)
+        const int I = 96;
+        std::vector<bf16> hWsw(E * K * (2 * I));
+        fill_bf16(hWsw, 7205, -0.4f, 0.4f);
+        auto dWsw = TensorView::make_3d(arena.allocate(hWsw.size() * 2), E, K, 2 * I, DType::BF16);
+        auto dOsw = TensorView::make_2d(arena.allocate(T * I * 2), T, I, DType::BF16);
+        ctx.copy_sync(dWsw.data, hWsw.data(), dWsw.nbytes());
+        ctx.copy_sync(dOff.data, hOff.data(), dOff.nbytes());
+        grouped_swiglu_gemm_bf16(ctx, dA, dWsw, dOff, dOsw, false);
+        ctx.sync_compute();
+        std::vector<bf16> hOsw(T * I);
+        ctx.copy_sync(hOsw.data(), dOsw.data, dOsw.nbytes());
+        for (int e = 0; e < E; ++e) {
+            for (int r = hOff[e]; r < hOff[e + 1]; ++r) {
+                for (int i = 0; i < I; ++i) {
+                    float g = 0.0f, u = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        const float av = static_cast<float>(hA[r * K + k]);
+                        g += av * static_cast<float>(hWsw[(e * K + k) * (2 * I) + i]);
+                        u += av * static_cast<float>(hWsw[(e * K + k) * (2 * I) + I + i]);
+                    }
+                    const float ref = (g / (1.0f + std::exp(-g))) * u;
+                    check_true(std::abs(static_cast<float>(hOsw[r * I + i]) - ref) < 0.08f + 0.03f * std::abs(ref),
+                               "Batch2 NN grouped_swiglu_gemm_bf16 I=96 mismatch");
+                }
+            }
+        }
+    }
+
+    // 3. Positive dimension guards (K==0 / N==0) and L0 W8A16 IO + null cmd_list validation
+    {
+        arena.reset();
+        void* p = arena.allocate(64 * 64 * 2);
+        auto dW0 = TensorView::make_2d(p, 64, 0, DType::I8);
+        auto dS0 = TensorView::make_2d(p, 64, 0, DType::F32);
+        auto dX0 = TensorView::make_2d(p, 1, 0, DType::BF16);
+        auto dY0 = TensorView::make_2d(p, 1, 64, DType::BF16);
+        expect_throws([&]() { gemv_w8a16_bf16(ctx, dW0, dS0, dX0, dY0, 64); },
+                      "Batch2 gemv_w8a16_bf16 must reject K==0");
+
+        auto dW = TensorView::make_2d(arena.allocate(64 * 64), 64, 64, DType::I8);
+        auto dS = TensorView::make_2d(arena.allocate(64 * 4), 64, 1, DType::F32);
+        auto dX_bad = TensorView::make_2d(arena.allocate(64 * 2), 1, 32, DType::BF16);
+        auto dY = TensorView::make_2d(arena.allocate(64 * 2), 1, 64, DType::BF16);
+        ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create b2");
+        expect_throws([&]() { detail::append_gemv_w8a16_bf16_l0(ctx, nullptr, dW, dS, dY, dY, 64); },
+                      "Batch2 append_gemv_w8a16_bf16_l0 must reject null cmd_list");
+        expect_throws([&]() { detail::append_gemv_w8a16_bf16_l0(ctx, cl, dW, dS, dX_bad, dY, 64); },
+                      "Batch2 append_gemv_w8a16_bf16_l0 must reject mismatched x");
+        expect_throws([&]() { detail::append_gemm_w8a16_bf16_l0(ctx, cl, dX_bad, dW, dS, dY, 64); },
+                      "Batch2 append_gemm_w8a16_bf16_l0 must reject mismatched A");
+        zeCommandListDestroy(cl);
+    }
+
+    // 4. QSA D256 prefill host upper-bound checks & device OOB active_blocks safety
+    {
+        arena.reset();
+        const int count = 4, num_heads = 4, kv_heads = 1, max_seq = 16, D = 256;
+        auto* dQ = static_cast<bf16*>(arena.allocate(count * num_heads * D * 2));
+        auto* dK = static_cast<bf16*>(arena.allocate(kv_heads * max_seq * D * 2));
+        auto* dV = static_cast<bf16*>(arena.allocate(kv_heads * max_seq * D * 2));
+        auto* dO = static_cast<bf16*>(arena.allocate(count * num_heads * D * 2));
+        ctx.sycl_queue().memset(dQ, 0, count * num_heads * D * 2);
+        ctx.sycl_queue().memset(dK, 0, kv_heads * max_seq * D * 2);
+        ctx.sycl_queue().memset(dV, 0, kv_heads * max_seq * D * 2);
+        ctx.sync_compute();
+
+        expect_throws([&]() {
+            sdpa_prefill_qsa_d256_bf16(ctx, dQ, dK, dV, DType::BF16, nullptr, nullptr, nullptr, dO,
+                                       nullptr, 0, nullptr, count, num_heads, kv_heads, max_seq, 14, 16, 1.0f / 16.0f);
+        }, "Batch2 QSA D256 must reject start_pos + count > max_seq_len");
+
+        expect_throws([&]() {
+            sdpa_prefill_qsa_d256_bf16(ctx, dQ, dK, dV, DType::BF16, nullptr, nullptr, nullptr, dO,
+                                       nullptr, 0, nullptr, count, num_heads, kv_heads, max_seq, 12, 2, 1.0f / 16.0f);
+        }, "Batch2 QSA D256 must reject null active_blocks when sparse");
+
+        // Device OOB block index in active_blocks must be guarded without page fault
+        std::vector<int32_t> hBlks(count * 2, 9999);
+        auto* dBlks = static_cast<int32_t*>(arena.allocate(hBlks.size() * 4));
+        ctx.copy_sync(dBlks, hBlks.data(), hBlks.size() * 4);
+        sdpa_prefill_qsa_d256_bf16(ctx, dQ, dK, dV, DType::BF16, nullptr, nullptr, nullptr, dO,
+                                   dBlks, 2, nullptr, count, num_heads, kv_heads, max_seq, 12, 2, 1.0f / 16.0f);
+        ctx.sync_compute();
+    }
+
+    std::printf("  [PASS] Test Batch2 (MoE/Quant/GDN/QSA safety regressions: 0 errors)\n");
+}
+
 int main(int argc, char** argv) {
     try {
         bool do_bench = false;
@@ -4653,6 +4861,7 @@ int main(int argc, char** argv) {
             test_pair_replay<2048, 256>(ctx);
             test_sdpa_prefill_qsa_d256(ctx);
             test_wave1_to_3_tg_ops(ctx);
+            test_batch2_moe_safety_regressions(ctx);
         }
 
         if (do_bench_35b) {

@@ -1852,13 +1852,73 @@ struct Bf16Gemm128x256Cab4BiasRes {
 //   2 = 128x128 SB 16KB WG=32 M-guarded (M>64, N%128==0, K%32==0)
 //   3 =  64x64  BK64 32KB WG=32 (M%64==0, N%64==0, K%64==0, M<=64)
 //   6 = 128x256 cab4 48KB WG=32 Stream-B (LM-head M==128, N>=8192, K%64==0)
-inline int select_grf256_mode(int64_t M, int64_t N, int64_t K) noexcept {
-    if (M <= 64 && (M % 64 == 0) && (N % 64 == 0) && (K % 64 == 0)) return 3;
-    if ((M == 128) && (N >= 8192) && (N % 256 == 0) && (K % 64 == 0)) return 6;
-    if ((M >= 512) && (M % 128 == 0) && (N % 256 == 0) && (K % 64 == 0)) return 7;
-    if ((M % 256 == 0) && (N % 128 == 0) && (K % 64 == 0)) return 0;
-    if ((M % 128 == 0) && (N % 128 == 0) && (K % 32 == 0)) return 1;
-    return 2; // GuardM 128x128 (e.g. 300x2560x1024)
+inline int select_grf256_mode(int64_t M, int64_t N, int64_t K,
+                              bool a_aligned128 = true, bool b_aligned128 = true) noexcept {
+    if (a_aligned128 && b_aligned128 && M <= 64 && (M % 64 == 0) && (N % 64 == 0) && (K % 64 == 0)) return 3;
+    if (b_aligned128 && (M == 128) && (N >= 8192) && (N % 256 == 0) && (K % 64 == 0)) return 6;
+    if (b_aligned128 && (M >= 512) && (M % 128 == 0) && (N % 256 == 0) && (K % 64 == 0)) return 7;
+    if (b_aligned128 && (M % 256 == 0) && (N % 128 == 0) && (K % 64 == 0)) return 0;
+    if (b_aligned128 && (M % 128 == 0) && (N % 128 == 0) && (K % 32 == 0)) return 1;
+    return 2; // GuardM 128x128 (64B-aligned A/B/C, M > 0, N % 32 == 0, K % 32 == 0)
+}
+
+inline int validate_bf16_gemm_grf256(const TensorView& A, const TensorView& B, const TensorView& C,
+                                     EpilogueKind epi, const TensorView* bias,
+                                     const TensorView* residual, const char* op_name) {
+    if (!A.valid() || !B.valid() || !C.valid() || A.ndim != 2 || B.ndim != 2 || C.ndim != 2) {
+        throw AurexException(std::string(op_name) + " requires valid 2D tensors A[M,K], B[K,N], C[M,N]");
+    }
+    if (A.dtype != DType::BF16 || B.dtype != DType::BF16 || C.dtype != DType::BF16 ||
+        B.layout != BLayout::RowMajor) {
+        throw AurexException(std::string(op_name) + " requires RowMajor BF16 A, B, C");
+    }
+    const int64_t M = A.shape[0];
+    const int64_t K = A.shape[1];
+    const int64_t N = B.shape[1];
+    if (M <= 0 || K <= 0 || N <= 0 || B.shape[0] != K || C.shape[0] != M || C.shape[1] != N) {
+        throw AurexException(std::string(op_name) + " requires positive matching dimensions");
+    }
+    if ((N % 32) != 0 || (K % 32) != 0) {
+        throw AurexException(std::string(op_name) + " requires N % 32 == 0 and K % 32 == 0");
+    }
+    switch (epi) {
+        case EpilogueKind::None:
+        case EpilogueKind::Bias:
+        case EpilogueKind::SiLU:
+        case EpilogueKind::BiasSiLU:
+        case EpilogueKind::ResidualAdd:
+        case EpilogueKind::BiasResidualAdd:
+            break;
+        default:
+            throw AurexException(std::string(op_name) + ": unsupported epilogue");
+    }
+    const bool needs_bias = (epi == EpilogueKind::Bias || epi == EpilogueKind::BiasSiLU ||
+                             epi == EpilogueKind::BiasResidualAdd);
+    const bool needs_res = (epi == EpilogueKind::ResidualAdd ||
+                            epi == EpilogueKind::BiasResidualAdd);
+    if (needs_bias && (!bias || !bias->valid() || bias->dtype != DType::BF16 || bias->numel() < N)) {
+        throw AurexException(std::string(op_name) + " epilogue requires valid BF16 bias[N]");
+    }
+    if (needs_res && (!residual || !residual->valid() || residual->dtype != DType::BF16 ||
+                      residual->numel() < C.numel())) {
+        throw AurexException(std::string(op_name) + " epilogue requires valid BF16 residual[M,N]");
+    }
+    const bool a128 = ((reinterpret_cast<uintptr_t>(A.data) & 127u) == 0);
+    const bool b128 = ((reinterpret_cast<uintptr_t>(B.data) & 127u) == 0);
+    const int mode = select_grf256_mode(M, N, K, a128, b128);
+    const uintptr_t c_align_mask = (mode == 3) ? 31u : 63u;
+    if (((reinterpret_cast<uintptr_t>(A.data) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(B.data) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(C.data) & c_align_mask) != 0)) {
+        throw AurexException(std::string(op_name) + " requires 64B-aligned A/B and aligned C buffers");
+    }
+    if (needs_bias && ((reinterpret_cast<uintptr_t>(bias->data) & c_align_mask) != 0)) {
+        throw AurexException(std::string(op_name) + " requires aligned bias buffer");
+    }
+    if (needs_res && ((reinterpret_cast<uintptr_t>(residual->data) & c_align_mask) != 0)) {
+        throw AurexException(std::string(op_name) + " requires aligned residual buffer");
+    }
+    return mode;
 }
 
 template <int Mode, EpilogueKind Epi>
@@ -2337,12 +2397,7 @@ void dispatch_mode_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 void gemm_bf16_grf256(Context& ctx, const TensorView& A, const TensorView& B,
                       const TensorView& C, EpilogueKind epi,
                       const TensorView* bias, const TensorView* residual) {
-    if (!A.valid() || !B.valid() || !C.valid() || A.dtype != DType::BF16 ||
-        B.dtype != DType::BF16 || C.dtype != DType::BF16 || B.layout != BLayout::RowMajor) {
-        throw AurexException("gemm_bf16_grf256 requires RowMajor BF16 A, B, C");
-    }
-    const int64_t M = A.shape[0], K = A.shape[1], N = B.shape[1];
-    const int mode = select_grf256_mode(M, N, K);
+    const int mode = validate_bf16_gemm_grf256(A, B, C, epi, bias, residual, "gemm_bf16_grf256");
     if (mode == 7) dispatch_mode_eager<7>(ctx, A, B, C, epi, bias, residual);
     else if (mode == 6) dispatch_mode_eager<6>(ctx, A, B, C, epi, bias, residual);
     else if (mode == 3) dispatch_mode_eager<3>(ctx, A, B, C, epi, bias, residual);
@@ -2358,8 +2413,8 @@ std::string append_gemm_bf16_grf256_l0(Context& ctx, ze_command_list_handle_t cm
                                        const TensorView& C, EpilogueKind epi,
                                        const TensorView* bias,
                                        const TensorView* residual) {
-    const int64_t M = A.shape[0], K = A.shape[1], N = B.shape[1];
-    const int mode = select_grf256_mode(M, N, K);
+    if (!cmd_list) throw AurexException("append_gemm_bf16_grf256_l0: null cmd_list");
+    const int mode = validate_bf16_gemm_grf256(A, B, C, epi, bias, residual, "append_gemm_bf16_grf256_l0");
     if (mode == 7) {
         dispatch_mode_l0<7>(ctx, cmd_list, A, B, C, epi, bias, residual);
         return std::string("gemm_bf16_grf256_cab4_128x256[") + epilogue_name(epi) + "]";

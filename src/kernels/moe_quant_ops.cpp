@@ -174,8 +174,12 @@ SYCL_ESIMD_FUNCTION inline void grouped_gemm_bf16_large_body(
     int e_start = 0;
     int e_end = 0;
     for (int e = 0; e < num_experts; ++e) {
-        const int s = offsets[e];
-        const int t = offsets[e + 1];
+        int s = offsets[e];
+        int t = offsets[e + 1];
+        if (s < 0) s = 0;
+        if (s > total_tokens) s = total_tokens;
+        if (t < s) t = s;
+        if (t > total_tokens) t = total_tokens;
         const int cnt = t - s;
         const int tiles = (cnt > 0) ? ((cnt + kGgLBM - 1) / kGgLBM) : 0;
         if (m_tile_idx < tile_acc + tiles) {
@@ -242,7 +246,11 @@ SYCL_ESIMD_FUNCTION inline void grouped_gemm_bf16_large_body(
 
     auto noop = []() SYCL_ESIMD_FUNCTION {};
 
-    const bool full_tile = (n_base + kGgLBN <= N) &&
+    const bool full_ptr_ok =
+        ((reinterpret_cast<uintptr_t>(A) & 63u) == 0) &&
+        (TransB ? ((reinterpret_cast<uintptr_t>(W) & 63u) == 0)
+                : ((reinterpret_cast<uintptr_t>(W) & 127u) == 0));
+    const bool full_tile = full_ptr_ok && (n_base + kGgLBN <= N) &&
                            ((K & 31) == 0) && ((N & 63) == 0);
 
     if (full_tile) {
@@ -660,8 +668,12 @@ SYCL_ESIMD_FUNCTION inline void grouped_gemm_bf16_small_body(
     int e_start = 0;
     int e_end = 0;
     for (int e = 0; e < num_experts; ++e) {
-        const int s = offsets[e];
-        const int t = offsets[e + 1];
+        int s = offsets[e];
+        int t = offsets[e + 1];
+        if (s < 0) s = 0;
+        if (s > total_tokens) s = total_tokens;
+        if (t < s) t = s;
+        if (t > total_tokens) t = total_tokens;
         const int cnt = t - s;
         const int tiles = (cnt > 0) ? ((cnt + kGgSBM - 1) / kGgSBM) : 0;
         if (m_tile_idx < tile_acc + tiles) {
@@ -687,14 +699,19 @@ SYCL_ESIMD_FUNCTION inline void grouped_gemm_bf16_small_body(
     const uint16_t* a_u16 = reinterpret_cast<const uint16_t*>(A);
     const uint16_t* w_e = reinterpret_cast<const uint16_t*>(W) +
                           static_cast<size_t>(expert_id) * static_cast<size_t>(N) * K;
-    const bool k_aligned8 = ((K & 7) == 0);
-    const bool n_aligned8 = ((N & 7) == 0);
+    const bool k_aligned8 = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0) &&
+                            (!TransB || ((reinterpret_cast<uintptr_t>(W) & 15u) == 0));
+    const bool n_aligned8 = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0);
 
     esimd_simd<float, 64> acc[2][2];
     acc[0][0] = 0.0f; acc[0][1] = 0.0f;
     acc[1][0] = 0.0f; acc[1][1] = 0.0f;
 
-    const bool fast_tile = (n_base + kGgSBN <= N) && ((K & 31) == 0);
+    const bool fast_ptr_ok =
+        ((reinterpret_cast<uintptr_t>(A) & 63u) == 0) &&
+        (TransB ? ((reinterpret_cast<uintptr_t>(W) & 31u) == 0)
+                : (((N & 63) == 0) && ((reinterpret_cast<uintptr_t>(W) & 127u) == 0)));
+    const bool fast_tile = fast_ptr_ok && (n_base + kGgSBN <= N) && ((K & 31) == 0);
     if (fast_tile) {
         const size_t k_stride = static_cast<size_t>(K);
         const size_t n_stride = static_cast<size_t>(N);
@@ -1127,8 +1144,12 @@ SYCL_ESIMD_FUNCTION inline void grouped_swiglu_gemm_bf16_body(
     int e_start = 0;
     int e_end = 0;
     for (int e = 0; e < num_experts; ++e) {
-        const int s = offsets[e];
-        const int t = offsets[e + 1];
+        int s = offsets[e];
+        int t = offsets[e + 1];
+        if (s < 0) s = 0;
+        if (s > total_tokens) s = total_tokens;
+        if (t < s) t = s;
+        if (t > total_tokens) t = total_tokens;
         const int cnt = t - s;
         const int tiles = (cnt > 0) ? ((cnt + kGgSBM - 1) / kGgSBM) : 0;
         if (m_tile_idx < tile_acc + tiles) {
@@ -1155,14 +1176,19 @@ SYCL_ESIMD_FUNCTION inline void grouped_swiglu_gemm_bf16_body(
     const uint16_t* a_u16 = reinterpret_cast<const uint16_t*>(A);
     const uint16_t* w_e = reinterpret_cast<const uint16_t*>(W) +
                           static_cast<size_t>(expert_id) * static_cast<size_t>(N2) * K;
-    const bool k_aligned8 = ((K & 7) == 0);
-    const bool i_aligned8 = ((I & 7) == 0);
+    const bool k_aligned8 = ((K & 7) == 0) && ((reinterpret_cast<uintptr_t>(A) & 15u) == 0) &&
+                            (!TransB || ((reinterpret_cast<uintptr_t>(W) & 15u) == 0));
+    const bool i_aligned8 = ((I & 7) == 0) && ((reinterpret_cast<uintptr_t>(W) & 15u) == 0);
 
     esimd_simd<float, 64> acc[2][2];
     acc[0][0] = 0.0f; acc[0][1] = 0.0f;
     acc[1][0] = 0.0f; acc[1][1] = 0.0f;
 
-    const bool fast_tile = (n_base + kOutBN <= I) && ((K & 31) == 0);
+    const bool fast_ptr_ok =
+        ((reinterpret_cast<uintptr_t>(A) & 63u) == 0) &&
+        (TransB ? ((reinterpret_cast<uintptr_t>(W) & 31u) == 0)
+                : (((I & 63) == 0) && ((reinterpret_cast<uintptr_t>(W) & 127u) == 0)));
+    const bool fast_tile = fast_ptr_ok && (n_base + kOutBN <= I) && ((K & 31) == 0);
     if (fast_tile) {
         const size_t k_stride = static_cast<size_t>(K);
         const size_t n2_stride = static_cast<size_t>(N2);
@@ -1541,8 +1567,12 @@ struct GroupedSwigluGemmLargeBf16Kernel {
         int e_start = 0;
         int e_end = 0;
         for (int e = 0; e < num_experts; ++e) {
-            const int s = offsets[e];
-            const int t = offsets[e + 1];
+            int s = offsets[e];
+            int t = offsets[e + 1];
+            if (s < 0) s = 0;
+            if (s > total_tokens) s = total_tokens;
+            if (t < s) t = s;
+            if (t > total_tokens) t = total_tokens;
             const int cnt = t - s;
             const int tiles = (cnt > 0) ? ((cnt + kGgLBM - 1) / kGgLBM) : 0;
             if (m_tile_idx < tile_acc + tiles) {
@@ -4466,7 +4496,8 @@ void validate_grouped_gemm(const TensorView& A, const TensorView& W,
     num_experts = static_cast<int>(W.shape[0]);
     N = trans_b ? static_cast<int>(W.shape[1]) : static_cast<int>(W.shape[2]);
     const int w_k = trans_b ? static_cast<int>(W.shape[2]) : static_cast<int>(W.shape[1]);
-    if (w_k != K || offsets.shape[0] != num_experts + 1 || C.shape[0] != total_tokens || C.shape[1] != N) {
+    if (total_tokens < 0 || num_experts < 0 || N <= 0 || K <= 0 ||
+        w_k != K || offsets.shape[0] != num_experts + 1 || C.shape[0] != total_tokens || C.shape[1] != N) {
         throw AurexException("grouped_gemm_bf16 dimension mismatch");
     }
     if (bias && bias->valid()) {
@@ -4493,6 +4524,9 @@ void validate_w8a16_common(const TensorView& W_q, const TensorView& scales,
     }
     N = static_cast<int>(W_q.shape[0]);
     K = static_cast<int>(W_q.shape[1]);
+    if (N <= 0 || K <= 0) {
+        throw AurexException("W8A16 requires positive N and K");
+    }
     const int num_groups = (K + group_size - 1) / group_size;
     if (scales.shape[0] != N || scales.shape[1] != num_groups) {
         throw AurexException("W8A16 scales shape must be [N, ceil(K / group_size)]");
@@ -4525,7 +4559,7 @@ void validate_w8a8(const TensorView& A_q, const TensorView& a_scales,
     M = static_cast<int>(A_q.shape[0]);
     K = static_cast<int>(A_q.shape[1]);
     N = static_cast<int>(W_q.shape[0]);
-    if (W_q.shape[1] != K || a_scales.numel() < M || w_scales.numel() < N ||
+    if (M <= 0 || N <= 0 || K <= 0 || W_q.shape[1] != K || a_scales.numel() < M || w_scales.numel() < N ||
         C.shape[0] != M || C.shape[1] != N) {
         throw AurexException("gemm_w8a8_bf16 dimension mismatch");
     }
@@ -4534,6 +4568,38 @@ void validate_w8a8(const TensorView& A_q, const TensorView& a_scales,
             throw AurexException("gemm_w8a8_bf16 bias must be BF16[N] or F32[N]");
         }
     }
+}
+
+inline void validate_w8a16_gemv_io(const TensorView& x, const TensorView& y,
+                                   int N, int K, const char* op_name, int& rows_out) {
+    if (!x.valid() || !y.valid() || x.dtype != DType::BF16 ||
+        (y.dtype != DType::BF16 && y.dtype != DType::F32)) {
+        throw AurexException(std::string(op_name) + " requires valid BF16 x and BF16/F32 y");
+    }
+    if ((x.ndim != 1 && x.ndim != 2) || (y.ndim != 1 && y.ndim != 2)) {
+        throw AurexException(std::string(op_name) + " requires 1D or 2D x and y");
+    }
+    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    const int x_k = (x.ndim == 1) ? static_cast<int>(x.shape[0]) : static_cast<int>(x.shape[1]);
+    const int y_rows = (y.ndim == 1) ? 1 : static_cast<int>(y.shape[0]);
+    const int y_n = (y.ndim == 1) ? static_cast<int>(y.shape[0]) : static_cast<int>(y.shape[1]);
+    if (rows <= 0 || x_k != K || y_rows != rows || y_n != N) {
+        throw AurexException(std::string(op_name) + " x/y dimension mismatch");
+    }
+    rows_out = rows;
+}
+
+inline void validate_w8a16_gemm_io(const TensorView& A, const TensorView& C,
+                                   int N, int K, const char* op_name, int& M_out) {
+    if (!A.valid() || !C.valid() || A.ndim != 2 || C.ndim != 2 || A.dtype != DType::BF16 ||
+        (C.dtype != DType::BF16 && C.dtype != DType::F32)) {
+        throw AurexException(std::string(op_name) + " requires 2D BF16 A and BF16/F32 C");
+    }
+    const int M = static_cast<int>(A.shape[0]);
+    if (M <= 0 || A.shape[1] != K || C.shape[0] != M || C.shape[1] != N) {
+        throw AurexException(std::string(op_name) + " dimension mismatch");
+    }
+    M_out = M;
 }
 
 // =========================================================================
@@ -5110,13 +5176,16 @@ void grouped_swiglu_gemm_bf16(Context& ctx,
     const int I = static_cast<int>(Out.shape[1]);
     const int w_n2 = static_cast<int>(trans_b ? W.shape[1] : W.shape[2]);
     const int w_k = static_cast<int>(trans_b ? W.shape[2] : W.shape[1]);
-    if (Out.shape[0] != total_tokens || offsets.shape[0] != num_experts + 1 ||
+    if (total_tokens < 0 || num_experts < 0 || Out.shape[0] != total_tokens || offsets.shape[0] != num_experts + 1 ||
         w_n2 != 2 * I || w_k != K || I <= 0 || K <= 0) {
         throw AurexException("grouped_swiglu_gemm_bf16 dimension mismatch");
     }
     if (total_tokens == 0 || num_experts == 0) return;
 
-    if (trans_b && (total_tokens >= num_experts * 96) && (I >= 128) && ((I & 127) == 0) && ((K & 31) == 0)) {
+    const bool large_ptrs_ok =
+        ((reinterpret_cast<uintptr_t>(A.data) & 63u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(W.data) & 63u) == 0);
+    if (trans_b && large_ptrs_ok && (total_tokens >= num_experts * 96) && (I >= 128) && ((I & 127) == 0) && ((K & 31) == 0)) {
         const int grid_n = I / 128;
         const int max_m_tiles = (total_tokens / kGgLBM) + num_experts;
         auto ndr = sycl::nd_range<1>(
@@ -5157,17 +5226,8 @@ void gemv_w8a16_bf16(Context& ctx,
                      const TensorView* bias) {
     int N = 0, K = 0;
     validate_w8a16_common(W_q, scales, group_size, zero_points, bias, N, K);
-    if (!x.valid() || !y.valid() || x.dtype != DType::BF16 ||
-        (y.dtype != DType::BF16 && y.dtype != DType::F32)) {
-        throw AurexException("gemv_w8a16_bf16 requires BF16 x and BF16/F32 y");
-    }
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
-    const int x_k = (x.ndim == 1) ? static_cast<int>(x.shape[0]) : static_cast<int>(x.shape[1]);
-    const int y_rows = (y.ndim == 1) ? 1 : static_cast<int>(y.shape[0]);
-    const int y_n = (y.ndim == 1) ? static_cast<int>(y.shape[0]) : static_cast<int>(y.shape[1]);
-    if (x_k != K || y_rows != rows || y_n != N) {
-        throw AurexException("gemv_w8a16_bf16 x/y dimension mismatch");
-    }
+    int rows = 0;
+    validate_w8a16_gemv_io(x, y, N, K, "gemv_w8a16_bf16", rows);
 
     const int flags = make_w8a16_flags(W_q, scales, y, zero_points, bias);
     const bool is_u8 = (W_q.dtype == DType::U8);
@@ -5301,14 +5361,8 @@ void gemm_w8a16_bf16(Context& ctx,
                      const TensorView* bias) {
     int N = 0, K = 0;
     validate_w8a16_common(W_q, scales, group_size, zero_points, bias, N, K);
-    if (!A.valid() || !C.valid() || A.ndim != 2 || C.ndim != 2 || A.dtype != DType::BF16 ||
-        (C.dtype != DType::BF16 && C.dtype != DType::F32)) {
-        throw AurexException("gemm_w8a16_bf16 requires 2D BF16 A and BF16/F32 C");
-    }
-    const int M = static_cast<int>(A.shape[0]);
-    if (A.shape[1] != K || C.shape[0] != M || C.shape[1] != N) {
-        throw AurexException("gemm_w8a16_bf16 dimension mismatch");
-    }
+    int M = 0;
+    validate_w8a16_gemm_io(A, C, N, K, "gemm_w8a16_bf16", M);
 
     const int flags = make_w8a16_flags(W_q, scales, C, zero_points, bias);
     const bool is_u8 = (W_q.dtype == DType::U8);
@@ -5655,6 +5709,7 @@ std::string append_grouped_gemm_bf16_l0(Context& ctx,
                                         const TensorView& C,
                                         bool trans_b,
                                         const TensorView* bias) {
+    if (!cmd_list) throw AurexException("append_grouped_gemm_bf16_l0: null cmd_list");
     int num_experts = 0, total_tokens = 0, N = 0, K = 0;
     validate_grouped_gemm(A, W, offsets, C, trans_b, bias, num_experts, total_tokens, N, K);
     if (total_tokens == 0 || num_experts == 0) return "grouped_gemm_noop";
@@ -5688,9 +5743,10 @@ std::string append_gemv_w8a16_bf16_l0(Context& ctx,
                                       int group_size,
                                       const TensorView* zero_points,
                                       const TensorView* bias) {
-    int N = 0, K = 0;
+    if (!cmd_list) throw AurexException("append_gemv_w8a16_bf16_l0: null cmd_list");
+    int N = 0, K = 0, rows = 0;
     validate_w8a16_common(W_q, scales, group_size, zero_points, bias, N, K);
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    validate_w8a16_gemv_io(x, y, N, K, "append_gemv_w8a16_bf16_l0", rows);
     const int flags = make_w8a16_flags(W_q, scales, y, zero_points, bias);
     const bool is_u8 = (W_q.dtype == DType::U8);
     const bool scale_bf16 = (scales.dtype == DType::BF16);
@@ -5736,9 +5792,10 @@ std::string append_gemm_w8a16_bf16_l0(Context& ctx,
                                       int group_size,
                                       const TensorView* zero_points,
                                       const TensorView* bias) {
-    int N = 0, K = 0;
+    if (!cmd_list) throw AurexException("append_gemm_w8a16_bf16_l0: null cmd_list");
+    int N = 0, K = 0, M = 0;
     validate_w8a16_common(W_q, scales, group_size, zero_points, bias, N, K);
-    const int M = static_cast<int>(A.shape[0]);
+    validate_w8a16_gemm_io(A, C, N, K, "append_gemm_w8a16_bf16_l0", M);
     const int flags = make_w8a16_flags(W_q, scales, C, zero_points, bias);
     const bool is_u8 = (W_q.dtype == DType::U8);
     const bool scale_bf16 = (scales.dtype == DType::BF16);
@@ -5891,6 +5948,7 @@ std::string append_gemm_w8a8_bf16_l0(Context& ctx,
                                      const TensorView& w_scales,
                                      const TensorView& C,
                                      const TensorView* bias) {
+    if (!cmd_list) throw AurexException("append_gemm_w8a8_bf16_l0: null cmd_list");
     int M = 0, N = 0, K = 0;
     validate_w8a8(A_q, a_scales, W_q, w_scales, C, bias, M, N, K);
 
@@ -6047,7 +6105,17 @@ struct EsimdSdpaPrefillQsaD256Kernel {
         if (valid_counts != nullptr) {
             num_active_blocks = valid_counts[row * 2 + 0];
             tail_len = valid_counts[row * 2 + 1];
+            if (num_active_blocks < 0) num_active_blocks = 0;
+            if (tail_len < 0) tail_len = 0;
             is_sparse = (num_active_blocks >= block_topk);
+            if (is_sparse) {
+                if (active_blocks == nullptr || active_blocks_stride <= 0) {
+                    num_active_blocks = 0;
+                    is_sparse = false;
+                } else if (num_active_blocks > active_blocks_stride) {
+                    num_active_blocks = active_blocks_stride;
+                }
+            }
             tail_start = (start_pos + row + 1) - tail_len;
         } else {
             const int visible_len = start_pos + row + 1;
@@ -6095,7 +6163,7 @@ struct EsimdSdpaPrefillQsaD256Kernel {
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
 
         auto load_k_u32 = [&](int tok) SYCL_ESIMD_FUNCTION -> esimd_simd<uint32_t, 32> {
-            if (tok < 0) return esimd_simd<uint32_t, 32>(0u);
+            if (tok < 0 || tok >= max_seq_len) return esimd_simd<uint32_t, 32>(0u);
             const size_t elem_off = kv_head_elem_base + static_cast<size_t>(tok) * kD + d_base;
             if constexpr (KvIsInt8) {
                 const float ks = k_scale[kv_head_tok_base + tok];
@@ -6108,7 +6176,7 @@ struct EsimdSdpaPrefillQsaD256Kernel {
         };
 
         auto load_v_bf16 = [&](int tok) SYCL_ESIMD_FUNCTION -> esimd_simd<bf16, 64> {
-            if (tok < 0) return esimd_simd<bf16, 64>(bf16(0.0f));
+            if (tok < 0 || tok >= max_seq_len) return esimd_simd<bf16, 64>(bf16(0.0f));
             const size_t elem_off = kv_head_elem_base + static_cast<size_t>(tok) * kD + d_base;
             if constexpr (KvIsInt8) {
                 const float vs = v_scale[kv_head_tok_base + tok];
@@ -6304,8 +6372,18 @@ void sdpa_prefill_qsa_d256_bf16(
     float scale) {
     if (count <= 0) return;
     if (!Q || !K || !V || !O || num_heads <= 0 || kv_heads <= 0 ||
-        (num_heads % kv_heads) != 0 || max_seq_len <= 0) {
+        (num_heads % kv_heads) != 0 || max_seq_len <= 0 ||
+        start_pos < 0 || start_pos > max_seq_len || count > max_seq_len - start_pos ||
+        block_topk < 0) {
         throw AurexException("sdpa_prefill_qsa_d256_bf16 invalid arguments");
+    }
+    const bool may_be_sparse =
+        (valid_counts != nullptr) || (((start_pos + count) >> 2) > block_topk);
+    if (may_be_sparse && (!active_blocks || active_blocks_stride < block_topk)) {
+        throw AurexException("sdpa_prefill_qsa_d256_bf16 requires active_blocks with active_blocks_stride >= block_topk for sparse prefill");
+    }
+    if (active_blocks && active_blocks_stride < 0) {
+        throw AurexException("sdpa_prefill_qsa_d256_bf16 requires non-negative active_blocks_stride");
     }
     const int heads_per_kv = num_heads / kv_heads;
     if ((heads_per_kv % 4) != 0) {
@@ -6410,10 +6488,11 @@ struct EsimdGdnChunkScanXmxKernel {
 
             if (tid < n) {
                 const float* r = base + static_cast<size_t>(tid) * row_stride;
+                constexpr esimd::properties props_p8{esimd::alignment<8>};
 #pragma unroll
                 for (int c = 0; c < kD; c += 16) {
-                    esimd_simd<float, 16> qv = esimd::block_load<float, 16>(r + c);
-                    esimd_simd<float, 16> kv = esimd::block_load<float, 16>(r + kD + c);
+                    esimd_simd<float, 16> qv = esimd::block_load<float, 16>(r + c, props_p8);
+                    esimd_simd<float, 16> kv = esimd::block_load<float, 16>(r + kD + c, props_p8);
                     esimd::slm_block_store<float, 16>(kQtOff + (tid * kD + c) * 4, qv);
                     esimd::slm_block_store<float, 16>(kKtOff + (tid * kD + c) * 4, kv);
                     esimd::slm_block_store<bf16, 16>(kQtBfOff + (tid * kD + c) * 2, esimd::convert<bf16>(qv));
@@ -6554,8 +6633,9 @@ struct EsimdGdnChunkScanXmxKernel {
             for (int t = 0; t < kT; ++t) {
                 esimd_simd<float, kVCols> val(0.0f);
                 if (t < n) {
+                    constexpr esimd::properties props_p8{esimd::alignment<8>};
                     val = esimd::block_load<float, kVCols>(
-                        base + static_cast<size_t>(t) * row_stride + 2 * kD + v0);
+                        base + static_cast<size_t>(t) * row_stride + 2 * kD + v0, props_p8);
                 }
                 esimd_simd<float, kVCols> dv = float(bv[t]) * (val - float(pref[t]) * d_reg[t]);
                 if (t > 0) {
@@ -6641,8 +6721,11 @@ void gdn_chunk_scan_xmx_f32(
         heads <= 0 ||
         prepared.numel() < static_cast<int64_t>(count) * heads * kP ||
         state.numel() < static_cast<int64_t>(heads) * kD * kD ||
-        raw_out.numel() < static_cast<int64_t>(count) * heads * kD) {
-        throw AurexException("gdn_chunk_scan_xmx_f32 invalid tensor arguments");
+        raw_out.numel() < static_cast<int64_t>(count) * heads * kD ||
+        ((reinterpret_cast<uintptr_t>(prepared.data) & 7u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(state.data) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(raw_out.data) & 15u) != 0)) {
+        throw AurexException("gdn_chunk_scan_xmx_f32 invalid tensor arguments or alignment");
     }
     ctx.sycl_queue().parallel_for(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(heads) * kWg), sycl::range<1>(kWg)),
