@@ -23,7 +23,7 @@
 | **Mode C** | **Device-Side Timing** | 单个 L0 Command List 内插 `zeCommandListAppendBarrier` + `zeCommandListAppendWriteGlobalTimestamp`（`19.2 MHz` 硬件全局时间戳前后包夹单 op） | 独立 `sycl::property::queue::enable_profiling` 队列：优先通过 **1-rep SYCL `command_graph`（本次实测 `202/202` 项全部成功、`0` 次回退）** 捕获单 Primitive 或整段多步 `exec_iter()` 并在图事件上读取 `command_end - command_start`；仅在图捕获失败的回退路径上才退回逐 Primitive 事件（或事件求和） | **削减 Host 提交通路延迟并完整捕获多 Kernel Primitive 与多步 DAG 设备耗时，但两者设备侧计时边界仍存在潜在差异**（L0 显式 Barrier+命令流时间戳 vs SYCL Graph Profiling Event），**不应视为严格等价的“纯 Kernel 时间”** |
 
 ### 2.1 Mode A 录制成本说明
-- Aurex 端在 `measure_aur_l0`（见 [`bench_audit_common.hpp`](../bench_audit_common.hpp)）中将 `zeCommandListCreate` + Kernel 追加 + `zeCommandListClose` 放在计时循环之外；在 `measure_aur_graph`（[`bench_vs_onednn.cpp`](../bench_vs_onednn.cpp)）中将 `GraphBuilder::compile` 放在计时循环之外，Mode A 仅度量**已关闭 Command List 的稳态重放 + GPU 同步等待开销**（`cl_a` 复用不重复录制）。
+- Aurex 端在 `measure_aur_l0`（见 [`bench_audit_common.hpp`](../bench_audit_common.hpp)）中将 `zeCommandListCreate` + Kernel 追加 + `zeCommandListClose` 放在计时循环之外；在 `measure_aur_graph`（同见 [`bench_audit_common.hpp`](../bench_audit_common.hpp)）中将 `GraphBuilder::compile` 放在计时循环之外，Mode A 仅度量**已关闭 Command List 的稳态重放 + GPU 同步等待开销**（`cl_a` 复用不重复录制）。
 - oneDNN 端同样将 `primitive_desc` 与 `primitive` 构建放在计时循环外，每次迭代度量 `prim.execute` 与 `strm.wait()` 的端到端串行开销（包含 SYCL/oneDNN 运行时入队与等待）。
 
 ### 2.2 Mode B 对等图重放与 WAW 依赖说明
@@ -42,7 +42,9 @@ $$\text{ratio} = \frac{t_{\text{oneDNN}}}{t_{\text{Aurex}}}$$
 ## 3. 性能稳定性、重复次数与 GPU 频率条件
 
 1. **重复测试次数与样本量**：
-   - 每个测试项先执行 `warmup = 3` 次预热迭代（Mode A/B/C 分别预热）；
+   - **预热策略**（详见 [`bench_audit_common.hpp`](../bench_audit_common.hpp)）：
+     - **Aurex 端**（`measure_aur_l0` / `measure_aur_graph`）：在 Mode A、Mode B、Mode C 各自独立执行 `warmup = 3` 次预热迭代；
+     - **oneDNN 端**（`measure_dnn_prim` / `measure_dnn_multi`）：先在进入各模式前执行 `3` 次共享串行预热，随后在 Mode A 与 Mode B（`measure_dnn_mode_b`）各执行 `1` 次预热迭代，在 Mode C（`measure_dnn_mode_c_graph` 或事件回退路径）执行 `3` 次预热迭代（注：`[STAT]` 日志中的 `w=` 字段打印的是 `aur.warmup`）；
    - 正式采样次数 `samples = 10`（`bench_eltwise_vs_onednn` 逐元素为 `15`、Tier-3 为 `12`），每个样本内执行 `1` 次（Mode A/C）或 `reps ∈ [3, 30]` 次批重放（Mode B），最终以**线性插值样本中位数 (`percentile_sorted(t, 0.5)`)** 报告；同时记录每个样本集合的 `min`、`P25`、`P75`、`max` 与相对四分位距 $\text{IQR\%} = \frac{P_{75} - P_{25}}{\text{Median}} \times 100\%$（注：IQR 衡量采样离散度，±3% WIN/TIE/LOSE 阈值属于工程划分而非统计显著性检验）。
 2. **GPU 频率与系统控制条件**：
    - 运行在 **Windows 11 25H2 默认 WDDM DVFS 调频策略**下（电源计划为“高性能”，**未进行外部核心/显存锁频**）；
@@ -85,7 +87,7 @@ $$\text{ratio} = \frac{t_{\text{oneDNN}}}{t_{\text{Aurex}}}$$
 
 **核心审计结论**：
 1. Intel oneDNN 3.13.2 在 Arc A770 上对 `group_normalization_forward` **无论采用 `nchw`、`nhwc`、`nChw16c`、`nChw8c` 还是 `dst::any`，均全部回退到 `ocl:ref:any` 参考实现**；`tag::nchw` 已是 oneDNN 在该卡上最快的合法布局。
-2. 统一 Mode B 为 **SYCL `command_graph` vs L0 预录制批提交（均含 WAW Barrier）** 后，主表 `[2]` 中 `GN_BF16 4×256×56²` 的 Mode A 倍率为 `21.10×`、Mode B Graph 为 `67.92×`、Mode C 为 `52.68×`。
+2. 统一 Mode B 为 **SYCL `command_graph` vs L0 预录制批提交（均含 WAW Barrier）** 后，主表 `[2]` 中 `GN_BF16 4×256×56²` 的 Mode A 倍率为 `21.10×`、Mode B Graph 为 `67.92×`、Mode C 为 `52.67×`。
 
 ---
 
@@ -96,7 +98,7 @@ $$\text{ratio} = \frac{t_{\text{oneDNN}}}{t_{\text{Aurex}}}$$
 | **All Benchmarks** | `202` | **185W / 14T / 3L** · Geomean **`1.487×`** · Median `1.344×` | **117W / 42T / 43L** · Geomean **`1.310×`** · Median `1.051×` | **106W / 46T / 50L** · Geomean **`1.278×`** · Median `1.047×` |
 | **Non-Reference Baselines** *(剔除 13 项 `ocl:ref:any`)* | `189` | **172W / 14T / 3L** · Geomean **`1.371×`** · Median `1.302×` | **105W / 41T / 43L** · Geomean **`1.163×`** · Median `1.047×` | **93W / 46T / 50L** · Geomean **`1.139×`** · Median `1.030×` |
 | **Dense GEMM Only** *(纯 2D 稠密 BF16/FP16/INT8 矩阵乘)* | `49` | **40W / 8T / 1L** · Geomean **`1.230×`** · Median `1.129×` | 14W / 16T / 19L · Geomean **`0.994×`** · Median `0.998×` | **19W / 8T / 22L** · Geomean **`1.024×`** · Median `1.005×` |
-| **Compute-Intensive Kernels** *(GEMM/SwiGLU/BMM/MoE/Q8/Conv/Deconv)* | `94` | **77W / 14T / 3L** · Geomean **`1.248×`** · Median `1.173×` | 29W / 27T / 38L · Geomean **`0.977×`** · Median `0.996×` | 28W / 22T / 44L · Geomean **`0.976×`** · Median `0.989×` |
+| **Compute-Intensive Kernels** *(GEMM/SwiGLU/BMM/MoE/Q8/Conv/Deconv)* | `94` | **77W / 14T / 3L** · Geomean **`1.248×`** · Median `1.173×` | 29W / 27T / 38L · Geomean **`0.977×`** · Median `0.995×` | 28W / 22T / 44L · Geomean **`0.976×`** · Median `0.989×` |
 
 > **关键发现（对等图重放、真中位数口径与内核深度优化后的收敛结论）**：
 > 1. 在 Mode B（`202/202` SYCL `command_graph` vs L0 CL，双边均采用预录制图重放 + WAW 保序）与 Mode C（`202/202` 1-rep SYCL `command_graph` Profiling vs L0 命令流时间戳；注意第 2 节所述的设备侧计时边界差异）下，**Dense GEMM Only (49 项) 在 Mode B（`0.994×`, 中位数 `0.998×`）与 oneDNN 持平，在 Mode C（`1.024×`, 中位数 `1.005×`）及 Mode A（`1.230×`, `40W/8T/1L`）整体领先**。

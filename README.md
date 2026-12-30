@@ -100,7 +100,7 @@ python ops/gpu_lease.py --oneapi -- build\test_moe_quant.exe --bench-gc2-77 --re
 | **All Benchmarks** | `202` | **185W / 14T / 3L** · GM **`1.487×`** · Med `1.344×` | **117W / 42T / 43L** · GM **`1.310×`** · Med `1.051×` | **106W / 46T / 50L** · GM **`1.278×`** · Med `1.047×` |
 | **Non-Reference Baselines** *(excl. 13 `ocl:ref:any`)* | `189` | **172W / 14T / 3L** · GM **`1.371×`** · Med `1.302×` | **105W / 41T / 43L** · GM **`1.163×`** · Med `1.047×` | **93W / 46T / 50L** · GM **`1.139×`** · Med `1.030×` |
 | **Dense GEMM Only** *(BF16/FP16/INT8)* | `49` | **40W / 8T / 1L** · GM **`1.230×`** · Med `1.129×` | 14W / 16T / 19L · GM **`0.994×`** · Med `0.998×` | **19W / 8T / 22L** · GM **`1.024×`** · Med `1.005×` |
-| **Compute-Intensive Kernels** | `94` | **77W / 14T / 3L** · GM **`1.248×`** · Med `1.173×` | 29W / 27T / 38L · GM **`0.977×`** · Med `0.996×` | 28W / 22T / 44L · GM **`0.976×`** · Med `0.989×` |
+| **Compute-Intensive Kernels** | `94` | **77W / 14T / 3L** · GM **`1.248×`** · Med `1.173×` | 29W / 27T / 38L · GM **`0.977×`** · Med `0.995×` | 28W / 22T / 44L · GM **`0.976×`** · Med `0.989×` |
 
 ### Per-Suite Breakdown (202 Cases)
 
