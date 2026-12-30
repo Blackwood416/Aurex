@@ -1,0 +1,100 @@
+name: A770 Windows Verify (Stitch)
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or SHA to verify (defaults to workflow branch)"
+        required: false
+        default: ""
+        type: string
+      run_gpu_tests:
+        description: "Run all A770 GPU CTest targets under RESOURCE_LOCK aila_gpu"
+        required: false
+        default: true
+        type: boolean
+      clean_build:
+        description: "Wipe cached win-aot-dg2 build directory before building"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a770-stitch-verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  a770-windows-verify:
+    name: Windows DG2 AOT Build, Portable & GPU Tests (A770)
+    runs-on: [self-hosted, windows, x64, a770]
+    timeout-minutes: 35
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       github.actor == github.repository_owner) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login == 'google-labs-stitch[bot]' &&
+       startsWith(github.event.pull_request.head.ref, 'stitch/') &&
+       (github.actor == 'google-labs-stitch[bot]' || github.actor == github.repository_owner))
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      AUREX_CI_BUILD_DIR: build-aot
+      AUREX_ONEAPI_SETVARS: "C:\\Program Files (x86)\\Intel\\oneAPI\\setvars.bat"
+    steps:
+      - name: Checkout Aurex target commit (preserving build-aot cache)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || inputs.ref || github.ref }}
+          fetch-depth: 0
+          clean: false
+
+      - name: Clean untracked workspace files except build-aot cache
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clean -fdx -e build-aot/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Python portable unit test suites
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/aurex.py test --suite python
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows DG2 AOT preset (win-aot-dg2)
+        timeout-minutes: 25
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ("${{ inputs.clean_build }}" -eq "true" -and (Test-Path $env:AUREX_CI_BUILD_DIR)) {
+            Remove-Item -Recurse -Force $env:AUREX_CI_BUILD_DIR
+          }
+          if (-not (Test-Path $env:AUREX_ONEAPI_SETVARS)) {
+            throw "oneAPI setvars.bat not found at $env:AUREX_ONEAPI_SETVARS"
+          }
+          $cmd = "call `"$env:AUREX_ONEAPI_SETVARS`" --force >nul 2>&1 && cmake --preset win-aot-dg2 && cmake --build --preset win-aot-dg2"
+          cmd.exe /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Host C++ CTest suite
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/aurex.py test --suite host-cpp --skip-build --build-dir $env:AUREX_CI_BUILD_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run all A770 GPU CTest targets
+        if: github.event_name != 'workflow_dispatch' || inputs.run_gpu_tests
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cmd = "call `"$env:AUREX_ONEAPI_SETVARS`" --force >nul 2>&1 && python scripts/aurex.py test --suite gpu --build-dir `"$env:AUREX_CI_BUILD_DIR`""
+          cmd.exe /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

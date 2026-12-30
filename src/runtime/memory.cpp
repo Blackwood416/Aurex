@@ -5,24 +5,6 @@
 
 namespace aurex {
 
-namespace {
-inline bool is_power_of_two(size_t v) noexcept {
-    return v > 0 && (v & (v - 1)) == 0;
-}
-
-inline size_t align_up_checked(size_t value, size_t align, const char* what) {
-    if (align == 0) align = 1;
-    if (!is_power_of_two(align)) {
-        throw AurexException(std::string(what) + ": alignment must be a power of two");
-    }
-    if (align <= 1) return value;
-    if (value > SIZE_MAX - (align - 1)) {
-        throw AurexException(std::string(what) + ": alignment rounding overflow");
-    }
-    return (value + align - 1) & ~(align - 1);
-}
-} // namespace
-
 // --- DeviceArena ---
 
 DeviceArena::DeviceArena(Context& ctx, size_t capacity_bytes, size_t alignment)

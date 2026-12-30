@@ -27,7 +27,10 @@ import argparse
 import contextlib
 import datetime
 import json
-import msvcrt
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows hosts
+    msvcrt = None
 import os
 import pathlib
 import re

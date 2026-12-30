@@ -1,6 +1,7 @@
 #pragma once
 
 #include "aurex/context.hpp"
+#include "aurex/host_memory.hpp"
 #include "aurex/types.hpp"
 
 #include <level_zero/ze_api.h>
@@ -70,14 +71,12 @@ private:
 class UncachedHostBuffer {
 public:
     // Measured A770 uncached PCIe spin duration (docs/101, C0354): ~1123 ns/spin.
-    static constexpr double kMeasuredNsPerSpin = 1123.12;
+    static constexpr double kMeasuredNsPerSpin = aurex::kMeasuredNsPerSpin;
 
     // Returns a TDR-safe spin ceiling for a desired millisecond timeout budget.
     // Keeps GPU polling strictly below Windows 2 s WDDM TDR.
     static constexpr uint32_t max_spins_for_ms(double budget_ms) noexcept {
-        const double safe_ms = budget_ms > 500.0 ? 500.0 : (budget_ms < 1.0 ? 1.0 : budget_ms);
-        const double spins = (safe_ms * 1e6) / kMeasuredNsPerSpin;
-        return static_cast<uint32_t>(spins < 1.0 ? 1.0 : spins);
+        return aurex::max_spins_for_ms(budget_ms);
     }
 
     UncachedHostBuffer(Context& ctx, size_t bytes, size_t alignment = 64);
@@ -96,16 +95,6 @@ private:
     void* ptr_ = nullptr;
     size_t bytes_ = 0;
 };
-
-// Wire-layout doorbell block for low-latency CPU <-> GPU handshakes inside a running kernel.
-struct alignas(64) DoorbellBlock {
-    volatile uint32_t gpu_seq;
-    volatile uint32_t host_seq;
-    volatile uint32_t status; // 0=ok, 1=timeout, 2=error
-    uint32_t total_spins;
-    uint32_t reserved[12];
-};
-static_assert(sizeof(DoorbellBlock) == 64, "DoorbellBlock must be 64 bytes");
 
 // Static Level Zero Event Pool.
 // P14 (docs/101, C0355): zeEventPoolCreate+Destroy costs 103-232 us, whereas

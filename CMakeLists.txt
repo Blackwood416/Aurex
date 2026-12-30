@@ -1,11 +1,15 @@
 cmake_minimum_required(VERSION 3.24)
 
-if(WIN32)
-    set(CMAKE_CXX_COMPILER "icx-cl" CACHE STRING "Intel oneAPI DPC++/C++ compiler")
-    set(CMAKE_C_COMPILER "icx-cl" CACHE STRING "Intel oneAPI C compiler")
-else()
-    set(CMAKE_CXX_COMPILER "icpx" CACHE STRING "Intel oneAPI DPC++/C++ compiler")
-    set(CMAKE_C_COMPILER "icx" CACHE STRING "Intel oneAPI C compiler")
+option(AUREX_HOST_ONLY "Build Aurex host-only CPU unit tests without SYCL or Level Zero SDK" OFF)
+
+if(NOT AUREX_HOST_ONLY)
+    if(WIN32)
+        set(CMAKE_CXX_COMPILER "icx-cl" CACHE STRING "Intel oneAPI DPC++/C++ compiler")
+        set(CMAKE_C_COMPILER "icx-cl" CACHE STRING "Intel oneAPI C compiler")
+    else()
+        set(CMAKE_CXX_COMPILER "icpx" CACHE STRING "Intel oneAPI DPC++/C++ compiler")
+        set(CMAKE_C_COMPILER "icx" CACHE STRING "Intel oneAPI C compiler")
+    endif()
 endif()
 
 if(NOT DEFINED CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "")
@@ -19,7 +23,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+if(NOT AUREX_HOST_ONLY AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     message(FATAL_ERROR "Aurex requires the Intel oneAPI DPC++/C++ Compiler (IntelLLVM)")
 endif()
 
@@ -41,6 +45,31 @@ set(AUREX_SYCL_DEVICE_CODE_SPLIT "per_kernel" CACHE STRING
     "SYCL device code split mode (per_kernel, per_source, auto, off)")
 set(AUREX_SYCL_MAX_PARALLEL_LINK_JOBS "16" CACHE STRING
     "Max parallel device-code link jobs passed to -fsycl-max-parallel-link-jobs (0 = compiler default)")
+
+# --- Host-only Pure-CPU Interface & Unit Tests ---
+add_library(aurex_host INTERFACE)
+add_library(Aurex::host ALIAS aurex_host)
+target_include_directories(aurex_host
+    INTERFACE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+target_compile_features(aurex_host INTERFACE cxx_std_20)
+
+if(AUREX_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_aurex_host tests/test_aurex_host.cpp)
+    target_link_libraries(test_aurex_host PRIVATE Aurex::host)
+    if(MSVC)
+        target_compile_options(test_aurex_host PRIVATE /EHsc)
+    endif()
+    add_test(NAME aurex_host_tests COMMAND test_aurex_host)
+    set_tests_properties(aurex_host_tests PROPERTIES LABELS "cpu;portable" TIMEOUT 60)
+endif()
+
+if(AUREX_HOST_ONLY)
+    return()
+endif()
 
 # --- Level Zero SDK discovery ---
 set(AUREX_LEVEL_ZERO_ROOT "" CACHE PATH "Level Zero SDK root directory")

@@ -57,6 +57,38 @@
         "AUREX_SYCL_NO_RDC": "ON",
         "AUREX_SYCL_DEVICE_CODE_SPLIT": "per_kernel"
       }
+    },
+    {
+      "name": "linux-host",
+      "displayName": "Linux x64 Host-Only CPU Tests",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-host",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "AUREX_HOST_ONLY": "ON",
+        "AUREX_BUILD_TESTS": "ON",
+        "AUREX_BUILD_BENCH": "OFF"
+      }
+    },
+    {
+      "name": "win-host",
+      "displayName": "Windows x64 Host-Only CPU Tests",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build-host",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "AUREX_HOST_ONLY": "ON",
+        "AUREX_BUILD_TESTS": "ON",
+        "AUREX_BUILD_BENCH": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -85,6 +117,24 @@
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-host",
+      "configurePreset": "linux-host",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "win-host",
+      "configurePreset": "win-host",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
       }
     }
   ],
@@ -123,6 +173,54 @@
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
+      }
+    },
+    {
+      "name": "linux-host",
+      "displayName": "Linux Host-Only CPU Tests",
+      "configurePreset": "linux-host",
+      "filter": {
+        "include": {
+          "label": "cpu"
+        },
+        "exclude": {
+          "label": "gpu"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "win-host",
+      "displayName": "Windows Host-Only CPU Tests",
+      "configurePreset": "win-host",
+      "filter": {
+        "include": {
+          "label": "cpu"
+        },
+        "exclude": {
+          "label": "gpu"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
       }
     }
   ]
