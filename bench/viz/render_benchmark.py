@@ -12,7 +12,9 @@ import html
 import json
 import math
 import os
+import pathlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -23,7 +25,16 @@ sys.path.insert(0, DIR)
 from i18n_resources import LOCALES  # noqa: E402
 
 DATA_PATH = os.path.join(DIR, "aurex_vs_onednn_202cases.json")
-EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+BROWSER_CANDIDATES = (
+    "msedge",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "chrome",
+)
 
 BG_CANVAS = "#070B14"
 BG_INSET = "#0A1120"
@@ -725,18 +736,60 @@ def verify_consistency(data: dict, svg_text: str, lang: str):
         assert not cjk, f"CJK characters leaked into en-US SVG: {''.join(set(cjk))}"
 
 
-def render_png(svg_path: str, png_path: str, w=3840, h=2160):
-    uri = "file:///" + svg_path.replace("\\", "/")
+def resolve_browser(explicit=None):
+    for candidate in (explicit, os.environ.get("AUREX_BROWSER")):
+        if candidate:
+            if os.path.isfile(candidate):
+                return candidate
+            found = shutil.which(candidate)
+            if found:
+                return found
+            raise FileNotFoundError(
+                f"Configured browser executable not found: {candidate}. "
+                "Pass a valid --browser path, set AUREX_BROWSER, or use --svg-only."
+            )
+    for name in BROWSER_CANDIDATES:
+        found = shutil.which(name)
+        if found:
+            return found
+    if sys.platform == "win32":
+        win_candidates = [
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                         "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                         "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                         "Google", "Chrome", "Application", "chrome.exe"),
+        ]
+        for path in win_candidates:
+            if os.path.isfile(path):
+                return path
+    raise FileNotFoundError(
+        "No Chromium/Edge/Chrome browser found for PNG rendering. "
+        "Pass --browser <path>, set AUREX_BROWSER, or pass --svg-only."
+    )
+
+
+def _headless_browser_cmd(browser_exe: str, w: int, h: int, budget_ms: int, out_png: str, uri: str):
     cmd = [
-        EDGE_EXE,
+        browser_exe,
         "--headless",
         "--disable-gpu",
-        "--virtual-time-budget=1500",
+        f"--virtual-time-budget={budget_ms}",
         f"--window-size={w},{h}",
         "--force-device-scale-factor=1",
-        f"--screenshot={png_path}",
-        uri,
+        f"--screenshot={out_png}",
     ]
+    if sys.platform != "win32":
+        cmd.insert(1, "--no-sandbox")
+    cmd.append(uri)
+    return cmd
+
+
+def render_png(svg_path: str, png_path: str, w=3840, h=2160, browser_exe=None):
+    exe = browser_exe or resolve_browser()
+    uri = pathlib.Path(svg_path).resolve().as_uri()
+    cmd = _headless_browser_cmd(exe, w, h, 1500, png_path, uri)
     subprocess.run(cmd, check=True)
     with open(png_path, "rb") as f:
         hdr = f.read(24)
@@ -744,35 +797,32 @@ def render_png(svg_path: str, png_path: str, w=3840, h=2160):
     assert (pw, ph) == (w, h), f"Expected {w}x{h}, got {pw}x{ph}"
 
 
-def render_scaled_preview(png_4k: str, out_png: str, w: int, h: int):
+def render_scaled_preview(png_4k: str, out_png: str, w: int, h: int, browser_exe=None):
+    exe = browser_exe or resolve_browser()
     tmp_html = os.path.join(DIR, "_tmp_scale.html")
-    uri_img = "file:///" + png_4k.replace("\\", "/")
+    uri_img = pathlib.Path(png_4k).resolve().as_uri()
     with open(tmp_html, "w", encoding="utf-8") as f:
         f.write(
             f'<html><body style="margin:0;padding:0;overflow:hidden;background:#070B14;">'
             f'<img src="{uri_img}" style="width:{w}px;height:{h}px;display:block;"/></body></html>'
         )
-    subprocess.run(
-        [
-            EDGE_EXE,
-            "--headless",
-            "--disable-gpu",
-            "--virtual-time-budget=1000",
-            f"--window-size={w},{h}",
-            "--force-device-scale-factor=1",
-            f"--screenshot={out_png}",
-            "file:///" + tmp_html.replace("\\", "/"),
-        ],
-        check=True,
-    )
-    os.remove(tmp_html)
+    try:
+        cmd = _headless_browser_cmd(exe, w, h, 1000, out_png, pathlib.Path(tmp_html).resolve().as_uri())
+        subprocess.run(cmd, check=True)
+    finally:
+        if os.path.exists(tmp_html):
+            os.remove(tmp_html)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="Render Aurex vs oneDNN 4K SVG & PNG charts.")
     parser.add_argument("--lang", choices=["zh-CN", "en-US", "all"], default="all")
     parser.add_argument("--verify-scales", action="store_true", help="Also emit 1080p/720p/768w inspection PNGs.")
-    args = parser.parse_args()
+    parser.add_argument("--browser", default=None, help="Path or command name of Chromium/Edge/Chrome browser (overrides AUREX_BROWSER).")
+    parser.add_argument("--svg-only", action="store_true", help="Generate and verify SVGs only without headless PNG rendering.")
+    args = parser.parse_args(argv)
+
+    browser_exe = None if args.svg_only else resolve_browser(args.browser)
 
     with open(DATA_PATH, encoding="utf-8") as f:
         data = json.load(f)
@@ -794,14 +844,18 @@ def main():
         with open(d_svg, "w", encoding="utf-8") as f:
             f.write(d_text)
 
-        render_png(k_svg, k_png, 3840, 2160)
-        render_png(d_svg, d_png, 3840, 2160)
+        if args.svg_only:
+            print(f"[{lang}] Consistency PASSED | Generated SVG only: keynote & domain1")
+            continue
+
+        render_png(k_svg, k_png, 3840, 2160, browser_exe=browser_exe)
+        render_png(d_svg, d_png, 3840, 2160, browser_exe=browser_exe)
         print(f"[{lang}] Consistency PASSED | Generated 4K PNG+SVG: keynote & domain1")
 
         if args.verify_scales:
             for tag, w, h in (("1080p", 1920, 1080), ("720p", 1280, 720), ("768w", 768, 432)):
-                render_scaled_preview(k_png, os.path.join(DIR, f"_chk_keynote_{lang}_{tag}.png"), w, h)
-                render_scaled_preview(d_png, os.path.join(DIR, f"_chk_domain1_{lang}_{tag}.png"), w, h)
+                render_scaled_preview(k_png, os.path.join(DIR, f"_chk_keynote_{lang}_{tag}.png"), w, h, browser_exe=browser_exe)
+                render_scaled_preview(d_png, os.path.join(DIR, f"_chk_domain1_{lang}_{tag}.png"), w, h, browser_exe=browser_exe)
 
 
 if __name__ == "__main__":

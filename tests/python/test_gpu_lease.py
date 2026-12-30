@@ -101,7 +101,10 @@ class TestGpuLease(unittest.TestCase):
             mock.patch.object(gpu_lease, "CANARY_BIN", self.tmp_path / "missing_canary.bin"),
             mock.patch.object(gpu_lease, "ARC_ISA_GENRUN", self.tmp_path / "missing_arc_genrun.exe"),
             mock.patch.object(gpu_lease, "ARC_ISA_CANARY_BIN", self.tmp_path / "missing_arc_canary.bin"),
+            mock.patch.object(gpu_lease, "REPO", self.tmp_path),
             mock.patch.object(gpu_lease, "AUREX_CANARY_EXE", self.tmp_path / "missing_aurex_mvp.exe"),
+            mock.patch.object(gpu_lease.sys, "platform", "win32"),
+            mock.patch.object(gpu_lease, "msvcrt", _FakeMsvcrt()),
             mock.patch.object(gpu_lease.time, "sleep", return_value=None),
         ]
         for p in self.patches:
@@ -197,9 +200,9 @@ class TestGpuLease(unittest.TestCase):
         self.assertIn("Recovered", tail)
 
     def test_run_gpu_canary_branches(self):
-        # 1) No canary binaries on disk -> returns True with skipped note
+        # 1) No canary binaries on disk -> returns False (missing canary must not silently pass)
         ok, dt_ms, note = gpu_lease.run_gpu_canary()
-        self.assertTrue(ok)
+        self.assertFalse(ok)
         self.assertEqual(dt_ms, 0.0)
         self.assertIn("no canary binary", note)
 

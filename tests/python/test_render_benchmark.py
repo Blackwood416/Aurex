@@ -98,6 +98,7 @@ class TestRenderBenchmark(unittest.TestCase):
                 target.write_bytes(_make_fake_png_bytes(w, h))
 
             with mock.patch.object(render_benchmark.subprocess, "run", side_effect=fake_run) as m_run, \
+                 mock.patch.object(render_benchmark, "resolve_browser", return_value="fake-browser"), \
                  mock.patch.object(render_benchmark, "DIR", str(td_path)):
                 render_benchmark.render_png(str(svg_path), str(png_path), w=640, h=360)
                 self.assertTrue(png_path.exists())

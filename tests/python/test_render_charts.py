@@ -62,6 +62,7 @@ class TestRenderCharts(unittest.TestCase):
             svg_path.write_text("<svg/>", encoding="utf-8")
 
             with mock.patch.object(render_charts.subprocess, "run") as m_run, \
+                 mock.patch.object(render_charts, "resolve_browser", return_value="fake-browser"), \
                  mock.patch.object(render_charts, "DIR", str(td_path)):
                 render_charts.render_png(str(svg_path), str(png_path), w=1920, h=1080)
                 render_charts.render_downscaled_preview(str(png_path), str(out_preview), 768, 432)
