@@ -12,6 +12,8 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -199,13 +201,19 @@ struct OclocDll {
 
     OclocDll() {
 #ifdef _WIN32
-        const char* candidates[] = {
-            "ocloc64.dll",
-            "C:\\Program Files (x86)\\Intel\\oneAPI\\2026.2\\bin\\ocloc64.dll",
-            "C:\\Program Files (x86)\\Intel\\oneAPI\\ocloc\\2026.2\\bin\\ocloc64.dll",
-        };
-        for (const char* path : candidates) {
-            HMODULE mod = LoadLibraryA(path);
+        std::vector<std::string> candidates;
+        candidates.emplace_back("ocloc64.dll");
+        if (const char* oneapi_root = std::getenv("ONEAPI_ROOT"); oneapi_root && *oneapi_root) {
+            namespace fs = std::filesystem;
+            const fs::path root(oneapi_root);
+            candidates.push_back((root / "bin" / "ocloc64.dll").string());
+            candidates.push_back((root / "ocloc" / "latest" / "bin" / "ocloc64.dll").string());
+        }
+        candidates.emplace_back("C:\\Program Files (x86)\\Intel\\oneAPI\\ocloc\\latest\\bin\\ocloc64.dll");
+        candidates.emplace_back("C:\\Program Files (x86)\\Intel\\oneAPI\\2026.2\\bin\\ocloc64.dll");
+        candidates.emplace_back("C:\\Program Files (x86)\\Intel\\oneAPI\\ocloc\\2026.2\\bin\\ocloc64.dll");
+        for (const std::string& path : candidates) {
+            HMODULE mod = LoadLibraryA(path.c_str());
             if (mod) {
                 invoke = reinterpret_cast<InvokeFn>(GetProcAddress(mod, "oclocInvoke"));
                 free_out = reinterpret_cast<FreeFn>(GetProcAddress(mod, "oclocFreeOutput"));
@@ -1136,8 +1144,33 @@ std::vector<uint8_t> Tier3FusionCompiler::compile_ocl_to_spirv(const std::string
                              std::to_string(rc) + "): " + log_msg);
     }
 
-    // Path 2: Subprocess fallback via ocloc.exe (PID+seq unique temp dir for multi-process safety)
+    // Path 2: Subprocess fallback via ocloc (PID+seq unique temp dir for multi-process safety)
     namespace fs = std::filesystem;
+    std::string ocloc_cmd = "ocloc";
+    {
+        std::vector<fs::path> ocloc_candidates;
+        if (const char* oneapi_root = std::getenv("ONEAPI_ROOT"); oneapi_root && *oneapi_root) {
+            const fs::path root(oneapi_root);
+#ifdef _WIN32
+            ocloc_candidates.push_back(root / "bin" / "ocloc.exe");
+            ocloc_candidates.push_back(root / "ocloc" / "latest" / "bin" / "ocloc.exe");
+#else
+            ocloc_candidates.push_back(root / "bin" / "ocloc");
+            ocloc_candidates.push_back(root / "ocloc" / "latest" / "bin" / "ocloc");
+#endif
+        }
+#ifndef _WIN32
+        ocloc_candidates.emplace_back("/opt/intel/oneapi/ocloc/latest/bin/ocloc");
+        ocloc_candidates.emplace_back("/opt/intel/oneapi/bin/ocloc");
+#endif
+        std::error_code exists_ec;
+        for (const auto& candidate : ocloc_candidates) {
+            if (fs::is_regular_file(candidate, exists_ec)) {
+                ocloc_cmd = "\"" + candidate.string() + "\"";
+                break;
+            }
+        }
+    }
     const fs::path tmp_dir = fs::path(cache_dir_) /
                              ("tmp_" + sha256_hex(ocl_src.data(), ocl_src.size()).substr(0, 12) + "_" + unique_temp_suffix());
     fs::create_directories(tmp_dir);
@@ -1146,9 +1179,14 @@ std::vector<uint8_t> Tier3FusionCompiler::compile_ocl_to_spirv(const std::string
         std::ofstream ofs(cl_file, std::ios::binary);
         ofs.write(ocl_src.data(), static_cast<std::streamsize>(ocl_src.size()));
     }
-    std::string cmd = "ocloc compile -file \"" + cl_file.string() +
+#ifdef _WIN32
+    const char* null_redirect = " >nul 2>&1";
+#else
+    const char* null_redirect = " >/dev/null 2>&1";
+#endif
+    std::string cmd = ocloc_cmd + " compile -file \"" + cl_file.string() +
                       "\" -spv_only -device dg2 -options \"-cl-std=CL2.0\" -out_dir \"" +
-                      tmp_dir.string() + "\" >nul 2>&1";
+                      tmp_dir.string() + "\"" + null_redirect;
     const int rc = std::system(cmd.c_str());
     std::vector<uint8_t> spv;
     if (rc == 0) {

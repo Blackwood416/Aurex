@@ -259,16 +259,24 @@ if(AUREX_BUILD_BENCH)
             NAMES dnnl.hpp
             HINTS
                 "$ENV{DNNLROOT}"
-                "C:/Program Files (x86)/Intel/oneAPI/2026.2"
+                "$ENV{ONEAPI_ROOT}/dnnl/latest"
+                "$ENV{ONEAPI_ROOT}"
+                "/opt/intel/oneapi/dnnl/latest"
+                "/opt/intel/oneapi"
                 "C:/Program Files (x86)/Intel/oneAPI/dnnl/latest"
+                "C:/Program Files (x86)/Intel/oneAPI/2026.2"
             PATH_SUFFIXES include
         )
         find_library(AUREX_DNNL_LIB
             NAMES dnnl
             HINTS
                 "$ENV{DNNLROOT}"
-                "C:/Program Files (x86)/Intel/oneAPI/2026.2"
+                "$ENV{ONEAPI_ROOT}/dnnl/latest"
+                "$ENV{ONEAPI_ROOT}"
+                "/opt/intel/oneapi/dnnl/latest"
+                "/opt/intel/oneapi"
                 "C:/Program Files (x86)/Intel/oneAPI/dnnl/latest"
+                "C:/Program Files (x86)/Intel/oneAPI/2026.2"
             PATH_SUFFIXES lib
         )
         if(AUREX_DNNL_INCLUDE_DIR AND AUREX_DNNL_LIB)

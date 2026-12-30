@@ -6,15 +6,77 @@ for Aurex v0.2 vs Intel oneDNN 3.13.2 on Intel Arc A770 (Xe-HPG / DG2).
 Reads verified structured JSON from extract_data.py — zero invented stats.
 Also exports 1080p, 720p, and 768px width previews for multi-resolution audit.
 """
+import argparse
 import html
 import json
 import math
 import os
+import shutil
 import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_PATH = os.path.join(DIR, "aurex_vs_onednn_202cases.json")
-EDGE_EXE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+
+BROWSER_NAMES = (
+    "msedge",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+    "chrome",
+)
+
+
+def discover_browser(cli_browser=None, *, env=None, platform_name=None):
+    """Discover a Chromium/Edge executable from --browser, AUREX_BROWSER, PATH, or standard OS paths."""
+    environ = os.environ if env is None else env
+    plat = sys.platform if platform_name is None else platform_name
+
+    explicit = cli_browser or environ.get("AUREX_BROWSER")
+    if explicit:
+        if os.path.isfile(explicit):
+            return explicit
+        found = shutil.which(explicit)
+        if found:
+            return found
+        return None
+
+    for name in BROWSER_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+
+    if plat == "win32":
+        os_candidates = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ]
+    elif plat == "darwin":
+        os_candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+    else:
+        os_candidates = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/microsoft-edge-stable",
+        ]
+
+    for candidate in os_candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 # Restrained GPU Keynote Palette
 BG_CANVAS = "#070B14"
@@ -763,12 +825,18 @@ def build_domain1_svg(data: dict) -> str:
     return "\n".join(parts)
 
 
-def render_png(svg_path: str, png_path: str, w=3840, h=2160):
-    uri = "file:///" + svg_path.replace("\\", "/")
+def _browser_headless_flags() -> list[str]:
+    flags = ["--headless", "--disable-gpu"]
+    if sys.platform != "win32":
+        flags.append("--no-sandbox")
+    return flags
+
+
+def render_png(svg_path: str, png_path: str, browser_exe: str, w=3840, h=2160):
+    uri = Path(svg_path).resolve().as_uri()
     cmd = [
-        EDGE_EXE,
-        "--headless",
-        "--disable-gpu",
+        browser_exe,
+        *_browser_headless_flags(),
         "--virtual-time-budget=1500",
         f"--window-size={w},{h}",
         "--force-device-scale-factor=1",
@@ -778,31 +846,63 @@ def render_png(svg_path: str, png_path: str, w=3840, h=2160):
     subprocess.run(cmd, check=True)
 
 
-def render_downscaled_preview(png_4k: str, out_png: str, w: int, h: int):
-    """Render scaled PNG via HTML wrapper in headless Edge to inspect readability at target widths."""
-    tmp_html = os.path.join(DIR, "_tmp_scale.html")
-    uri_img = "file:///" + png_4k.replace("\\", "/")
+def render_downscaled_preview(png_4k: str, out_png: str, w: int, h: int, browser_exe: str, out_dir: str = DIR):
+    """Render scaled PNG via HTML wrapper in headless browser to inspect readability at target widths."""
+    tmp_html = os.path.join(out_dir, "_tmp_scale.html")
+    uri_img = Path(png_4k).resolve().as_uri()
     with open(tmp_html, "w", encoding="utf-8") as f:
         f.write(
             f'<html><body style="margin:0;padding:0;overflow:hidden;background:#070B14;">'
             f'<img src="{uri_img}" style="width:{w}px;height:{h}px;display:block;"/></body></html>'
         )
     cmd = [
-        EDGE_EXE,
-        "--headless",
-        "--disable-gpu",
+        browser_exe,
+        *_browser_headless_flags(),
         "--virtual-time-budget=1000",
         f"--window-size={w},{h}",
         "--force-device-scale-factor=1",
         f"--screenshot={out_png}",
-        "file:///" + tmp_html.replace("\\", "/"),
+        Path(tmp_html).resolve().as_uri(),
     ]
-    subprocess.run(cmd, check=True)
-    os.remove(tmp_html)
+    try:
+        subprocess.run(cmd, check=True)
+    finally:
+        if os.path.exists(tmp_html):
+            os.remove(tmp_html)
 
 
-def main():
-    with open(DATA_PATH, encoding="utf-8") as f:
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Render legacy Aurex vs oneDNN 4K SVG & PNG charts.")
+    parser.add_argument("--data", default=DATA_PATH, help="Path to aurex_vs_onednn_202cases.json.")
+    parser.add_argument("--out-dir", default=DIR, help="Output directory for generated SVG/PNG files.")
+    parser.add_argument(
+        "--browser",
+        default=None,
+        help="Path or command name of Chromium/Edge executable for PNG export (or set AUREX_BROWSER).",
+    )
+    parser.add_argument(
+        "--svg-only",
+        action="store_true",
+        help="Generate and validate SVG files only; skip headless browser PNG export.",
+    )
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+
+    browser_exe = None
+    if not args.svg_only:
+        browser_exe = discover_browser(args.browser)
+        if not browser_exe:
+            print(
+                "[render_charts.py] Error: no Chromium or Microsoft Edge executable found for PNG export. "
+                "Install Chromium/Edge, pass --browser <path>, set AUREX_BROWSER, or re-run with --svg-only.",
+                file=sys.stderr,
+            )
+            return 2
+
+    with open(args.data, encoding="utf-8") as f:
         data = json.load(f)
 
     # Programmatic consistency verification before rendering
@@ -810,27 +910,39 @@ def main():
     cases = data["cases"]
     summ = data["summary"]
     assert sum(s["count"] for s in suites) == summ["total"] == len(cases) == 202
-    assert sum(s["win"] for s in suites) == summ["win"] == 171
-    assert sum(s["tie"] for s in suites) == summ["tie"] == 31
-    assert sum(s["lose"] for s in suites) == summ["lose"] == 0
+    assert sum(s["win"] for s in suites) == summ["win"]
+    assert sum(s["tie"] for s in suites) == summ["tie"]
+    assert sum(s["lose"] for s in suites) == summ["lose"]
+    assert summ["win"] + summ["tie"] + summ["lose"] == summ["total"]
     for c in cases:
         assert abs(c["ratio_exact"] - c["onednn_us"] / c["aurex_us"]) < 1e-4
 
-    main_svg = os.path.join(DIR, "aurex_vs_onednn_keynote.svg")
-    main_png = os.path.join(DIR, "aurex_vs_onednn_keynote_4k.png")
-    d1_svg = os.path.join(DIR, "aurex_vs_onednn_domain1.svg")
-    d1_png = os.path.join(DIR, "aurex_vs_onednn_domain1_4k.png")
+    os.makedirs(args.out_dir, exist_ok=True)
+    main_svg = os.path.join(args.out_dir, "aurex_vs_onednn_keynote.svg")
+    main_png = os.path.join(args.out_dir, "aurex_vs_onednn_keynote_4k.png")
+    d1_svg = os.path.join(args.out_dir, "aurex_vs_onednn_domain1.svg")
+    d1_png = os.path.join(args.out_dir, "aurex_vs_onednn_domain1_4k.png")
+
+    main_svg_text = build_main_svg(data)
+    d1_svg_text = build_domain1_svg(data)
+    ET.fromstring(main_svg_text)
+    ET.fromstring(d1_svg_text)
 
     with open(main_svg, "w", encoding="utf-8") as f:
-        f.write(build_main_svg(data))
+        f.write(main_svg_text)
     with open(d1_svg, "w", encoding="utf-8") as f:
-        f.write(build_domain1_svg(data))
+        f.write(d1_svg_text)
 
-    render_png(main_svg, main_png, 3840, 2160)
-    render_png(d1_svg, d1_png, 3840, 2160)
+    if args.svg_only:
+        print("Consistency checks PASSED (202/202). Generated SVGs only.")
+        return 0
+
+    render_png(main_svg, main_png, browser_exe, 3840, 2160)
+    render_png(d1_svg, d1_png, browser_exe, 3840, 2160)
 
     print("Consistency checks PASSED (202/202). Generated 4K PNGs & SVGs.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

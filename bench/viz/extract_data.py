@@ -3,13 +3,14 @@
 Extract audited 3-mode (Mode A/B/C), full-tensor accuracy, oneDNN implementation tags,
 GroupNorm layout control results, and stratified subset statistics from the 7 benchmark suites.
 """
+import argparse
 import json
 import math
 import os
 import re
+import sys
 
-OUT_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = r"C:\Users\Administrator\.gemini\antigravity-cli\brain\50416b4a-fdb7-4faa-bdba-3d3a06f89b7d\scratch\audit_logs"
+DEFAULT_OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SUITE_FILES = [
     ("Aurex v0.2",      "bench_vs_onednn.log"),
@@ -274,11 +275,54 @@ def parse_suite(suite_tag: str, path: str):
     return rows, gn_ctrl
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Extract audited 3-mode Aurex vs oneDNN benchmark JSON from the 7 suite log files."
+    )
+    parser.add_argument(
+        "--log-dir",
+        default=os.environ.get("AUREX_AUDIT_LOG_DIR"),
+        help="Directory containing the 7 bench_*_vs_onednn.log files (or set AUREX_AUDIT_LOG_DIR).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=DEFAULT_OUT_DIR,
+        help=f"Output directory for aurex_vs_onednn_202cases.json (default: {DEFAULT_OUT_DIR}).",
+    )
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    log_dir = args.log_dir
+    out_dir = args.out_dir
+
+    if not log_dir:
+        print(
+            "[extract_data.py] Error: audit log directory not specified. "
+            "Pass --log-dir <dir> or set AUREX_AUDIT_LOG_DIR.",
+            file=sys.stderr,
+        )
+        return 2
+    if not os.path.isdir(log_dir):
+        print(
+            f"[extract_data.py] Error: audit log directory does not exist: {log_dir}. "
+            "Pass --log-dir <dir> or set AUREX_AUDIT_LOG_DIR to a directory containing the 7 suite logs.",
+            file=sys.stderr,
+        )
+        return 2
+
     all_cases = []
     gn_ctrl_all = []
     for tag, fname in SUITE_FILES:
-        rows, gn_ctrl = parse_suite(tag, os.path.join(LOG_DIR, fname))
+        log_path = os.path.join(log_dir, fname)
+        if not os.path.isfile(log_path):
+            print(
+                f"[extract_data.py] Error: missing expected suite log '{log_path}'.",
+                file=sys.stderr,
+            )
+            return 2
+        rows, gn_ctrl = parse_suite(tag, log_path)
         all_cases.extend(rows)
         if gn_ctrl:
             gn_ctrl_all.extend(gn_ctrl)
@@ -426,7 +470,8 @@ def main():
         "cases": all_cases,
     }
 
-    out_json = os.path.join(OUT_DIR, "aurex_vs_onednn_202cases.json")
+    os.makedirs(out_dir, exist_ok=True)
+    out_json = os.path.join(out_dir, "aurex_vs_onednn_202cases.json")
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
 
@@ -444,7 +489,8 @@ def main():
         print(f"  {c['suite_tag']:<16} | {c['name']:<30} | A={c['ratio_a']:.3f}x ({c['onednn_a_us']} vs {c['aurex_a_us']} us) | B={c['ratio_b']:.3f}x | C={c['ratio_c']:.3f}x | impl={c['onednn_impl']}")
     print("\n=== VALIDATION TOTAL ===")
     print(f"  validated={val_elems:,}/{tot_elems:,} mism={tot_mism} nan_inf={tot_nan} worst_abs={worst_abs} worst_rel={worst_rel} worst_rmse={worst_rmse}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

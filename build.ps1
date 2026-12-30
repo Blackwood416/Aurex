@@ -1,40 +1,80 @@
 param(
     [switch]$RunTests,
     [switch]$RunBench,
-    [switch]$Clean
+    [switch]$Clean,
+    [string]$Preset = "win-jit",
+    [string]$BuildDir = "",
+    [string]$OneApiRoot = "",
+    [int]$Jobs = 0,
+    [string[]]$Targets = @()
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$BuildDir = Join-Path $Root "build"
+$CliScript = Join-Path $Root "scripts\aurex.py"
 
-if ($Clean -and (Test-Path $BuildDir)) {
-    Remove-Item -Recurse -Force $BuildDir
+if (-not (Test-Path $CliScript)) {
+    throw "Aurex CLI not found at $CliScript"
 }
 
-$Setvars = "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-if (-not (Test-Path $Setvars)) {
-    throw "oneAPI setvars.bat not found at $Setvars"
+if (-not $OneApiRoot) {
+    if ($env:ONEAPI_ROOT) {
+        $OneApiRoot = $env:ONEAPI_ROOT
+    } elseif (Test-Path "C:\Program Files (x86)\Intel\oneAPI\setvars.bat") {
+        $OneApiRoot = "C:\Program Files (x86)\Intel\oneAPI"
+    }
 }
 
-$OneLine = "call `"$Setvars`" --force >nul 2>&1 && cmake -S `"$Root`" -B `"$BuildDir`" -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build `"$BuildDir`""
-cmd.exe /c $OneLine
-if ($LASTEXITCODE -ne 0) {
-    throw "Aurex build failed with exit code $LASTEXITCODE"
+$PythonExe = $null
+$PythonPrefix = @()
+foreach ($candidate in @("python3", "python", "py")) {
+    $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $PythonExe = $cmd.Source
+        if ($candidate -eq "py") {
+            $PythonPrefix = @("-3")
+        }
+        break
+    }
 }
+if (-not $PythonExe) {
+    throw "Python 3 not found in PATH. Install Python 3 to run build.ps1 / scripts/aurex.py."
+}
+
+function Invoke-AurexCli {
+    param([string[]]$SubArgs)
+    $allArgs = @() + $PythonPrefix + @($CliScript) + $SubArgs
+    & $PythonExe @allArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "scripts/aurex.py $($SubArgs[0]) failed with exit code $LASTEXITCODE"
+    }
+}
+
+$CommonArgs = @("--preset", $Preset)
+if ($BuildDir) {
+    $CommonArgs += @("--build-dir", $BuildDir)
+}
+if ($OneApiRoot) {
+    $CommonArgs += @("--oneapi-root", $OneApiRoot)
+}
+
+$BuildArgs = @("build") + $CommonArgs
+if ($Clean) {
+    $BuildArgs += "--clean"
+}
+if ($Jobs -gt 0) {
+    $BuildArgs += @("--jobs", "$Jobs")
+}
+if ($Targets -and $Targets.Count -gt 0) {
+    $BuildArgs += @("--targets") + $Targets
+}
+
+Invoke-AurexCli -SubArgs $BuildArgs
 
 if ($RunTests) {
-    $TestCmd = "call `"$Setvars`" --force >nul 2>&1 && `"$BuildDir\test_aurex_mvp.exe`" && `"$BuildDir\test_aurex_v02.exe`" && `"$BuildDir\test_gemm_ext.exe`" && `"$BuildDir\test_norm_tensor.exe`" && `"$BuildDir\test_conv_pool.exe`" && `"$BuildDir\test_fp16.exe`" && `"$BuildDir\test_moe_quant.exe`" && `"$BuildDir\test_mlx_quant.exe`" && `"$BuildDir\test_mxfp4.exe`" && `"$BuildDir\test_tier3_eltwise.exe`""
-    cmd.exe /c $TestCmd
-    if ($LASTEXITCODE -ne 0) {
-        throw "Aurex tests failed with exit code $LASTEXITCODE"
-    }
+    Invoke-AurexCli -SubArgs (@("test") + $CommonArgs)
 }
 
 if ($RunBench) {
-    $BenchCmd = "call `"$Setvars`" --force >nul 2>&1 && `"$BuildDir\bench_aurex_mvp.exe`" && `"$BuildDir\bench_aurex_v02.exe`""
-    cmd.exe /c $BenchCmd
-    if ($LASTEXITCODE -ne 0) {
-        throw "Aurex benchmarks failed with exit code $LASTEXITCODE"
-    }
+    Invoke-AurexCli -SubArgs (@("bench") + $CommonArgs)
 }

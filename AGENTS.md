@@ -9,18 +9,32 @@ For architecture details, operator highlights, and published oneDNN comparisons,
 ## 1. Build & Verification
 
 ### Requirements
-- Windows 10/11 x64, Intel oneAPI Base Toolkit 2026.2 (`icx-cl`, `setvars.bat`), Level Zero SDK (`ze_api.h` + `ze_loader.lib`, auto-discovered under `C:/Program Files/LevelZeroSDK/*` or `-DAUREX_LEVEL_ZERO_ROOT=<path>`), CMake >= 3.24, Ninja, Python 3.
-- Building the 7 `*_vs_onednn` benchmarks additionally requires Intel oneDNN (`DNNLROOT` or oneAPI 2026.2) with `-DAUREX_BUILD_BENCH=ON -DAUREX_BUILD_ONEDNN_BENCH=ON`.
+- Windows 10/11 x64 or Linux x64, Intel oneAPI Base Toolkit (`icx-cl` / `setvars.bat` on Windows; `icpx` / `setvars.sh` on Linux, discovered via `--oneapi-root`, `ONEAPI_ROOT`, `AUREX_SETVARS`, or standard OS install paths), Level Zero SDK (`ze_api.h` + `ze_loader`, auto-discovered via `AUREX_LEVEL_ZERO_ROOT` / `LEVEL_ZERO_ROOT` / `ZE_ROOT` or `C:/Program Files/LevelZeroSDK/*`), CMake >= 3.24, Ninja, Python 3.
+- Building the 7 `*_vs_onednn` benchmarks additionally requires Intel oneDNN (`DNNLROOT`, `ONEAPI_ROOT`, `/opt/intel/oneapi`, or standard Windows oneAPI path) with `-DAUREX_BUILD_BENCH=ON -DAUREX_BUILD_ONEDNN_BENCH=ON`.
 
-### Build Commands
+### Build & Test Commands (`scripts/aurex.py`)
+Use the unified stdlib-only CLI `scripts/aurex.py` (aligned with `Aila/scripts/aila.py`), which drives `CMakePresets.json` (`win-jit`, `win-aot-dg2`, `linux-aot-dg2`) and `ctest --preset`:
+```bash
+# Configure & build using the OS default preset (win-jit on Windows, linux-aot-dg2 on Linux)
+python3 scripts/aurex.py build
+
+# Build a specific preset with clean rebuild and parallel jobs
+python3 scripts/aurex.py build --preset win-aot-dg2 --clean -j 8
+
+# Run CTest preset (GPU tests) or Python unit tests
+python3 scripts/aurex.py test
+python3 scripts/aurex.py test --suite python
+
+# Run standalone benchmarks (bench_aurex_mvp, bench_aurex_v02)
+python3 scripts/aurex.py bench
+
+# Regenerate benchmark SVGs without a headless browser
+python3 scripts/aurex.py viz --action render --lang en-US --svg-only
+```
+On Windows, `build.ps1` remains a thin backward-compatible wrapper delegating to `scripts/aurex.py`:
 ```powershell
-# Default Release build + run all 8 GPU unit test suites
 .\build.ps1 -RunTests
-
-# Build + run the 2 quick standalone benchmarks (bench_aurex_mvp, bench_aurex_v02)
 .\build.ps1 -RunBench
-
-# Clean rebuild
 .\build.ps1 -Clean -RunTests
 ```
 
@@ -31,16 +45,17 @@ Key CMake options (`CMakeLists.txt`):
 - `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` (`16` default, active whenever per-TU AOT `-fno-sycl-rdc` is not in effect).
 
 ### Serialized GPU Execution (`ops/gpu_lease.py`)
-Serialize every GPU test or benchmark run through the repo-local broker so parallel tasks never contend on the A770:
-```powershell
-python ops/gpu_lease.py --oneapi -- build\test_aurex_v02.exe
-python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all --filter 4096
+Serialize every GPU test or benchmark run through the cross-platform repo-local broker so parallel tasks never contend on the A770:
+```bash
+python3 ops/gpu_lease.py --oneapi -- build/test_aurex_v02
+python3 ops/gpu_lease.py --oneapi -- build-aot/bench_vs_onednn.exe --mode all --filter 4096
+python3 ops/gpu_lease.py --status
 ```
-- `ops/gpu_lease.py` enforces FIFO locking among processes using the same lock file (`ops/out/gpu_lease.lock`), checks driver health, and escalates hang recovery (process-tree kill -> `pnputil` A770 driver restart -> circuit breaker `ops/out/gpu_circuit_breaker.json`).
+- `ops/gpu_lease.py` enforces exclusive OS-native file locking (`msvcrt` on Windows, `fcntl.flock` on Linux) on `ops/out/gpu_lease.lock`, checks driver/device health, resolves the canary from CLI flags / environment variables / preset build directories (`build/`, `build-aot/`, `build-dg2/`), and escalates hang recovery (process-tree/group kill -> Windows `pnputil` A770 driver restart -> circuit breaker `ops/out/gpu_circuit_breaker.json`).
 - `--filter <substring>` is a case-sensitive substring match; `--mode a|b|c|all` selects timing modes.
 
-### Unit Test Suites (8 Executables — Must Pass Before Commit)
-`test_aurex_mvp`, `test_aurex_v02` (13 groups incl. fusion dependency safety, Tier-3 SSA guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI, async/scratch lifetimes), `test_gemm_ext`, `test_norm_tensor`, `test_conv_pool`, `test_fp16`, `test_moe_quant`, `test_tier3_eltwise`.
+### Unit Test Suites (10 GPU CTest Executables + `tests/python/` — Must Pass Before Commit)
+`test_aurex_mvp`, `test_aurex_v02` (13 groups incl. fusion dependency safety, Tier-3 SSA guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI, async/scratch lifetimes), `test_gemm_ext`, `test_norm_tensor`, `test_conv_pool`, `test_fp16`, `test_moe_quant`, `test_mlx_quant`, `test_mxfp4`, `test_tier3_eltwise`, plus portable Python tooling tests (`python3 -m unittest discover -s tests/python`).
 
 ---
 
@@ -92,6 +107,10 @@ Follow these non-negotiable constraints when writing or modifying kernels and ru
    - `AUREX_DEVICE_INDEX`: explicit Level Zero GPU index override (`0, 1, ...`) in `src/runtime/context.cpp`.
    - `AUREX_CACHE_DIR`: override directory for Tier-3 `.zebin` SHA-256 disk cache in `src/runtime/tier3_fusion.cpp`.
    - `AUREX_DUMP_ISA_DIR`: directory to dump per-kernel native `.zebin` binaries during `dump_kernel_diagnostics()` in `src/internal/kernel_registry.hpp`.
+   - `ONEAPI_ROOT` / `AUREX_SETVARS`: Intel oneAPI root or explicit `setvars.bat`/`setvars.sh` path used by `scripts/aurex.py`, `build.ps1`, `ops/gpu_lease.py`, `CMakeLists.txt`, and `src/runtime/tier3_fusion.cpp`.
+   - `AUREX_GENRUN` / `AUREX_CANARY_BIN` / `AUREX_CANARY_EXE`: optional canary binary overrides for `ops/gpu_lease.py` (falls back to preset build directories `build/`, `build-aot/`, `build-dg2/`).
+   - `AUREX_AUDIT_LOG_DIR`: default audit log directory for `bench/viz/extract_data.py` (overridden by `--log-dir`).
+   - `AUREX_BROWSER`: browser executable path or command name for headless PNG export in `bench/viz/render_benchmark.py` and `bench/viz/render_charts.py` (overridden by `--browser`; skip PNG export with `--svg-only`).
 
 ---
 
