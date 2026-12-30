@@ -3029,9 +3029,9 @@ bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(Context& ctx,
     }
     static const int s_b256_sk = []() {
         const char* v = std::getenv("AILA_I4_16X256_SK");
-        if (!v || !*v) return 1;
+        if (!v || !*v) return 4;
         const int n = std::atoi(v);
-        return (n == 2 || n == 4) ? n : 1;
+        return (n == 1 || n == 2 || n == 4) ? n : 4;
     }();
     static const int s_b256_sk_min_k = []() {
         const char* v = std::getenv("AILA_I4_16X256_SK_MIN_K");
@@ -3092,9 +3092,9 @@ bool append_gemm_int4_16x128_splitk_l0(Context& ctx,
     if (((K & 255) == 0) && (K >= 256) && ((reinterpret_cast<uintptr_t>(scales.data) & 15u) == 0)) {
         static const int s_b256_sk = []() {
             const char* v = std::getenv("AILA_I4_16X256_SK");
-            if (!v || !*v) return 1;
+            if (!v || !*v) return 4;
             const int n = std::atoi(v);
-            return (n == 2 || n == 4) ? n : 1;
+            return (n == 1 || n == 2 || n == 4) ? n : 4;
         }();
         // S1: the floor is a shape predicate, not just a K size. grid_n_256 <= 64 already
         // keeps the wide mlp_gu (N=19968, grid_n 156) on the single-pass kernel; inside that
