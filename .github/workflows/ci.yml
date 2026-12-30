@@ -1,0 +1,45 @@
+name: Portable CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-and-cmake-checks:
+    name: Python Tests & Static CMake Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check all Python scripts
+        run: >-
+          python -c "import pathlib, py_compile;
+          files = [p for p in sorted(pathlib.Path('.').rglob('*.py')) if '.git' not in p.parts];
+          assert files, 'No Python files found';
+          [py_compile.compile(str(p), doraise=True) for p in files];
+          print(f'py_compile OK ({len(files)} files)')"
+
+      - name: Run Python unit tests and static CMake/repo invariants
+        run: python -m unittest discover -s tests/python -p "test_*.py" -v
+
+      - name: Run CMake script-mode static invariant checks
+        run: cmake -P tests/cmake/CheckRepoInvariants.cmake
