@@ -32,20 +32,52 @@ Designed as the hardware body to pair with the **Aila** inference engine — rep
 ## Build & Verify (Windows 11 + oneAPI 2026.2 + Level Zero SDK 1.33.1)
 
 ```powershell
-# Build + run unit tests and the two quick standalone benchmarks
+# Compile using the default win-jit preset (safe to run concurrently with other CPU work)
+.\build.ps1
+
+# Single-user interactive Windows convenience run: build + ctest + the two quick standalone benchmarks
 .\build.ps1 -RunTests -RunBench
 ```
 
-> Note: `-RunBench` runs the two quick standalone benchmarks (`bench_aurex_v02` and `bench_mvp`). Building the 7 oneDNN comparison suites additionally requires `-DAUREX_BUILD_BENCH=ON -DAUREX_BUILD_ONEDNN_BENCH=ON` and Intel oneDNN SDK.
+> **Single-user vs. shared/automated GPU runs**: `build.ps1` wraps `cmake --preset` / `cmake --build --preset` (default `-Preset win-jit`, optional `-Clean` and `-OneApiRoot <dir>`). Its `-RunTests` flag invokes `ctest --preset` (which serializes the 10 tests within that single `ctest` process via `RESOURCE_LOCK aila_gpu`), while `-RunBench` runs the two quick standalone benchmarks (`bench_aurex_mvp` and `bench_aurex_v02`) directly via `cmd.exe` without `ctest`. **Neither flag acquires `ops/gpu_lease.py` (`ops/out/gpu_lease.lock`)**, so shared, automated, or multi-agent runs must build first and wrap GPU execution in `ops/gpu_lease.py`:
+> ```powershell
+> python ops/gpu_lease.py --oneapi -- ctest --preset win-jit
+> python ops/gpu_lease.py --oneapi -- build\bench_aurex_mvp.exe
+> python ops/gpu_lease.py --oneapi -- build\bench_aurex_v02.exe
+> ```
+> Building the 7 oneDNN comparison suites additionally requires `-DAUREX_BUILD_BENCH=ON -DAUREX_BUILD_ONEDNN_BENCH=ON` and the Intel oneDNN SDK.
 
-### CMake Options (DG2 AOT & Fast Incremental Builds)
+### CMake Presets & CTest
 
-| Option | Default | Description |
+[`CMakePresets.json`](CMakePresets.json) defines matching configure, build, and test presets (`outputOnFailure: true`) using Ninja + Release builds with `AUREX_BUILD_TESTS=ON`:
+
+| Preset | Host OS | Binary Dir | Compiler | Key Cache Settings |
+| :--- | :---: | :--- | :---: | :--- |
+| `win-jit` | Windows | `build` | `icx-cl` | `AUREX_SYCL_AOT_DG2=OFF` |
+| `win-aot-dg2` | Windows | `build-aot` | `icx-cl` | `AUREX_SYCL_AOT_DG2=ON`, `AUREX_SYCL_NO_RDC=ON`, `AUREX_SYCL_DEVICE_CODE_SPLIT=per_kernel` |
+| `linux-aot-dg2` | Linux | `build-dg2` | `icpx` | `AUREX_SYCL_AOT_DG2=ON`, `AUREX_SYCL_NO_RDC=ON`, `AUREX_SYCL_DEVICE_CODE_SPLIT=per_kernel` |
+
+```powershell
+cmake --preset win-aot-dg2
+cmake --build --preset win-aot-dg2
+python ops/gpu_lease.py --oneapi -- ctest --preset win-aot-dg2
+```
+
+All 10 CTest targets in `CMakeLists.txt` carry `LABELS "gpu;aurex"`, `RESOURCE_LOCK aila_gpu`, and `TIMEOUT 300`, ensuring CTest runs GPU suites sequentially within a single `ctest` invocation (even with `-j`) and aborts hung tests after 300 s.
+
+### CMake Options (Build, Level Zero & DG2 AOT)
+
+| Option / Cache Variable | Default | Description |
 | :--- | :---: | :--- |
+| `AUREX_BUILD_TESTS` | `${PROJECT_IS_TOP_LEVEL}` | Build the 10 Aurex GPU verification test executables and register CTest targets (`ON` top-level, `OFF` via `add_subdirectory`). |
+| `AUREX_ENABLE_COMPILER_CACHE` | `OFF` | Auto-enable `sccache` or `ccache` as `CMAKE_CXX_COMPILER_LAUNCHER` / `CMAKE_C_COMPILER_LAUNCHER` if found and no launcher is already set. |
+| `AUREX_BUILD_BENCH` | `${PROJECT_IS_TOP_LEVEL}` | Build the standalone GPU benchmarks (`bench_aurex_mvp`, `bench_aurex_v02`). |
+| `AUREX_BUILD_ONEDNN_BENCH` | `${PROJECT_IS_TOP_LEVEL}` | Build the 7 `*_vs_onednn` comparison suites when `AUREX_BUILD_BENCH=ON` and Intel oneDNN is found. |
 | `AUREX_SYCL_AOT_DG2` | `OFF` | Compile SYCL/ESIMD kernels AOT for Intel Arc DG2 (`spir64_gen`, `-device dg2`, `-ze-intel-enable-auto-large-GRF-mode`). |
-| `AUREX_SYCL_NO_RDC` | `ON` | Disable relocatable device code (`-fno-sycl-rdc`) so `ocloc` runs per-TU during compilation and linking uses plain `-fsycl` (~3× faster incremental AOT builds). |
+| `AUREX_SYCL_NO_RDC` | `ON` | Applies **only when `AUREX_SYCL_AOT_DG2=ON`** (`if(AUREX_SYCL_NO_RDC AND AUREX_SYCL_AOT_DG2)`): passes `-fno-sycl-rdc` and `-Xs` per-TU during compilation so `ocloc` runs at `-c` and linking uses plain `-fsycl` (~3× faster incremental AOT builds). |
 | `AUREX_SYCL_DEVICE_CODE_SPLIT` | `per_kernel` | Device code split granularity (`per_kernel`, `per_source`, `auto`, `off`). |
-| `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` | `16` | Parallel device-code link jobs when `AUREX_SYCL_NO_RDC=OFF`. |
+| `AUREX_SYCL_MAX_PARALLEL_LINK_JOBS` | `16` | Max parallel device-code link jobs passed to `-fsycl-max-parallel-link-jobs` (`0` = compiler default). Applies whenever per-TU AOT (`AUREX_SYCL_NO_RDC AND AUREX_SYCL_AOT_DG2`) is off — including default JIT builds (`AUREX_SYCL_AOT_DG2=OFF`) as well as RDC AOT builds (`AUREX_SYCL_AOT_DG2=ON`, `AUREX_SYCL_NO_RDC=OFF`). |
+| `AUREX_LEVEL_ZERO_ROOT` | `""` | Optional Level Zero SDK root path override (`level_zero/ze_api.h` and `ze_loader`); otherwise auto-discovered from `LEVEL_ZERO_ROOT`, `ZE_ROOT`, or `C:/Program Files/LevelZeroSDK/*` on Windows. |
 
 CMake integration (e.g., from **Aila**):
 
@@ -88,8 +120,8 @@ python ops/gpu_lease.py --oneapi -- build\test_moe_quant.exe --bench-gc2-77 --re
 
 > **Validated Environment**: Windows 11 25H2 + Intel Arc A770 (`Xe-HPG / DG2`, 512 EUs / 32 Xe-cores, Driver `32.0.101.9150`), Intel oneAPI `2026.2.0`, Intel oneDNN `3.13.2`. Linux x64 (Arc A770 / DG2) builds and passes integration tests through Aila; standalone oneDNN benchmark sweeps are validated on Windows 11, while newer Xe2/Xe3 architectures remain unverified.
 
-- **Unit Test Suites (8/8 executables PASS, 0 errors, `0 B` spill/private across 231 `[KernelDiag]` records)**:
-  - `test_aurex_mvp` · `test_aurex_v02` (13 test groups incl. fusion dependency safety, Tier-3 SSA conflict guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI capture/replay, async/scratch lifetime & API boundary guards) · `test_gemm_ext` · `test_norm_tensor` (98 cases) · `test_conv_pool` · `test_fp16` · `test_moe_quant` · `test_tier3_eltwise` (incl. Tier-3 v2 Prologue→Reduction→Epilogue, 3D flatten, Cast fusion, non-adjacent DAG clustering, and 8192-wide SLM staging).
+- **Unit Test Suites (10/10 executables PASS, 0 errors, `0 B` spill/private across 231 `[KernelDiag]` records)**:
+  - `test_aurex_mvp` · `test_aurex_v02` (17 test groups, `test_a1_sdpa_decode` through `test_f7_p2_safety_regressions`, incl. fusion dependency safety, Tier-3 SSA conflict guard, Pass 4 `DeviceArena::rewind` rollback, L0 kernel-arg ABI capture/replay, async/scratch lifetime & API boundary guards) · `test_gemm_ext` · `test_norm_tensor` (98 cases) · `test_conv_pool` · `test_fp16` · `test_moe_quant` · `test_mlx_quant` · `test_mxfp4` · `test_tier3_eltwise` (incl. Tier-3 v2 Prologue→Reduction→Epilogue, 3D flatten, Cast fusion, non-adjacent DAG clustering, and 8192-wide SLM staging).
 - **Full-Tensor Audited Benchmark vs Intel oneDNN 3.13.2 (7 Suites, 202 Cases)**:
   - Full methodology, dispersion (IQR), GroupNorm layout controls, and 4K charts: [`bench/viz/BENCHMARK_METHODOLOGY.md`](bench/viz/BENCHMARK_METHODOLOGY.md) · [`bench/viz/aurex_vs_onednn_202cases.json`](bench/viz/aurex_vs_onednn_202cases.json).
   - **100% Element Coverage on Final-Output Tensor Verification**: `1,199,755,136 / 1,199,755,136` elements validated across final outputs of all 202 cases, **`mism = 0`**, **`nan_inf = 0`**, **`135/135` `aurex::detail::KernelRegistry` kernels across the 7 suites with `0 B` register spill / private memory** (Tier-3 runtime-compiled modules follow a separate `Tier3FusionCompiler` module path).
