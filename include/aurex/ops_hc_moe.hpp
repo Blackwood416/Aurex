@@ -1045,6 +1045,10 @@ using ::aurex::l0::append_gemm_int4_16x128_splitk_l0;
 using ::aurex::l0::append_gemm_int4_16x256_splitk_post_norm_rms_l0;
 using ::aurex::l0::append_swiglu_rows_bf16_l0;
 using ::aurex::l0::append_gemm_int4_dual_16x256_l0;
+
+std::string append_gemv_bf16_gate_up_swiglu_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_nk, const TensorView& x, const TensorView& y);
 } // namespace detail
 #endif
 } // namespace aurex
