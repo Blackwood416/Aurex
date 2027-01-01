@@ -5182,6 +5182,10 @@ void quantize_bf16_to_int4_sym_64(
         (scale_dtype != DType::BF16 && scale_dtype != DType::F32)) {
         throw AurexException("quantize_bf16_to_int4_sym_64: invalid args");
     }
+    if (((reinterpret_cast<uintptr_t>(src) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(packed_out) & 31u) != 0)) {
+        throw AurexException("quantize_bf16_to_int4_sym_64: src must be 64B-aligned and packed_out 32B-aligned");
+    }
     constexpr int kWg = EsimdQuantizeBf16ToInt4Sym64Kernel<true>::kWg;
     const size_t total_blks = static_cast<size_t>(rows) * static_cast<size_t>(cols >> 6);
     const size_t wgs = (total_blks + kWg - 1) / kWg;
