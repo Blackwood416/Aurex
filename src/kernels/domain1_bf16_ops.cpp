@@ -2,13 +2,20 @@
 #include "internal/kernel_registry_core.hpp"
 #include "internal/l0_dispatch.hpp"
 
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/oneapi/group_local_memory.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
 
 namespace aurex {
+
+namespace esimd = sycl::ext::intel::esimd;
+template <typename T, int N>
+using esimd_simd = sycl::ext::intel::esimd::simd<T, N>;
 
 namespace {
 
@@ -400,6 +407,255 @@ struct ScaleF32Kernel {
     }
 };
 
+// ESIMD high-bandwidth BF16 GEMV. Mirrors the MLX/NF4 ESIMD GEMV structure:
+// 32-wide vector loads, L1-streaming/L2-uncached weights, cached activations,
+// RowsPerWG x KSplit work-item tiling and SLM cross-item reduction.
+SYCL_ESIMD_FUNCTION inline float bf16_reduce_simd32(esimd_simd<float, 32> v) {
+    esimd_simd<float, 16> s16 = v.template select<16, 1>(0) + v.template select<16, 1>(16);
+    esimd_simd<float, 8> s8 = s16.template select<8, 1>(0) + s16.template select<8, 1>(8);
+    esimd_simd<float, 4> s4 = s8.template select<4, 1>(0) + s8.template select<4, 1>(4);
+    return (s4[0] + s4[1]) + (s4[2] + s4[3]);
+}
+
+template <int RowsPerWG, int KSplit, int StaticRows>
+SYCL_ESIMD_FUNCTION inline void esimd_bf16_gemv_body(
+    sycl::nd_item<1> it, const bf16* W, const bf16* X, bf16* Y, int N, int K) {
+    constexpr int kWgThreads = RowsPerWG * KSplit;
+    if constexpr (KSplit > 1) {
+        esimd::slm_init<kWgThreads * StaticRows * 4>();
+    }
+    const int lid = static_cast<int>(it.get_local_linear_id());
+    const int local_row = lid / KSplit;
+    const int k_tid = lid % KSplit;
+    const int n = static_cast<int>(it.get_group(0)) * RowsPerWG + local_row;
+    const bool valid_row = (n < N);
+    if constexpr (KSplit == 1) {
+        if (!valid_row) return;
+    }
+    constexpr esimd::properties props_w{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+    constexpr esimd::properties props_x{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    esimd_simd<float, 32> acc[StaticRows];
+#pragma unroll
+    for (int r = 0; r < StaticRows; ++r) acc[r] = 0.0f;
+
+    const bf16* w_row = W + static_cast<size_t>(n) * static_cast<size_t>(K);
+    if constexpr (StaticRows == 1) {
+        // Rows=1 decode path: 128-element (256 B) weight loads with double
+        // buffering to keep HBM requests in flight, matching the MLX/NF4
+        // streaming GEMV shape.
+        auto load_w = [&](int k) SYCL_ESIMD_FUNCTION -> esimd_simd<bf16, 128> {
+            auto u = esimd::block_load<uint32_t, 64>(
+                reinterpret_cast<const uint32_t*>(w_row + k), props_w);
+            return u.template bit_cast_view<bf16>().read();
+        };
+        auto process_w = [&](esimd_simd<bf16, 128> wb, int k) SYCL_ESIMD_FUNCTION {
+            esimd_simd<bf16, 128> xb = esimd::block_load<bf16, 128>(X + k, props_x);
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                esimd_simd<float, 32> wf = esimd::convert<float>(
+                    wb.template select<32, 1>(sub * 32).read());
+                esimd_simd<float, 32> xf = esimd::convert<float>(
+                    xb.template select<32, 1>(sub * 32).read());
+                acc[0] += wf * xf;
+            }
+        };
+        const int total_blks = K >> 7; // 128 elements (256 B) per iteration
+        const int b_per_t = (total_blks + KSplit - 1) / KSplit;
+        const int b_start = k_tid * b_per_t;
+        const int b_end = std::min(total_blks, b_start + b_per_t);
+        if (valid_row && b_start < b_end) {
+            auto w_cur = load_w(b_start << 7);
+            for (int b = b_start; b + 1 < b_end; ++b) {
+                const int k = b << 7;
+                auto w_nxt = load_w(k + 128);
+                process_w(w_cur, k);
+                w_cur = w_nxt;
+            }
+            process_w(w_cur, (b_end - 1) << 7);
+        }
+    } else {
+        const int total_blks = K >> 6; // 64 elements (128 B) per iteration
+        const int b_per_t = (total_blks + KSplit - 1) / KSplit;
+        const int b_start = k_tid * b_per_t;
+        const int b_end = std::min(total_blks, b_start + b_per_t);
+        if (valid_row && b_start < b_end) {
+            int k = b_start << 6;
+            for (int b = b_start; b < b_end; ++b, k += 64) {
+                esimd_simd<bf16, 32> wb0 = esimd::block_load<bf16, 32>(w_row + k, props_w);
+                esimd_simd<bf16, 32> wb1 = esimd::block_load<bf16, 32>(w_row + k + 32, props_w);
+                esimd_simd<float, 32> wf0 = esimd::convert<float>(wb0);
+                esimd_simd<float, 32> wf1 = esimd::convert<float>(wb1);
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    const bf16* x_row = X + static_cast<size_t>(r) * static_cast<size_t>(K);
+                    esimd_simd<bf16, 32> xb0 = esimd::block_load<bf16, 32>(x_row + k, props_x);
+                    esimd_simd<bf16, 32> xb1 = esimd::block_load<bf16, 32>(x_row + k + 32, props_x);
+                    acc[r] += wf0 * esimd::convert<float>(xb0) + wf1 * esimd::convert<float>(xb1);
+                }
+            }
+        }
+    }
+
+    float sums[StaticRows];
+#pragma unroll
+    for (int r = 0; r < StaticRows; ++r) sums[r] = bf16_reduce_simd32(acc[r]);
+    if constexpr (KSplit == 1) {
+        if (valid_row) {
+#pragma unroll
+            for (int r = 0; r < StaticRows; ++r) {
+                Y[static_cast<size_t>(r) * static_cast<size_t>(N) + static_cast<size_t>(n)] = bf16(sums[r]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < StaticRows; ++r) {
+            esimd::slm_scalar_store<float>((lid * StaticRows + r) * 4, sums[r]);
+        }
+        esimd::barrier();
+        if (valid_row && k_tid == 0) {
+#pragma unroll
+            for (int r = 0; r < StaticRows; ++r) {
+                float total = sums[r];
+#pragma unroll
+                for (int t = 1; t < KSplit; ++t) {
+                    total += esimd::slm_scalar_load<float>(
+                        ((local_row * KSplit + t) * StaticRows + r) * 4);
+                }
+                Y[static_cast<size_t>(r) * static_cast<size_t>(N) + static_cast<size_t>(n)] = bf16(total);
+            }
+        }
+    }
+}
+
+template <int RowsPerWG, int KSplit, int StaticRows>
+struct EsimdBf16GemvKernel {
+    const bf16* W;
+    const bf16* X;
+    bf16* Y;
+    int N;
+    int K;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd_bf16_gemv_body<RowsPerWG, KSplit, StaticRows>(it, W, X, Y, N, K);
+    }
+};
+
+inline bool esimd_bf16_gemv_eligible(const TensorView& W_nk, const TensorView& x,
+                                     const TensorView& y, int rows) {
+    if (rows < 1 || rows > 4) return false;
+    if (W_nk.ndim != 2 || W_nk.dtype != DType::BF16 ||
+        x.dtype != DType::BF16 || y.dtype != DType::BF16) return false;
+    const int64_t N = W_nk.shape[0];
+    const int64_t K = W_nk.shape[1];
+    const int64_t req = (rows == 1) ? 128 : 64;
+    if (N <= 0 || K <= 0 || (K & (req - 1)) != 0) return false;
+    if (x.numel() < static_cast<int64_t>(rows) * K ||
+        y.numel() < static_cast<int64_t>(rows) * N) return false;
+    if ((reinterpret_cast<uintptr_t>(W_nk.data) & 63u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(x.data) & 63u) != 0) return false;
+    return true;
+}
+
+template <int RowsPerWG, int KSplit, int StaticRows>
+std::string launch_esimd_bf16_gemv_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                      const bf16* wp, const bf16* xp, bf16* yp,
+                                      int N, int K) {
+    const std::string key = "esimd_bf16_gemv_" + std::to_string(RowsPerWG) + "k" +
+                            std::to_string(KSplit) + "_r" + std::to_string(StaticRows);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<EsimdBf16GemvKernel<RowsPerWG, KSplit, StaticRows>>(ctx, key, 5)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "esimd_bf16_gemv arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(xp), &xp), "esimd_bf16_gemv arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(yp), &yp), "esimd_bf16_gemv arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "esimd_bf16_gemv arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "esimd_bf16_gemv arg4");
+    constexpr uint32_t wg_threads = static_cast<uint32_t>(RowsPerWG * KSplit);
+    const uint32_t wgs = static_cast<uint32_t>((N + RowsPerWG - 1) / RowsPerWG);
+    ze_check(zeKernelSetGroupSize(zk, wg_threads, 1, 1), "setGroupSize(esimd_bf16_gemv)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(esimd_bf16_gemv)");
+    return key;
+}
+
+template <int StaticRows>
+std::string dispatch_esimd_bf16_gemv_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                        const bf16* wp, const bf16* xp, bf16* yp,
+                                        int N, int K) {
+    if constexpr (StaticRows == 1) {
+        if (K >= 4096) {
+            if (N >= 12288) return launch_esimd_bf16_gemv_l0<16, 4, 1>(ctx, cmd_list, wp, xp, yp, N, K);
+            if (N <= 8192) return launch_esimd_bf16_gemv_l0<8, 4, 1>(ctx, cmd_list, wp, xp, yp, N, K);
+            return launch_esimd_bf16_gemv_l0<32, 2, 1>(ctx, cmd_list, wp, xp, yp, N, K);
+        }
+        if (K >= 2048 && N >= 4096) {
+            return launch_esimd_bf16_gemv_l0<16, 4, 1>(ctx, cmd_list, wp, xp, yp, N, K);
+        }
+        if (K == 512 && N <= 4096) {
+            return launch_esimd_bf16_gemv_l0<32, 2, 1>(ctx, cmd_list, wp, xp, yp, N, K);
+        }
+        return launch_esimd_bf16_gemv_l0<64, 1, 1>(ctx, cmd_list, wp, xp, yp, N, K);
+    } else if constexpr (StaticRows == 2) {
+        if (K >= 4096) return launch_esimd_bf16_gemv_l0<32, 2, 2>(ctx, cmd_list, wp, xp, yp, N, K);
+        return launch_esimd_bf16_gemv_l0<64, 1, 2>(ctx, cmd_list, wp, xp, yp, N, K);
+    } else if constexpr (StaticRows == 3) {
+        if (K >= 4096) return launch_esimd_bf16_gemv_l0<32, 2, 3>(ctx, cmd_list, wp, xp, yp, N, K);
+        return launch_esimd_bf16_gemv_l0<64, 1, 3>(ctx, cmd_list, wp, xp, yp, N, K);
+    } else {
+        if (K >= 4096) return launch_esimd_bf16_gemv_l0<32, 2, 4>(ctx, cmd_list, wp, xp, yp, N, K);
+        return launch_esimd_bf16_gemv_l0<64, 1, 4>(ctx, cmd_list, wp, xp, yp, N, K);
+    }
+}
+
+template <int RowsPerWG, int KSplit, int StaticRows>
+void launch_esimd_bf16_gemv_eager(sycl::queue& q, const bf16* wp, const bf16* xp,
+                                  bf16* yp, int N, int K) {
+    constexpr int kWg = RowsPerWG * KSplit;
+    const size_t wgs = static_cast<size_t>((N + RowsPerWG - 1) / RowsPerWG);
+    q.parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg)),
+        EsimdBf16GemvKernel<RowsPerWG, KSplit, StaticRows>{wp, xp, yp, N, K});
+}
+
+template <int StaticRows>
+void dispatch_esimd_bf16_gemv_eager(sycl::queue& q, const bf16* wp, const bf16* xp,
+                                    bf16* yp, int N, int K) {
+    if constexpr (StaticRows == 1) {
+        if (K >= 4096) {
+            if (N >= 12288) { launch_esimd_bf16_gemv_eager<16, 4, 1>(q, wp, xp, yp, N, K); return; }
+            if (N <= 8192) { launch_esimd_bf16_gemv_eager<8, 4, 1>(q, wp, xp, yp, N, K); return; }
+            launch_esimd_bf16_gemv_eager<32, 2, 1>(q, wp, xp, yp, N, K);
+            return;
+        }
+        if (K >= 2048 && N >= 4096) {
+            launch_esimd_bf16_gemv_eager<16, 4, 1>(q, wp, xp, yp, N, K);
+            return;
+        }
+        if (K == 512 && N <= 4096) {
+            launch_esimd_bf16_gemv_eager<32, 2, 1>(q, wp, xp, yp, N, K);
+            return;
+        }
+        launch_esimd_bf16_gemv_eager<64, 1, 1>(q, wp, xp, yp, N, K);
+    } else if constexpr (StaticRows == 2) {
+        if (K >= 4096) launch_esimd_bf16_gemv_eager<32, 2, 2>(q, wp, xp, yp, N, K);
+        else launch_esimd_bf16_gemv_eager<64, 1, 2>(q, wp, xp, yp, N, K);
+    } else if constexpr (StaticRows == 3) {
+        if (K >= 4096) launch_esimd_bf16_gemv_eager<32, 2, 3>(q, wp, xp, yp, N, K);
+        else launch_esimd_bf16_gemv_eager<64, 1, 3>(q, wp, xp, yp, N, K);
+    } else {
+        if (K >= 4096) launch_esimd_bf16_gemv_eager<32, 2, 4>(q, wp, xp, yp, N, K);
+        else launch_esimd_bf16_gemv_eager<64, 1, 4>(q, wp, xp, yp, N, K);
+    }
+}
+
 template <int StaticRows>
 std::string append_gemv_bf16_impl(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& W_nk, const TensorView& x,
@@ -409,6 +665,11 @@ std::string append_gemv_bf16_impl(Context& ctx, ze_command_list_handle_t cmd_lis
     bf16* yp = y.ptr<bf16>();
     const int M = static_cast<int>(W_nk.shape[0]);
     const int K = static_cast<int>(W_nk.shape[1]);
+    if constexpr (StaticRows >= 1 && StaticRows <= 4) {
+        if (esimd_bf16_gemv_eligible(W_nk, x, y, rows)) {
+            return dispatch_esimd_bf16_gemv_l0<StaticRows>(ctx, cmd_list, wp, xp, yp, M, K);
+        }
+    }
     const std::string key = "gemv_bf16_r" + std::to_string(StaticRows);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<GemvBf16Kernel<StaticRows>>(ctx, key, 6).ze_kernel;
@@ -490,6 +751,15 @@ void gemv_bf16(Context& ctx, const TensorView& W_nk, const TensorView& x,
     const int M = static_cast<int>(W_nk.shape[0]);
     const int K = static_cast<int>(W_nk.shape[1]);
     const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    if (esimd_bf16_gemv_eligible(W_nk, x, y, rows)) {
+        const bf16* wp = W_nk.ptr<bf16>();
+        const bf16* xp = x.ptr<bf16>();
+        bf16* yp = y.ptr<bf16>();
+        if (rows == 1) { dispatch_esimd_bf16_gemv_eager<1>(ctx.sycl_queue(), wp, xp, yp, M, K); return; }
+        if (rows == 2) { dispatch_esimd_bf16_gemv_eager<2>(ctx.sycl_queue(), wp, xp, yp, M, K); return; }
+        if (rows == 3) { dispatch_esimd_bf16_gemv_eager<3>(ctx.sycl_queue(), wp, xp, yp, M, K); return; }
+        if (rows == 4) { dispatch_esimd_bf16_gemv_eager<4>(ctx.sycl_queue(), wp, xp, yp, M, K); return; }
+    }
     constexpr int wg = 256;
     const int wgs = (M + 15) / 16;
     auto ndr = sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * wg), sycl::range<1>(wg));
