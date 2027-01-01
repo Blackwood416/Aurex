@@ -1,4 +1,5 @@
 #include "aurex/aurex.hpp"
+#include "test_common.hpp"
 #include "aurex/ops_fp16.hpp"
 
 #include <algorithm>
@@ -787,6 +788,63 @@ int main() {
             expect_th([&]() { l0::append_gelu_f16_l0(ctx, cl, f32_2d, f16_2d); }, "append_gelu_f16_l0 dtype mismatch");
             zeCommandListDestroy(cl);
             std::printf("  [PASS] Test 9 (FP16 L0 wrapper validation guards: 0 errors)\n");
+        }
+
+        // GraphBuilder lowering coverage for all 9 remaining FP16 methods
+        {
+            aurex::test::TestRunner runner("fp16_graph_lowering");
+            runner.run_case("GraphBuilder FP16 gemv/rms/ln/softmax/rope/sdpa/add/mul/silu", [&]() {
+                DeviceArena gb_arena(ctx, 16u << 20);
+                const int rows = 2, cols = 64;
+                aurex::test::ScopedDeviceBuffer<f16> d_x(ctx, rows * cols), d_res(ctx, rows * cols), d_w(ctx, cols);
+                aurex::test::ScopedDeviceBuffer<f16> d_wgemv(ctx, 64 * 64), d_xgemv(ctx, 64), d_ygemv(ctx, 64);
+                aurex::test::ScopedDeviceBuffer<f16> d_out_sm(ctx, rows * cols);
+                aurex::test::ScopedDeviceBuffer<f16> d_q(ctx, 4 * 64), d_k(ctx, 4 * 64), d_kc(ctx, 4 * 8 * 64), d_vc(ctx, 4 * 8 * 64), d_sdpa(ctx, 4 * 64);
+                d_x.upload(std::vector<f16>(rows * cols, f16(1.0f)));
+                d_res.upload(std::vector<f16>(rows * cols, f16(0.5f)));
+                d_w.upload(std::vector<f16>(cols, f16(1.0f)));
+                d_wgemv.upload(std::vector<f16>(64 * 64, f16(0.25f)));
+                d_xgemv.upload(std::vector<f16>(64, f16(1.0f)));
+                d_q.upload(std::vector<f16>(4 * 64, f16(0.5f)));
+                d_k.upload(std::vector<f16>(4 * 64, f16(0.5f)));
+                d_kc.upload(std::vector<f16>(4 * 8 * 64, f16(0.5f)));
+                d_vc.upload(std::vector<f16>(4 * 8 * 64, f16(0.25f)));
+
+                GraphBuilder gb(ctx, gb_arena);
+                auto tid_x = gb.bind_external(TensorView::make_2d(d_x.data(), rows, cols, DType::F16));
+                auto tid_r = gb.bind_external(TensorView::make_2d(d_res.data(), rows, cols, DType::F16));
+                auto tid_w = gb.bind_external(TensorView::make_1d(d_w.data(), cols, DType::F16));
+                auto tid_sm = gb.bind_external(TensorView::make_2d(d_out_sm.data(), rows, cols, DType::F16));
+                auto h = gb.residual_add_f16(tid_x, tid_r);
+                h = gb.silu_f16(h);
+                h = gb.mul_f16(h, tid_x);
+                h = gb.rmsnorm_f16(h, tid_w, 1e-5f);
+                h = gb.layernorm_f16(h, tid_w, {}, 1e-5f);
+                gb.softmax_f16(h, tid_sm);
+
+                auto tid_wg = gb.bind_external(TensorView::make_2d(d_wgemv.data(), 64, 64, DType::F16));
+                auto tid_xg = gb.bind_external(TensorView::make_1d(d_xgemv.data(), 64, DType::F16));
+                auto tid_yg = gb.bind_external(TensorView::make_1d(d_ygemv.data(), 64, DType::F16));
+                gb.gemv_f16(tid_wg, tid_xg, tid_yg);
+
+                auto tid_q = gb.bind_external(TensorView::make_2d(d_q.data(), 4, 64, DType::F16));
+                auto tid_k = gb.bind_external(TensorView::make_2d(d_k.data(), 4, 64, DType::F16));
+                auto tid_kc = gb.bind_external(TensorView::make_3d(d_kc.data(), 4, 8, 64, DType::F16));
+                auto tid_vc = gb.bind_external(TensorView::make_3d(d_vc.data(), 4, 8, 64, DType::F16));
+                auto tid_so = gb.bind_external(TensorView::make_2d(d_sdpa.data(), 4, 64, DType::F16));
+                gb.rope_f16(tid_q, tid_k, 4, 4, 64, 64, 1, 10000.0f);
+                gb.sdpa_decode_f16(tid_q, tid_kc, tid_vc, 4, 4, 4, 8, 0.125f, tid_so);
+
+                ExecutableGraph g = gb.compile(false, false);
+                g.replay(true);
+                auto h_yg = d_ygemv.download();
+                auto h_sm = d_out_sm.download();
+                auto h_so = d_sdpa.download();
+                runner.check(std::abs(static_cast<float>(h_yg[0]) - 16.0f) < 0.25f, "GraphBuilder::gemv_f16");
+                runner.check(std::abs(static_cast<float>(h_sm[0]) - (1.0f / cols)) < 1e-2f, "GraphBuilder FP16 norm/softmax chain");
+                runner.check(std::abs(static_cast<float>(h_so[0]) - 0.25f) < 1e-2f, "GraphBuilder::rope_f16 + sdpa_decode_f16");
+            });
+            if (runner.summarize() != 0) return 1;
         }
 
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / privateMemSize / localMemSize) ===\n");

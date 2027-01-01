@@ -1,4 +1,5 @@
 #include "aurex/aurex.hpp"
+#include "test_common.hpp"
 #include "aurex/ops_norm_tensor.hpp"
 
 #include <algorithm>
@@ -949,6 +950,46 @@ int main() {
         test_cast_tensor(ctx, arena);
         test_concat(ctx, arena);
         test_rms_unit_and_fused_3in1(ctx, arena);
+
+        // GraphBuilder lowering coverage for groupnorm_bf16/f32, softmax_bf16, reduce_f32, transpose_2d, permute
+        {
+            aurex::test::TestRunner runner("norm_tensor_graph_lowering");
+            runner.run_case("GraphBuilder groupnorm/softmax/reduce_f32/transpose_2d/permute", [&]() {
+                DeviceArena gb_arena(ctx, 8u << 20);
+                aurex::test::ScopedDeviceBuffer<bf16> d_gn16(ctx, 1 * 4 * 4 * 4), d_sm16(ctx, 2 * 32), d_sm16_out(ctx, 2 * 32);
+                aurex::test::ScopedDeviceBuffer<bf16> d_t2_out(ctx, 32 * 2), d_p_out(ctx, 1 * 4 * 4 * 4);
+                aurex::test::ScopedDeviceBuffer<float> d_gn32(ctx, 1 * 4 * 4 * 4), d_r32_out(ctx, 1 * 4 * 4);
+                d_gn16.upload(std::vector<bf16>(64, bf16(1.0f)));
+                d_gn32.upload(std::vector<float>(64, 1.0f));
+                d_sm16.upload(std::vector<bf16>(64, bf16(0.5f)));
+
+                GraphBuilder gb(ctx, gb_arena);
+                auto tid_g16 = gb.bind_external(TensorView::make_4d(d_gn16.data(), 1, 4, 4, 4, DType::BF16));
+                auto tid_g32 = gb.bind_external(TensorView::make_4d(d_gn32.data(), 1, 4, 4, 4, DType::F32));
+                auto tid_s16 = gb.bind_external(TensorView::make_2d(d_sm16.data(), 2, 32, DType::BF16));
+                auto y_g16 = gb.groupnorm_bf16(tid_g16, 2);
+                gb.permute(y_g16, {0, 2, 3, 1}, gb.bind_external(TensorView::make_4d(d_p_out.data(), 1, 4, 4, 4, DType::BF16)));
+                auto y_g32 = gb.groupnorm_f32(tid_g32, 2);
+                gb.reduce_f32(y_g32, 3, ReduceOp::Sum, false,
+                              gb.bind_external(TensorView::make_3d(d_r32_out.data(), 1, 4, 4, DType::F32)));
+                auto y_sm = gb.softmax_bf16(tid_s16, gb.bind_external(TensorView::make_2d(d_sm16_out.data(), 2, 32, DType::BF16)));
+                gb.transpose_2d(y_sm, gb.bind_external(TensorView::make_2d(d_t2_out.data(), 32, 2, DType::BF16)));
+
+                ExecutableGraph g = gb.compile(false, false);
+                g.replay(true);
+                auto h_sm = d_sm16_out.download();
+                auto h_t2 = d_t2_out.download();
+                auto h_r32 = d_r32_out.download();
+                runner.check(std::abs(static_cast<float>(h_sm[0]) - (1.0f / 32.0f)) < 1e-2f, "GraphBuilder::softmax_bf16");
+                runner.check(std::abs(static_cast<float>(h_t2[0]) - (1.0f / 32.0f)) < 1e-2f, "GraphBuilder::transpose_2d");
+                runner.check(std::isfinite(h_r32[0]) && std::abs(h_r32[0]) < 1e-3f, "GraphBuilder::groupnorm_f32 + reduce_f32");
+            });
+            if (runner.summarize() == 0) {
+                ++g_pass;
+            } else {
+                ++g_fail;
+            }
+        }
 
         std::printf("\n=== Kernel Hardware Diagnostics (spillMemSize / localMemSize) ===\n");
         ctx.dump_kernel_diagnostics();

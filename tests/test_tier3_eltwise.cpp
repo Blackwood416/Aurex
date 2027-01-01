@@ -1,4 +1,5 @@
 #include "aurex/aurex.hpp"
+#include "test_common.hpp"
 #include "aurex/ops_eltwise_ext.hpp"
 
 #include <algorithm>
@@ -1186,6 +1187,68 @@ int main() {
                 check_true(errs == 0, "6c: Pass 2.5 cluster-produced RmsNorm weight compiles & matches unfused");
             }
             std::printf("  [PASS] Test 6 (Tier-3 async lifetime + GraphBuilder aliasing & norm-weight guards: 0 errors)\n");
+        }
+
+        // GraphBuilder lowering coverage for all 28 BF16 & F32 eltwise/binary methods (disable fusion to exercise every op node)
+        {
+            aurex::test::TestRunner runner("eltwise_graph_lowering");
+            runner.run_case("GraphBuilder 14 BF16 + 14 F32 eltwise/binary ops", [&]() {
+                DeviceArena gb_arena(ctx, 8u << 20);
+                const int R = 4, C = 64, N = R * C;
+                aurex::test::ScopedDeviceBuffer<bf16> d_a16(ctx, N), d_b16(ctx, N), d_out16(ctx, N);
+                aurex::test::ScopedDeviceBuffer<float> d_a32(ctx, N), d_b32(ctx, N), d_out32(ctx, N);
+                d_a16.upload(std::vector<bf16>(N, bf16(1.5f)));
+                d_b16.upload(std::vector<bf16>(N, bf16(0.5f)));
+                d_a32.upload(std::vector<float>(N, 1.5f));
+                d_b32.upload(std::vector<float>(N, 0.5f));
+
+                GraphBuilder gb(ctx, gb_arena);
+                auto a16 = gb.bind_external(TensorView::make_2d(d_a16.data(), R, C, DType::BF16));
+                auto b16 = gb.bind_external(TensorView::make_2d(d_b16.data(), R, C, DType::BF16));
+                auto o16 = gb.bind_external(TensorView::make_2d(d_out16.data(), R, C, DType::BF16));
+                auto x16 = gb.gelu_erf_bf16(a16);
+                x16 = gb.sigmoid_bf16(x16);
+                x16 = gb.tanh_bf16(x16);
+                x16 = gb.exp_bf16(x16);
+                x16 = gb.log_bf16(x16);
+                x16 = gb.abs_bf16(x16);
+                x16 = gb.clamp_bf16(x16, 0.25f, 4.0f);
+                x16 = gb.sqrt_bf16(x16);
+                x16 = gb.rsqrt_bf16(x16);
+                x16 = gb.neg_bf16(x16);
+                x16 = gb.sub_bf16(a16, x16);
+                x16 = gb.div_bf16(x16, b16);
+                x16 = gb.max_bf16(x16, b16);
+                gb.min_bf16(x16, a16, o16);
+
+                auto a32 = gb.bind_external(TensorView::make_2d(d_a32.data(), R, C, DType::F32));
+                auto b32 = gb.bind_external(TensorView::make_2d(d_b32.data(), R, C, DType::F32));
+                auto o32 = gb.bind_external(TensorView::make_2d(d_out32.data(), R, C, DType::F32));
+                auto x32 = gb.gelu_erf_f32(a32);
+                x32 = gb.sigmoid_f32(x32);
+                x32 = gb.tanh_f32(x32);
+                x32 = gb.exp_f32(x32);
+                x32 = gb.log_f32(x32);
+                x32 = gb.abs_f32(x32);
+                x32 = gb.clamp_f32(x32, 0.25f, 4.0f);
+                x32 = gb.sqrt_f32(x32);
+                x32 = gb.rsqrt_f32(x32);
+                x32 = gb.neg_f32(x32);
+                x32 = gb.sub_f32(a32, x32);
+                x32 = gb.div_f32(x32, b32);
+                x32 = gb.max_f32(x32, b32);
+                gb.min_f32(x32, a32, o32);
+
+                ExecutableGraph g = gb.compile(/*enable_fusion=*/false, /*enable_tier3_jit=*/false);
+                g.replay(true);
+                auto h16 = d_out16.download();
+                auto h32 = d_out32.download();
+                runner.check(std::isfinite(static_cast<float>(h16[0])) && std::abs(static_cast<float>(h16[0]) - 1.5f) < 0.1f,
+                             "BF16 14-op eltwise graph chain output");
+                runner.check(std::isfinite(h32[0]) && std::abs(h32[0] - 1.5f) < 1e-3f,
+                             "F32 14-op eltwise graph chain output");
+            });
+            if (runner.summarize() != 0) return 1;
         }
 
         std::printf("\n=== Kernel Hardware Diagnostics ===\n");

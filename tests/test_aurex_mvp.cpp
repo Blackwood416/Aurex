@@ -1,4 +1,5 @@
 #include "aurex/aurex.hpp"
+#include "test_common.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -912,6 +913,149 @@ void test_8_external_queue_wrapper(Context& primary_ctx) {
             expect_throws([&]() { UncachedHostBuffer bad(primary_ctx, 64, 3); },
                           "UncachedHostBuffer non-power-of-two alignment must throw");
         }
+    }
+    // Full API coverage for remaining Eager APIs (swiglu_gemm_bf16, decode_prepare_qkv_bf16, split_gate_up_bf16, split_q_gate_bf16)
+    // and GraphBuilder APIs (swiglu_gemm_bf16, gemm_int8, sdpa_prefill_bf16, gemv_int4_bf16, gemv_f32).
+    {
+        aurex::test::TestRunner runner("mvp_api_coverage");
+        runner.run_case("Remaining 4 Eager APIs + 5 GraphBuilder APIs", [&]() {
+            DeviceArena cov_arena(primary_ctx, 16u << 20);
+            // 1. Eager split_gate_up_bf16 & split_q_gate_bf16
+            {
+                const int seq = 2, ff = 64, nh = 2, hd = 64;
+                aurex::test::ScopedDeviceBuffer<bf16> d_gu(primary_ctx, seq * 2 * ff), d_g(primary_ctx, seq * ff), d_u(primary_ctx, seq * ff);
+                std::vector<bf16> h_gu(seq * 2 * ff);
+                for (int s = 0; s < seq; ++s) {
+                    for (int i = 0; i < ff; ++i) {
+                        h_gu[s * 2 * ff + i] = bf16(1.0f);
+                        h_gu[s * 2 * ff + ff + i] = bf16(2.0f);
+                    }
+                }
+                d_gu.upload(h_gu);
+                split_gate_up_bf16(primary_ctx,
+                                   TensorView::make_2d(d_gu.data(), seq, 2 * ff, DType::BF16),
+                                   TensorView::make_2d(d_g.data(), seq, ff, DType::BF16),
+                                   TensorView::make_2d(d_u.data(), seq, ff, DType::BF16), seq, ff);
+
+                aurex::test::ScopedDeviceBuffer<bf16> d_qg(primary_ctx, seq * nh * 2 * hd), d_q(primary_ctx, seq * nh * hd), d_gt(primary_ctx, seq * nh * hd);
+                d_qg.upload(std::vector<bf16>(seq * nh * 2 * hd, bf16(3.0f)));
+                split_q_gate_bf16(primary_ctx,
+                                  TensorView::make_2d(d_qg.data(), seq, nh * 2 * hd, DType::BF16),
+                                  TensorView::make_2d(d_q.data(), seq, nh * hd, DType::BF16),
+                                  TensorView::make_2d(d_gt.data(), seq, nh * hd, DType::BF16), seq, nh, hd);
+                primary_ctx.sync_compute();
+                auto hg = d_g.download(), hu = d_u.download(), hq = d_q.download();
+                runner.check(std::abs(static_cast<float>(hg[0]) - 1.0f) < 1e-2f &&
+                                 std::abs(static_cast<float>(hu[0]) - 2.0f) < 1e-2f,
+                             "Eager split_gate_up_bf16");
+                runner.check(std::abs(static_cast<float>(hq[0]) - 3.0f) < 1e-2f,
+                             "Eager split_q_gate_bf16");
+            }
+
+            // 2. Eager decode_prepare_qkv_bf16
+            {
+                const int nq = 2, nkv = 2, hd = 64, max_seq = 8;
+                aurex::test::ScopedDeviceBuffer<bf16> d_qkv(primary_ctx, (nq + 2 * nkv) * hd);
+                aurex::test::ScopedDeviceBuffer<bf16> d_qn(primary_ctx, hd), d_kn(primary_ctx, hd);
+                aurex::test::ScopedDeviceBuffer<float> d_freq(primary_ctx, hd / 2);
+                aurex::test::ScopedDeviceBuffer<bf16> d_kc(primary_ctx, nkv * max_seq * hd), d_vc(primary_ctx, nkv * max_seq * hd);
+                aurex::test::ScopedDeviceBuffer<bf16> d_qout(primary_ctx, nq * hd);
+                d_qkv.upload(std::vector<bf16>((nq + 2 * nkv) * hd, bf16(1.0f)));
+                d_qn.upload(std::vector<bf16>(hd, bf16(1.0f)));
+                d_kn.upload(std::vector<bf16>(hd, bf16(1.0f)));
+                d_freq.upload(std::vector<float>(hd / 2, 1.0f));
+                d_kc.upload(std::vector<bf16>(nkv * max_seq * hd, bf16(0.0f)));
+                d_vc.upload(std::vector<bf16>(nkv * max_seq * hd, bf16(0.0f)));
+                decode_prepare_qkv_bf16(primary_ctx,
+                                        TensorView::make_1d(d_qkv.data(), (nq + 2 * nkv) * hd, DType::BF16),
+                                        TensorView::make_1d(d_qn.data(), hd, DType::BF16),
+                                        TensorView::make_1d(d_kn.data(), hd, DType::BF16),
+                                        TensorView::make_1d(d_freq.data(), hd / 2, DType::F32),
+                                        TensorView::make_3d(d_kc.data(), nkv, max_seq, hd, DType::BF16),
+                                        TensorView::make_3d(d_vc.data(), nkv, max_seq, hd, DType::BF16),
+                                        TensorView::make_1d(d_qout.data(), nq * hd, DType::BF16),
+                                        0, nq, nkv, hd, 1e-6f);
+                primary_ctx.sync_compute();
+                auto hqo = d_qout.download();
+                runner.check(std::isfinite(static_cast<float>(hqo[0])), "Eager decode_prepare_qkv_bf16");
+            }
+
+            // 3. Eager swiglu_gemm_bf16 + GraphBuilder (swiglu_gemm_bf16, gemm_int8, sdpa_prefill_bf16, gemv_int4_bf16, gemv_f32)
+            {
+                const int M = 64, N = 64, K = 64;
+                aurex::test::ScopedDeviceBuffer<bf16> dA(primary_ctx, M * K), dWg(primary_ctx, K * N), dWu(primary_ctx, K * N);
+                aurex::test::ScopedDeviceBuffer<bf16> dSwEager(primary_ctx, M * N), dSwGraph(primary_ctx, M * N);
+                dA.upload(std::vector<bf16>(M * K, bf16(0.25f)));
+                dWg.upload(std::vector<bf16>(K * N, bf16(0.25f)));
+                dWu.upload(std::vector<bf16>(K * N, bf16(0.25f)));
+                swiglu_gemm_bf16(primary_ctx,
+                                 TensorView::make_2d(dA.data(), M, K, DType::BF16),
+                                 TensorView::make_2d(dWg.data(), K, N, DType::BF16),
+                                 TensorView::make_2d(dWu.data(), K, N, DType::BF16),
+                                 TensorView::make_2d(dSwEager.data(), M, N, DType::BF16));
+                primary_ctx.sync_compute();
+
+                aurex::test::ScopedDeviceBuffer<int8_t> dAi8(primary_ctx, M * K), dBi8(primary_ctx, K * N);
+                aurex::test::ScopedDeviceBuffer<int32_t> dCi32(primary_ctx, M * N);
+                dAi8.upload(std::vector<int8_t>(M * K, int8_t(1)));
+                dBi8.upload(std::vector<int8_t>(K * N, int8_t(2)));
+
+                aurex::test::ScopedDeviceBuffer<float> dAf32(primary_ctx, 64 * 64), dXf32(primary_ctx, 64), dYf32(primary_ctx, 64);
+                dAf32.upload(std::vector<float>(64 * 64, 0.5f));
+                dXf32.upload(std::vector<float>(64, 1.0f));
+
+                // INT4 symmetric nibble: (q + 8), q=+1 -> nibble=9 -> byte=0x99
+                aurex::test::ScopedDeviceBuffer<uint8_t> dW4(primary_ctx, 64 * 32);
+                aurex::test::ScopedDeviceBuffer<float> dS4(primary_ctx, 64);
+                aurex::test::ScopedDeviceBuffer<bf16> dX4(primary_ctx, 64), dY4(primary_ctx, 64);
+                dW4.upload(std::vector<uint8_t>(64 * 32, uint8_t(0x99)));
+                dS4.upload(std::vector<float>(64, 0.25f));
+                dX4.upload(std::vector<bf16>(64, bf16(1.0f)));
+
+                // SDPA prefill: num_heads=2, num_kv_heads=2, seq_q=4, seq_kv=4, head_dim=64
+                aurex::test::ScopedDeviceBuffer<bf16> dQp(primary_ctx, 4 * 128), dKp(primary_ctx, 2 * 4 * 64), dVp(primary_ctx, 2 * 4 * 64), dOp(primary_ctx, 4 * 128);
+                dQp.upload(std::vector<bf16>(4 * 128, bf16(0.25f)));
+                dKp.upload(std::vector<bf16>(2 * 4 * 64, bf16(0.25f)));
+                dVp.upload(std::vector<bf16>(2 * 4 * 64, bf16(0.5f)));
+
+                GraphBuilder gb(primary_ctx, cov_arena);
+                gb.swiglu_gemm_bf16(gb.bind_external(TensorView::make_2d(dA.data(), M, K, DType::BF16)),
+                                    gb.bind_external(TensorView::make_2d(dWg.data(), K, N, DType::BF16)),
+                                    gb.bind_external(TensorView::make_2d(dWu.data(), K, N, DType::BF16)),
+                                    gb.bind_external(TensorView::make_2d(dSwGraph.data(), M, N, DType::BF16)));
+                gb.gemm_int8(gb.bind_external(TensorView::make_2d(dAi8.data(), M, K, DType::I8)),
+                             gb.bind_external(TensorView::make_2d(dBi8.data(), K, N, DType::I8)),
+                             gb.bind_external(TensorView::make_2d(dCi32.data(), M, N, DType::I32)));
+                gb.gemv_f32(gb.bind_external(TensorView::make_2d(dAf32.data(), 64, 64, DType::F32)),
+                            gb.bind_external(TensorView::make_1d(dXf32.data(), 64, DType::F32)),
+                            gb.bind_external(TensorView::make_1d(dYf32.data(), 64, DType::F32)));
+                gb.gemv_int4_bf16(gb.bind_external(TensorView::make_2d(dW4.data(), 64, 32, DType::U8)),
+                                  gb.bind_external(TensorView::make_2d(dS4.data(), 64, 1, DType::F32)),
+                                  gb.bind_external(TensorView::make_1d(dX4.data(), 64, DType::BF16)),
+                                  64, gb.bind_external(TensorView::make_1d(dY4.data(), 64, DType::BF16)));
+                gb.sdpa_prefill_bf16(gb.bind_external(TensorView::make_2d(dQp.data(), 4, 128, DType::BF16)),
+                                     gb.bind_external(TensorView::make_3d(dKp.data(), 2, 4, 64, DType::BF16)),
+                                     gb.bind_external(TensorView::make_3d(dVp.data(), 2, 4, 64, DType::BF16)),
+                                     2, 2, 4, 4, true, 0, 4, 0.125f,
+                                     gb.bind_external(TensorView::make_2d(dOp.data(), 4, 128, DType::BF16)));
+
+                ExecutableGraph g = gb.compile(false, false);
+                g.replay(true);
+                auto hSwE = dSwEager.download(), hSwG = dSwGraph.download();
+                auto hCi32 = dCi32.download();
+                auto hYf32 = dYf32.download();
+                auto hY4 = dY4.download();
+                auto hOp = dOp.download();
+                runner.check(std::abs(static_cast<float>(hSwE[0]) - static_cast<float>(hSwG[0])) < 0.25f &&
+                                 static_cast<float>(hSwE[0]) > 10.0f,
+                             "Eager & GraphBuilder::swiglu_gemm_bf16");
+                runner.check(hCi32[0] == 128, "GraphBuilder::gemm_int8");
+                runner.check(std::abs(hYf32[0] - 32.0f) < 1e-3f, "GraphBuilder::gemv_f32");
+                runner.check(std::abs(static_cast<float>(hY4[0]) - 16.0f) < 0.5f, "GraphBuilder::gemv_int4_bf16");
+                runner.check(std::abs(static_cast<float>(hOp[0]) - 0.5f) < 1e-2f, "GraphBuilder::sdpa_prefill_bf16");
+            }
+        });
+        check_true(runner.summarize() == 0, "mvp_api_coverage must pass with 0 failures");
     }
     std::printf("  [PASS] Test 8 (shared ze_context, 256B external scratch, detach_external_scratch, ABI/l0)\n");
 }

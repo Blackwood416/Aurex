@@ -1,4 +1,5 @@
 #include "aurex/aurex.hpp"
+#include "test_common.hpp"
 #include "aurex/ops_moe_quant.hpp"
 
 #include <algorithm>
@@ -5320,7 +5321,90 @@ int main(int argc, char** argv) {
                             "moe_prefill_down   (16E,3840r)", ms_dn, tf_dn, ms_dn * 640.0);
             }
 
-            std::printf("\n=== Kernel Hardware Diagnostics ===\n");
+            // GraphBuilder lowering coverage (grouped_gemm_bf16, gemv_w8a16_bf16, gemm_w8a16_bf16, gemm_w8a8_bf16)
+        // + Eager API coverage (ple_gate_value_bf16, ple_dilated_conv_silu_add_bf16)
+        {
+            aurex::test::TestRunner runner("moe_quant_graph_and_ple_eager");
+            runner.run_case("GraphBuilder MoE/W8A16/W8A8 + Eager PLE ops", [&]() {
+                DeviceArena gb_arena(ctx, 16u << 20);
+                // Grouped GEMM: E=2, M=8 (4+4), N=64, K=64, trans_b=true -> W[E, N, K]
+                aurex::test::ScopedDeviceBuffer<bf16> d_ga(ctx, 8 * 64), d_gw(ctx, 2 * 64 * 64), d_go(ctx, 8 * 64);
+                aurex::test::ScopedDeviceBuffer<int32_t> d_offs(ctx, 3);
+                d_ga.upload(std::vector<bf16>(8 * 64, bf16(0.5f)));
+                d_gw.upload(std::vector<bf16>(2 * 64 * 64, bf16(0.5f)));
+                d_offs.upload(std::vector<int32_t>{0, 4, 8});
+
+                // W8A16: W_q[64, 64] I8, scales[64, 1] F32, x[64] BF16, a[4, 64] BF16
+                aurex::test::ScopedDeviceBuffer<int8_t> d_wq(ctx, 64 * 64), d_aq(ctx, 4 * 64);
+                aurex::test::ScopedDeviceBuffer<float> d_ws(ctx, 64), d_as(ctx, 4);
+                aurex::test::ScopedDeviceBuffer<bf16> d_x16(ctx, 64), d_a16(ctx, 4 * 64);
+                aurex::test::ScopedDeviceBuffer<bf16> d_o_gv(ctx, 64), d_o_gm(ctx, 4 * 64), d_o_w88(ctx, 4 * 64);
+                d_wq.upload(std::vector<int8_t>(64 * 64, int8_t(2)));
+                d_aq.upload(std::vector<int8_t>(4 * 64, int8_t(2)));
+                d_ws.upload(std::vector<float>(64, 0.25f));
+                d_as.upload(std::vector<float>(4, 0.25f));
+                d_x16.upload(std::vector<bf16>(64, bf16(0.5f)));
+                d_a16.upload(std::vector<bf16>(4 * 64, bf16(0.5f)));
+
+                GraphBuilder gb(ctx, gb_arena);
+                gb.grouped_gemm_bf16(
+                    gb.bind_external(TensorView::make_2d(d_ga.data(), 8, 64, DType::BF16)),
+                    gb.bind_external(TensorView::make_3d(d_gw.data(), 2, 64, 64, DType::BF16)),
+                    gb.bind_external(TensorView::make_1d(d_offs.data(), 3, DType::I32)),
+                    gb.bind_external(TensorView::make_2d(d_go.data(), 8, 64, DType::BF16)), true);
+                auto tid_wq = gb.bind_external(TensorView::make_2d(d_wq.data(), 64, 64, DType::I8));
+                auto tid_ws2d = gb.bind_external(TensorView::make_2d(d_ws.data(), 64, 1, DType::F32));
+                auto tid_ws1d = gb.bind_external(TensorView::make_1d(d_ws.data(), 64, DType::F32));
+                gb.gemv_w8a16_bf16(tid_wq, tid_ws2d,
+                                   gb.bind_external(TensorView::make_1d(d_x16.data(), 64, DType::BF16)),
+                                   64, {}, {}, gb.bind_external(TensorView::make_1d(d_o_gv.data(), 64, DType::BF16)));
+                gb.gemm_w8a16_bf16(gb.bind_external(TensorView::make_2d(d_a16.data(), 4, 64, DType::BF16)),
+                                   tid_wq, tid_ws2d, 64, {}, {},
+                                   gb.bind_external(TensorView::make_2d(d_o_gm.data(), 4, 64, DType::BF16)));
+                gb.gemm_w8a8_bf16(gb.bind_external(TensorView::make_2d(d_aq.data(), 4, 64, DType::I8)),
+                                  gb.bind_external(TensorView::make_1d(d_as.data(), 4, DType::F32)),
+                                  tid_wq, tid_ws1d, {},
+                                  gb.bind_external(TensorView::make_2d(d_o_w88.data(), 4, 64, DType::BF16)));
+
+                ExecutableGraph g = gb.compile(false, false);
+                g.replay(true);
+                auto h_go = d_go.download();
+                auto h_gv = d_o_gv.download();
+                auto h_gm = d_o_gm.download();
+                auto h_w88 = d_o_w88.download();
+                // 64 * 0.5 * 0.5 = 16.0
+                runner.check(std::abs(static_cast<float>(h_go[0]) - 16.0f) < 0.25f, "GraphBuilder::grouped_gemm_bf16");
+                runner.check(std::abs(static_cast<float>(h_gv[0]) - 16.0f) < 0.25f, "GraphBuilder::gemv_w8a16_bf16");
+                runner.check(std::abs(static_cast<float>(h_gm[0]) - 16.0f) < 0.25f, "GraphBuilder::gemm_w8a16_bf16");
+                runner.check(std::abs(static_cast<float>(h_w88[0]) - 16.0f) < 0.25f, "GraphBuilder::gemm_w8a8_bf16");
+
+                // Eager PLE APIs: ple_gate_value_bf16 + ple_dilated_conv_silu_add_bf16
+                const int ple_rows = 1, hc = 4, H = 64, ch = hc * H;
+                aurex::test::ScopedDeviceBuffer<bf16> d_ple_k(ctx, ple_rows * ch), d_ple_q(ctx, ple_rows * ch);
+                aurex::test::ScopedDeviceBuffer<bf16> d_ple_v(ctx, ple_rows * H), d_ple_gv(ctx, ple_rows * ch);
+                aurex::test::ScopedDeviceBuffer<float> d_cstate(ctx, 9 * ch);
+                aurex::test::ScopedDeviceBuffer<bf16> d_cw(ctx, 4 * ch), d_ple_out(ctx, ple_rows * ch);
+                d_ple_k.upload(std::vector<bf16>(ple_rows * ch, bf16(0.25f)));
+                d_ple_q.upload(std::vector<bf16>(ple_rows * ch, bf16(0.25f)));
+                d_ple_v.upload(std::vector<bf16>(ple_rows * H, bf16(1.0f)));
+                d_cstate.upload(std::vector<float>(9 * ch, 0.0f));
+                d_cw.upload(std::vector<bf16>(4 * ch, bf16(0.5f)));
+                ple_gate_value_bf16(ctx, d_ple_k.data(), d_ple_q.data(), d_ple_v.data(),
+                                    d_ple_gv.data(), ple_rows, hc, H);
+                ple_dilated_conv_silu_add_bf16(ctx, d_ple_gv.data(), d_ple_gv.data(), d_cstate.data(),
+                                               0, nullptr, d_cw.data(), d_ple_out.data(), nullptr, ple_rows, ch);
+                ctx.sync_compute();
+                auto h_gv_ple = d_ple_gv.download();
+                auto h_out_ple = d_ple_out.download();
+                runner.check(std::isfinite(static_cast<float>(h_gv_ple[0])) && static_cast<float>(h_gv_ple[0]) > 0.5f,
+                             "Eager ple_gate_value_bf16");
+                runner.check(std::isfinite(static_cast<float>(h_out_ple[0])) && static_cast<float>(h_out_ple[0]) > 0.0f,
+                             "Eager ple_dilated_conv_silu_add_bf16");
+            });
+            if (runner.summarize() != 0) return 1;
+        }
+
+        std::printf("\n=== Kernel Hardware Diagnostics ===\n");
             ctx.dump_kernel_diagnostics();
             return 0;
         }

@@ -43,3 +43,9 @@ jobs:
 
       - name: Run CMake script-mode static invariant checks
         run: cmake -P tests/cmake/CheckRepoInvariants.cmake
+
+      - name: Run documentation & version drift checks
+        run: python ops/check_docs_drift.py
+
+      - name: Enforce public API test coverage baseline
+        run: python ops/check_api_coverage.py --min-eager-pct 95 --min-graph-pct 95

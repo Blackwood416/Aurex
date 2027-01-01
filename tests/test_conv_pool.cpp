@@ -1,4 +1,5 @@
 #include "aurex/aurex.hpp"
+#include "test_common.hpp"
 #include "aurex/ops_conv_pool.hpp"
 
 #include <algorithm>
@@ -960,6 +961,78 @@ int main() {
         test_conv_transpose(ctx, arena);
         test_pool2d(ctx, arena);
         test_resample2d(ctx, arena);
+
+        // GraphBuilder lowering coverage for remaining 9 conv/pool/resample methods
+        {
+            aurex::test::TestRunner runner("conv_pool_graph_lowering");
+            runner.run_case("GraphBuilder conv1d/conv2d/conv_transpose/pool2d/resample2d", [&]() {
+                DeviceArena gb_arena(ctx, 16u << 20);
+                // 4D N=1, C=4, H=4, W=4; weight [4, 4, 3, 3]
+                aurex::test::ScopedDeviceBuffer<float> d_x4_f32(ctx, 1 * 4 * 4 * 4);
+                aurex::test::ScopedDeviceBuffer<float> d_w4_f32(ctx, 4 * 4 * 3 * 3);
+                aurex::test::ScopedDeviceBuffer<bf16> d_x4_bf16(ctx, 1 * 4 * 4 * 4);
+                aurex::test::ScopedDeviceBuffer<bf16> d_w4_bf16(ctx, 4 * 4 * 3 * 3);
+                aurex::test::ScopedDeviceBuffer<float> d_x3_f32(ctx, 1 * 4 * 8);
+                aurex::test::ScopedDeviceBuffer<float> d_w3_f32(ctx, 4 * 4 * 3);
+                aurex::test::ScopedDeviceBuffer<bf16> d_x3_bf16(ctx, 1 * 4 * 8);
+                aurex::test::ScopedDeviceBuffer<bf16> d_w3_bf16(ctx, 4 * 4 * 3);
+                aurex::test::ScopedDeviceBuffer<float> d_out_rs_f32(ctx, 1 * 4 * 4 * 4);
+                aurex::test::ScopedDeviceBuffer<bf16> d_out_ct2_bf16(ctx, 1 * 4 * 4 * 4);
+                aurex::test::ScopedDeviceBuffer<float> d_out_ct2_f32(ctx, 1 * 4 * 4 * 4);
+                aurex::test::ScopedDeviceBuffer<bf16> d_out_ct1_bf16(ctx, 1 * 4 * 8);
+                aurex::test::ScopedDeviceBuffer<float> d_out_ct1_f32(ctx, 1 * 4 * 8);
+                d_x4_f32.upload(std::vector<float>(64, 1.0f));
+                d_w4_f32.upload(std::vector<float>(144, 0.1f));
+                d_x4_bf16.upload(std::vector<bf16>(64, bf16(1.0f)));
+                d_w4_bf16.upload(std::vector<bf16>(144, bf16(0.1f)));
+                d_x3_f32.upload(std::vector<float>(32, 1.0f));
+                d_w3_f32.upload(std::vector<float>(48, 0.1f));
+                d_x3_bf16.upload(std::vector<bf16>(32, bf16(1.0f)));
+                d_w3_bf16.upload(std::vector<bf16>(48, bf16(0.1f)));
+
+                GraphBuilder gb(ctx, gb_arena);
+                auto x4_f32 = gb.bind_external(TensorView::make_4d(d_x4_f32.data(), 1, 4, 4, 4, DType::F32));
+                auto w4_f32 = gb.bind_external(TensorView::make_4d(d_w4_f32.data(), 4, 4, 3, 3, DType::F32));
+                auto x4_b16 = gb.bind_external(TensorView::make_4d(d_x4_bf16.data(), 1, 4, 4, 4, DType::BF16));
+                auto w4_b16 = gb.bind_external(TensorView::make_4d(d_w4_bf16.data(), 4, 4, 3, 3, DType::BF16));
+                auto x3_f32 = gb.bind_external(TensorView::make_3d(d_x3_f32.data(), 1, 4, 8, DType::F32));
+                auto w3_f32 = gb.bind_external(TensorView::make_3d(d_w3_f32.data(), 4, 4, 3, DType::F32));
+                auto x3_b16 = gb.bind_external(TensorView::make_3d(d_x3_bf16.data(), 1, 4, 8, DType::BF16));
+                auto w3_b16 = gb.bind_external(TensorView::make_3d(d_w3_bf16.data(), 4, 4, 3, DType::BF16));
+
+                Conv2dParams c2p{}; c2p.pad_h = 1; c2p.pad_w = 1;
+                Pool2dParams p2p{}; p2p.kh = 2; p2p.kw = 2; p2p.stride_h = 2; p2p.stride_w = 2;
+                Conv1dParams c1p{}; c1p.pad_left = 1; c1p.pad_right = 1;
+                ConvTranspose1dParams ct1p{}; ct1p.pad = 1;
+                ConvTranspose2dParams ct2p{}; ct2p.pad_h = 1; ct2p.pad_w = 1;
+
+                auto y_c2 = gb.conv2d_f32(x4_f32, w4_f32, {}, c2p);
+                auto y_p2 = gb.pool2d_f32(y_c2, p2p);
+                gb.resample2d_f32(y_p2, 4, 4, ResampleMode::Nearest, false,
+                                  gb.bind_external(TensorView::make_4d(d_out_rs_f32.data(), 1, 4, 4, 4, DType::F32)));
+
+                auto y_c1_b = gb.conv1d_bf16(x3_b16, w3_b16, {}, c1p);
+                gb.conv_transpose1d_bf16(y_c1_b, w3_b16, {}, ct1p,
+                                         gb.bind_external(TensorView::make_3d(d_out_ct1_bf16.data(), 1, 4, 8, DType::BF16)));
+                auto y_c1_f = gb.conv1d_f32(x3_f32, w3_f32, {}, c1p);
+                gb.conv_transpose1d_f32(y_c1_f, w3_f32, {}, ct1p,
+                                        gb.bind_external(TensorView::make_3d(d_out_ct1_f32.data(), 1, 4, 8, DType::F32)));
+                gb.conv_transpose2d_bf16(x4_b16, w4_b16, {}, ct2p,
+                                         gb.bind_external(TensorView::make_4d(d_out_ct2_bf16.data(), 1, 4, 4, 4, DType::BF16)));
+                gb.conv_transpose2d_f32(x4_f32, w4_f32, {}, ct2p,
+                                        gb.bind_external(TensorView::make_4d(d_out_ct2_f32.data(), 1, 4, 4, 4, DType::F32)));
+
+                ExecutableGraph g = gb.compile(false, false);
+                g.replay(true);
+                auto h_rs = d_out_rs_f32.download();
+                auto h_ct2f = d_out_ct2_f32.download();
+                auto h_ct1f = d_out_ct1_f32.download();
+                runner.check(std::isfinite(h_rs[0]) && h_rs[0] > 0.0f, "conv2d_f32->pool2d_f32->resample2d_f32");
+                runner.check(std::isfinite(h_ct2f[0]) && h_ct2f[0] > 0.0f, "conv_transpose2d_f32");
+                runner.check(std::isfinite(h_ct1f[0]) && h_ct1f[0] > 0.0f, "conv1d_f32->conv_transpose1d_f32");
+            });
+            if (runner.summarize() != 0) return 1;
+        }
 
         std::printf("\n=== Kernel Hardware Diagnostics ===\n");
         ctx.dump_kernel_diagnostics();

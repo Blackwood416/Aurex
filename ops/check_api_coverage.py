@@ -19,7 +19,7 @@ GRAPH_METHOD_RE = re.compile(
     re.MULTILINE,
 )
 EAGER_OP_RE = re.compile(
-    r"^(?:void|sycl::event|size_t|int|bool)\s+([a-z][a-z0-9_]*)\s*\(",
+    r"^(?:inline\s+)?(?:constexpr\s+)?(?:void|sycl::event|size_t|int|int32_t|int64_t|uint32_t|bool|float|std::[A-Za-z0-9_:<>]+)\s+([a-z][a-z0-9_]*)\s*\(",
     re.MULTILINE,
 )
 IGNORED_GRAPH_METHODS = {
