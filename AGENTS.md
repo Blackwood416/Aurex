@@ -82,9 +82,9 @@ Follow these non-negotiable constraints when writing or modifying kernels and ru
 
 4. **Numeric Precision & Fast-Path Boundaries**:
    - Aurex compiles with `/fp:precise` (Windows) / `-fno-fast-math` (Linux); preserve exact IEEE/BF16 semantics.
-   - Respect GEMM fast-path preconditions and route unaligned/unsupported shapes to boundary-guarded tail kernels:
-     - `Btile192` BF16 fast path: `M % 256 == 0`, `N % 192 == 0`, `K % 32 == 0`.
-     - INT8 fast path: `K % 64 == 0`, epilogues `None` / `Bias` / `ResidualAdd` / `BiasResidualAdd` only.
+   - Respect GEMM fast-path preconditions: unaligned `BLayout::Btile192` shapes throw `AurexException` in both BF16 and INT8 paths, while unaligned `BLayout::RowMajor` shapes fall back to boundary-guarded tiled tail kernels:
+     - `BLayout::Btile192` BF16 fast path: `M % 256 == 0`, `N % 192 == 0`, `K % 32 == 0` (throws `AurexException` if unaligned).
+     - INT8 fast paths: `M % 256 == 0`, `N % 192 == 0`, `K % 64 == 0` for `Btile192` (throws `AurexException` if unaligned) and `256x192` paths (`None` / `Bias` / `ResidualAdd` / `BiasResidualAdd` epilogues); `M % 256 == 0`, `N % 128 == 0`, `K % 64 == 0` for `RowMajor` GRF256 `None`; `M % 64 == 0`, `N % 64 == 0`, `K % 64 == 0` for `RowMajor` `64x64` `None`.
      - `NF4` / `INT4Sym` GEMM: rejects odd `K`; aligned `BK=64` fast path (`group_size=64`) with generic `BK=32` path.
    - Validate all kernel/fusion changes with 100% element coverage against CPU/FP32 or oneDNN references (`mism == 0`, `nan_inf == 0`).
 
