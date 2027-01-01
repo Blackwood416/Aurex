@@ -281,7 +281,7 @@ void scale_f32(Context& ctx, const TensorView& x, float alpha, float beta,
 sycl::event launch_doorbell_pingpong(Context& ctx, DoorbellBlock* doorbell,
                                      uint32_t rounds, uint32_t max_spins);
 
-namespace detail {
+namespace l0 {
 int sdpa_gqa_splitk_num_splits(int seq_len_q, int sliding_window);
 size_t sdpa_gqa_splitk_scratch_bytes(int num_heads, int seq_len_q, int num_splits);
 std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
@@ -292,7 +292,18 @@ std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
     float scale = 0.0f, int sliding_window = 0,
     const TensorView* gate = nullptr,
     void* scratch_ptr = nullptr);
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::sdpa_gqa_splitk_num_splits;
+using ::aurex::l0::sdpa_gqa_splitk_scratch_bytes;
+using ::aurex::l0::append_sdpa_gqa_splitk_bf16_ctrl_l0;
 } // namespace detail
+#endif
+
+using l0::sdpa_gqa_splitk_num_splits;
+using l0::sdpa_gqa_splitk_scratch_bytes;
 
 } // namespace aurex
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aurex/version.hpp"
 #include "aurex/types.hpp"
 #include "aurex/context.hpp"
 #include "aurex/memory.hpp"

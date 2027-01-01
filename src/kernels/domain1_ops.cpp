@@ -574,33 +574,6 @@ std::string append_silu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     return "silu_bf16";
 }
 
-std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                        const TensorView& x, const TensorView& residual,
-                                        const TensorView& out) {
-    if (!cmd_list || !x.valid() || !residual.valid() || !out.valid() ||
-        x.dtype != DType::BF16 || residual.dtype != DType::BF16 || out.dtype != DType::BF16 ||
-        x.numel() <= 0 || residual.numel() != x.numel() || out.numel() != x.numel()) {
-        throw AurexException("append_residual_add_bf16_l0: invalid arguments");
-    }
-    const bf16* xp = x.ptr<bf16>();
-    const bf16* rp = residual.ptr<bf16>();
-    bf16* op = out.ptr<bf16>();
-    const int total = static_cast<int>(x.numel());
-    ze_kernel_handle_t zk =
-        ctx.kernel_registry().get_or_load<ResidualAddBf16Kernel>(ctx, "res_add_bf16", 4).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "res_bf16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(rp), &rp), "res_bf16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "res_bf16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "res_bf16 arg3");
-    constexpr uint32_t wg = 256;
-    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
-    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(res_bf16)");
-    ze_group_count_t d{wgs, 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(res_bf16)");
-    return "residual_add_bf16";
-}
-
 std::string append_residual_add_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                        const TensorView& x, const TensorView& residual,
                                        const TensorView& out) {
@@ -790,4 +763,35 @@ std::string append_dynamic_scale_step_f32_l0(Context& ctx,
 }
 
 } // namespace detail
+
+namespace l0 {
+
+std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                        const TensorView& x, const TensorView& residual,
+                                        const TensorView& out) {
+    if (!cmd_list || !x.valid() || !residual.valid() || !out.valid() ||
+        x.dtype != DType::BF16 || residual.dtype != DType::BF16 || out.dtype != DType::BF16 ||
+        x.numel() <= 0 || residual.numel() != x.numel() || out.numel() != x.numel()) {
+        throw AurexException("append_residual_add_bf16_l0: invalid arguments");
+    }
+    const bf16* xp = x.ptr<bf16>();
+    const bf16* rp = residual.ptr<bf16>();
+    bf16* op = out.ptr<bf16>();
+    const int total = static_cast<int>(x.numel());
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<ResidualAddBf16Kernel>(ctx, "res_add_bf16", 4).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "res_bf16 arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(rp), &rp), "res_bf16 arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "res_bf16 arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "res_bf16 arg3");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(res_bf16)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(res_bf16)");
+    return "residual_add_bf16";
+}
+
+} // namespace l0
 } // namespace aurex

@@ -5699,7 +5699,7 @@ void gemm_w8a8_bf16(Context& ctx,
 // Native Level Zero Regular Command List Recording Interfaces
 // =========================================================================
 
-namespace detail {
+namespace l0 {
 
 std::string append_grouped_gemm_bf16_l0(Context& ctx,
                                         ze_command_list_handle_t cmd_list,
@@ -6008,7 +6008,7 @@ std::string append_gemm_w8a8_bf16_l0(Context& ctx,
     return key;
 }
 
-} // namespace detail
+} // namespace l0
 
 // =========================================================================
 // ESIMD XMX dpas<8, GTile> QSA Sparse Prefill Attention (HeadDim = 256)

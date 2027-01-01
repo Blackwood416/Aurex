@@ -132,7 +132,7 @@ void gemm_w8a8_bf16(Context& ctx,
 // =========================================================================
 // Native Level Zero Regular Command List Recording Interfaces
 // =========================================================================
-namespace detail {
+namespace l0 {
 
 std::string append_grouped_gemm_bf16_l0(Context& ctx,
                                         ze_command_list_handle_t cmd_list,
@@ -172,5 +172,14 @@ std::string append_gemm_w8a8_bf16_l0(Context& ctx,
                                      const TensorView& C,
                                      const TensorView* bias = nullptr);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::append_grouped_gemm_bf16_l0;
+using ::aurex::l0::append_gemv_w8a16_bf16_l0;
+using ::aurex::l0::append_gemm_w8a16_bf16_l0;
+using ::aurex::l0::append_gemm_w8a8_bf16_l0;
 } // namespace detail
+#endif
 } // namespace aurex

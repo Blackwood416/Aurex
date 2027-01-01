@@ -108,9 +108,15 @@ public:
     void dump_kernel_diagnostics() const;
 
     // Reusable device scratch buffer (256-byte aligned, grows lazily).
-    // Previous allocations are retained until ~Context() so any pre-recorded L0 command list
-    // referencing an earlier pointer stays valid for the lifetime of the Context.
+    // Previous allocations are retained until ~Context() or detach_external_scratch()
+    // so any pre-recorded L0 command list referencing an earlier pointer stays valid.
     void* scratch_buffer(size_t bytes);
+
+    // Synchronizes compute work, releases all externally allocated scratch buffers via the
+    // external free hook, and clears external scratch hooks so subsequent ~Context() will
+    // never invoke dangling caller callbacks. Safe to call multiple times (idempotent).
+    void detach_external_scratch();
+    bool has_external_scratch_hooks() const noexcept { return ext_scratch_alloc_ != nullptr; }
 
 private:
     void init_level_zero();
@@ -123,9 +129,16 @@ private:
     DeviceInfo info_;
     std::unique_ptr<detail::KernelRegistry> registry_;
     std::unique_ptr<Tier3FusionCompiler> tier3_compiler_;
-    void* scratch_ptr_ = nullptr;
-    size_t scratch_bytes_ = 0;
-    std::vector<void*> retired_scratch_ptrs_;
+    struct ScratchAllocation {
+        void* raw_ptr = nullptr;
+        void* aligned_ptr = nullptr;
+        size_t usable_bytes = 0;
+        bool external = false;
+    };
+    void release_scratch_allocations(bool external_only) noexcept;
+
+    ScratchAllocation active_scratch_{};
+    std::vector<ScratchAllocation> retired_scratch_allocs_;
     ExternalAllocFn ext_scratch_alloc_ = nullptr;
     ExternalFreeFn ext_scratch_free_ = nullptr;
     void* ext_scratch_user_ = nullptr;

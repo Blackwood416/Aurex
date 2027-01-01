@@ -68,7 +68,13 @@ struct MoeMxfp4SlotDesc {
     const uint32_t* w2_weight = nullptr; // [L, Eh/8] u32 (LSB-first FP4 E2M1)
     const uint8_t*  w2_scales = nullptr; // [L, Eh/32] u8 (OCP E8M0)
 };
-static_assert(sizeof(MoeMxfp4SlotDesc) == 32, "MoeMxfp4SlotDesc must be 32 bytes");
+static_assert(std::is_standard_layout_v<MoeMxfp4SlotDesc>, "MoeMxfp4SlotDesc must remain standard layout");
+static_assert(std::is_trivially_copyable_v<MoeMxfp4SlotDesc>, "MoeMxfp4SlotDesc must remain trivially copyable");
+static_assert(sizeof(MoeMxfp4SlotDesc) == 32 && alignof(MoeMxfp4SlotDesc) == 8, "MoeMxfp4SlotDesc must be 32 bytes");
+static_assert(offsetof(MoeMxfp4SlotDesc, w1_weight) == 0, "MoeMxfp4SlotDesc::w1_weight offset mismatch");
+static_assert(offsetof(MoeMxfp4SlotDesc, w1_scales) == 8, "MoeMxfp4SlotDesc::w1_scales offset mismatch");
+static_assert(offsetof(MoeMxfp4SlotDesc, w2_weight) == 16, "MoeMxfp4SlotDesc::w2_weight offset mismatch");
+static_assert(offsetof(MoeMxfp4SlotDesc, w2_scales) == 24, "MoeMxfp4SlotDesc::w2_scales offset mismatch");
 
 // Dispatched MXFP4 MoE W1 + clamped_relu2 for active experts (explicit slot indices).
 // For d in [0, num_dispatches):
@@ -198,7 +204,7 @@ sycl::event moe_mxfp4_w2_to_rank_routed_f32(
     int L,
     const sycl::event* dep_event = nullptr);
 
-namespace detail {
+namespace l0 {
 
 // Native Level Zero Regular Command List kernel appenders (strict numKernelArgs ABI).
 std::string append_gemv_mxfp4_bf16_l0(
@@ -236,6 +242,17 @@ std::string append_moe_mxfp4_w2_to_rank_routed_f32_l0(
     const int* router_ids, const bf16* h, float* out_acc,
     int num_tokens, int top_k, int Eh, int L);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::append_gemv_mxfp4_bf16_l0;
+using ::aurex::l0::append_gemm_mxfp4_bf16_l0;
+using ::aurex::l0::append_moe_mxfp4_w1_clamped_relu2_bf16_l0;
+using ::aurex::l0::append_moe_mxfp4_w2_to_rank_f32_l0;
+using ::aurex::l0::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0;
+using ::aurex::l0::append_moe_mxfp4_w2_to_rank_routed_f32_l0;
 } // namespace detail
+#endif
 
 } // namespace aurex

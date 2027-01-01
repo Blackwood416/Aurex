@@ -57,6 +57,17 @@
         "AUREX_SYCL_NO_RDC": "ON",
         "AUREX_SYCL_DEVICE_CODE_SPLIT": "per_kernel"
       }
+    },
+    {
+      "name": "win-dev-aot",
+      "displayName": "Windows x64 Dev Fast AOT (DG2, Tests Only)",
+      "inherits": "win-aot-dg2",
+      "binaryDir": "${sourceDir}/build-dev-aot",
+      "cacheVariables": {
+        "AUREX_BUILD_BENCH": "OFF",
+        "AUREX_BUILD_ONEDNN_BENCH": "OFF",
+        "AUREX_BUILD_TESTS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -85,6 +96,15 @@
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
+      }
+    },
+    {
+      "name": "win-dev-aot",
+      "configurePreset": "win-dev-aot",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
       }
     }
   ],
@@ -123,6 +143,18 @@
         "type": "equals",
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
+      }
+    },
+    {
+      "name": "win-dev-aot",
+      "configurePreset": "win-dev-aot",
+      "output": {
+        "outputOnFailure": true
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
       }
     }
   ]

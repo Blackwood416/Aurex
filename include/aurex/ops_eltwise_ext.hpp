@@ -70,7 +70,7 @@ void max_f32(Context& ctx, const TensorView& a, const TensorView& b, const Tenso
 void min_bf16(Context& ctx, const TensorView& a, const TensorView& b, const TensorView& out);
 void min_f32(Context& ctx, const TensorView& a, const TensorView& b, const TensorView& out);
 
-namespace detail {
+namespace l0 {
 
 // --- Level Zero Regular Command List Emitters (for GraphBuilder & zero-overhead replay) ---
 
@@ -165,5 +165,42 @@ std::string append_min_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                               const TensorView& a, const TensorView& b,
                               const TensorView& out);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::append_gelu_bf16_l0;
+using ::aurex::l0::append_gelu_erf_bf16_l0;
+using ::aurex::l0::append_gelu_erf_f32_l0;
+using ::aurex::l0::append_relu_bf16_l0;
+using ::aurex::l0::append_relu_f32_l0;
+using ::aurex::l0::append_sigmoid_bf16_l0;
+using ::aurex::l0::append_sigmoid_f32_l0;
+using ::aurex::l0::append_tanh_bf16_l0;
+using ::aurex::l0::append_tanh_f32_l0;
+using ::aurex::l0::append_exp_bf16_l0;
+using ::aurex::l0::append_exp_f32_l0;
+using ::aurex::l0::append_log_bf16_l0;
+using ::aurex::l0::append_log_f32_l0;
+using ::aurex::l0::append_sqrt_bf16_l0;
+using ::aurex::l0::append_sqrt_f32_l0;
+using ::aurex::l0::append_rsqrt_bf16_l0;
+using ::aurex::l0::append_rsqrt_f32_l0;
+using ::aurex::l0::append_abs_bf16_l0;
+using ::aurex::l0::append_abs_f32_l0;
+using ::aurex::l0::append_neg_bf16_l0;
+using ::aurex::l0::append_neg_f32_l0;
+using ::aurex::l0::append_clamp_bf16_l0;
+using ::aurex::l0::append_clamp_f32_l0;
+using ::aurex::l0::append_scale_bf16_l0;
+using ::aurex::l0::append_sub_bf16_l0;
+using ::aurex::l0::append_sub_f32_l0;
+using ::aurex::l0::append_div_bf16_l0;
+using ::aurex::l0::append_div_f32_l0;
+using ::aurex::l0::append_max_bf16_l0;
+using ::aurex::l0::append_max_f32_l0;
+using ::aurex::l0::append_min_bf16_l0;
+using ::aurex::l0::append_min_f32_l0;
 } // namespace detail
+#endif
 } // namespace aurex

@@ -62,7 +62,7 @@ void bmm_bf16(Context& ctx,
               float alpha = 1.0f,
               bool broadcast_b = false);
 
-namespace detail {
+namespace l0 {
 
 // Native Level Zero Regular Command List emitters (return selected kernel/path tag).
 std::string append_gemm_bf16_nt_l0(Context& ctx,
@@ -95,5 +95,13 @@ std::string append_bmm_bf16_l0(Context& ctx,
                                float alpha = 1.0f,
                                bool broadcast_b = false);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::append_gemm_bf16_nt_l0;
+using ::aurex::l0::append_gemm_bf16_ext_l0;
+using ::aurex::l0::append_bmm_bf16_l0;
 } // namespace detail
+#endif
 } // namespace aurex

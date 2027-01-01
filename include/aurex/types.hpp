@@ -1,5 +1,7 @@
 #pragma once
 
+#include "aurex/version.hpp"
+
 #include <sycl/sycl.hpp>
 #include <level_zero/ze_api.h>
 
@@ -10,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace aurex {
 
@@ -230,9 +233,7 @@ struct TensorView {
         return static_cast<T*>(data);
     }
 };
-
-// Extended QGKV and QSA replay support a constant text RoPE delta per window.
-#define AUREX_HAS_QSA_ROPE_DELTA 1
+static_assert(std::is_trivially_copyable_v<TensorView>, "TensorView must remain trivially copyable");
 
 // Fixed-address device scalar block shared across replays of a closed Regular Command List.
 struct alignas(64) GraphControl {
@@ -247,7 +248,21 @@ struct alignas(64) GraphControl {
     float eps = 1e-5f;
     float reserved1 = 0.0f;
     int32_t slots[8] = {};
+
+    constexpr int32_t rope_delta() const noexcept { return reserved0; }
+    constexpr void set_rope_delta(int32_t delta) noexcept { reserved0 = delta; }
 };
-static_assert(sizeof(GraphControl) == 64, "GraphControl must stay 64-byte aligned");
+static_assert(std::is_standard_layout_v<GraphControl>, "GraphControl must remain standard layout");
+static_assert(std::is_trivially_copyable_v<GraphControl>, "GraphControl must remain trivially copyable");
+static_assert(sizeof(GraphControl) == 64 && alignof(GraphControl) == 64, "GraphControl must stay 64-byte aligned");
+static_assert(offsetof(GraphControl, step) == 0, "GraphControl::step offset mismatch");
+static_assert(offsetof(GraphControl, seq_len) == 4, "GraphControl::seq_len offset mismatch");
+static_assert(offsetof(GraphControl, abort_flag) == 8, "GraphControl::abort_flag offset mismatch");
+static_assert(offsetof(GraphControl, reserved0) == 12, "GraphControl::reserved0 offset mismatch");
+static_assert(offsetof(GraphControl, alpha) == 16, "GraphControl::alpha offset mismatch");
+static_assert(offsetof(GraphControl, beta) == 20, "GraphControl::beta offset mismatch");
+static_assert(offsetof(GraphControl, eps) == 24, "GraphControl::eps offset mismatch");
+static_assert(offsetof(GraphControl, reserved1) == 28, "GraphControl::reserved1 offset mismatch");
+static_assert(offsetof(GraphControl, slots) == 32, "GraphControl::slots offset mismatch");
 
 } // namespace aurex

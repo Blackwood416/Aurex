@@ -175,7 +175,7 @@ void resample2d_f32(Context& ctx, const TensorView& input, const TensorView& out
 // Native Level Zero Command List Recording APIs (namespace aurex::detail)
 // =========================================================================
 
-namespace detail {
+namespace l0 {
 
 std::string append_conv2d_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                   const TensorView& input, const TensorView& weight,
@@ -249,5 +249,25 @@ std::string append_resample2d_f32_l0(Context& ctx, ze_command_list_handle_t cmd_
                                      const TensorView& input, const TensorView& output,
                                      ResampleMode mode, bool align_corners = false);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::append_conv2d_bf16_l0;
+using ::aurex::l0::append_conv2d_f16_l0;
+using ::aurex::l0::append_conv2d_f32_l0;
+using ::aurex::l0::append_conv1d_bf16_l0;
+using ::aurex::l0::append_conv1d_f32_l0;
+using ::aurex::l0::append_conv_transpose1d_bf16_l0;
+using ::aurex::l0::append_conv_transpose1d_f32_l0;
+using ::aurex::l0::append_conv_transpose2d_bf16_l0;
+using ::aurex::l0::append_conv_transpose2d_f32_l0;
+using ::aurex::l0::append_pool2d_bf16_l0;
+using ::aurex::l0::append_pool2d_f16_l0;
+using ::aurex::l0::append_pool2d_f32_l0;
+using ::aurex::l0::append_resample2d_bf16_l0;
+using ::aurex::l0::append_resample2d_f16_l0;
+using ::aurex::l0::append_resample2d_f32_l0;
 } // namespace detail
+#endif
 } // namespace aurex

@@ -87,6 +87,13 @@ struct alignas(16) GreedyStatsResult {
     uint32_t nonfinite;
     uint32_t margin_bits;
 };
+static_assert(std::is_standard_layout_v<GreedyStatsResult>, "GreedyStatsResult must remain standard layout");
+static_assert(std::is_trivially_copyable_v<GreedyStatsResult>, "GreedyStatsResult must remain trivially copyable");
+static_assert(sizeof(GreedyStatsResult) == 16 && alignof(GreedyStatsResult) == 16, "GreedyStatsResult must be 16 bytes");
+static_assert(offsetof(GreedyStatsResult, value) == 0, "GreedyStatsResult::value offset mismatch");
+static_assert(offsetof(GreedyStatsResult, index) == 4, "GreedyStatsResult::index offset mismatch");
+static_assert(offsetof(GreedyStatsResult, nonfinite) == 8, "GreedyStatsResult::nonfinite offset mismatch");
+static_assert(offsetof(GreedyStatsResult, margin_bits) == 12, "GreedyStatsResult::margin_bits offset mismatch");
 
 constexpr int kGreedyStatsGroups = 64;
 

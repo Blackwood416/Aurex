@@ -1,0 +1,21 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+if(NOT DEFINED AUREX_L0_INCLUDE_DIR OR NOT AUREX_L0_INCLUDE_DIR)
+    find_path(AUREX_L0_INCLUDE_DIR
+        NAMES level_zero/ze_api.h
+        HINTS "$ENV{LEVEL_ZERO_ROOT}" "$ENV{ZE_ROOT}"
+        PATH_SUFFIXES include
+    )
+endif()
+if(NOT DEFINED AUREX_L0_LOADER_LIB OR NOT AUREX_L0_LOADER_LIB)
+    find_library(AUREX_L0_LOADER_LIB
+        NAMES ze_loader
+        HINTS "$ENV{LEVEL_ZERO_ROOT}" "$ENV{ZE_ROOT}"
+        PATH_SUFFIXES lib
+    )
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/AurexTargets.cmake")
+check_required_components(Aurex)

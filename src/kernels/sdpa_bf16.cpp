@@ -1946,14 +1946,14 @@ void sdpa_gqa_splitk_bf16(Context& ctx, const TensorView& Q,
     }
     const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(128.0f));
     const bool has_gate = (gate != nullptr && gate->valid());
-    const int num_splits = detail::sdpa_gqa_splitk_num_splits(seq_len_q, sliding_window);
+    const int num_splits = l0::sdpa_gqa_splitk_num_splits(seq_len_q, sliding_window);
     const int qgroups = select_splitk_qgroups(num_heads, num_kv_heads, seq_len_q);
     const int heads_per_kv = num_heads / num_kv_heads;
     const int m_total = seq_len_q * heads_per_kv;
     const int num_m_blocks = (m_total + qgroups * 8 - 1) / (qgroups * 8);
     const size_t num_wgs = static_cast<size_t>(num_kv_heads) * num_splits * num_m_blocks;
 
-    const size_t scratch_bytes = detail::sdpa_gqa_splitk_scratch_bytes(num_heads, seq_len_q, num_splits);
+    const size_t scratch_bytes = l0::sdpa_gqa_splitk_scratch_bytes(num_heads, seq_len_q, num_splits);
     void* scratch = ctx.scratch_buffer(scratch_bytes);
     float* part_o = nullptr;
     float* part_m = nullptr;
@@ -2009,6 +2009,208 @@ void sdpa_gqa_splitk_bf16(Context& ctx, const TensorView& Q,
 }
 
 namespace detail {
+std::string append_sdpa_decode_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& Q,
+                                       const TensorView& K_cache,
+                                       const TensorView& V_cache,
+                                       const TensorView& Out,
+                                       int num_heads, int num_kv_heads,
+                                       int seq_len, int max_seq_len, float scale) {
+    const auto meta = validate_sdpa_decode(Q, K_cache, V_cache, Out, num_heads,
+                                           num_kv_heads, seq_len, max_seq_len, scale);
+    const int bh_total = meta.B * num_heads;
+
+    if (meta.head_dim == 128) {
+        if ((seq_len % 128) == 0) {
+            return append_decode_order1_l0<128, 16, true>(
+                ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
+                num_kv_heads, seq_len, meta.kv_stride, meta.scale);
+        }
+        return append_decode_order1_l0<128, 16, false>(
+            ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
+            num_kv_heads, seq_len, meta.kv_stride, meta.scale);
+    }
+    if (meta.head_dim == 64) {
+        if ((seq_len % 128) == 0) {
+            return append_decode_order1_l0<64, 16, true>(
+                ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
+                num_kv_heads, seq_len, meta.kv_stride, meta.scale);
+        }
+        return append_decode_order1_l0<64, 16, false>(
+            ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
+            num_kv_heads, seq_len, meta.kv_stride, meta.scale);
+    }
+    if (meta.head_dim == 256) {
+        if ((seq_len % 32) == 0) {
+            return append_decode_order1_l0<256, 8, true>(
+                ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
+                num_kv_heads, seq_len, meta.kv_stride, meta.scale);
+        }
+        return append_decode_order1_l0<256, 8, false>(
+            ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
+            num_kv_heads, seq_len, meta.kv_stride, meta.scale);
+    }
+
+    const bf16* qp = Q.ptr<bf16>();
+    const bf16* kp = K_cache.ptr<bf16>();
+    const bf16* vp = V_cache.ptr<bf16>();
+    bf16* op = Out.ptr<bf16>();
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<SdpaDecodeGenericKernel>(ctx, "sdpa_decode_generic", 10)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_g arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_g arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_g arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_g arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_g arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_g arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(meta.head_dim), &meta.head_dim), "sdpa_g arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(seq_len), &seq_len), "sdpa_g arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(meta.kv_stride), &meta.kv_stride), "sdpa_g arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(meta.scale), &meta.scale), "sdpa_g arg9");
+    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(sdpa_generic)");
+    ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(sdpa_generic)");
+    return "sdpa_decode_generic";
+}
+
+namespace {
+struct SdpaDecodeGenericCtrlKernel {
+    const bf16* Q;
+    const bf16* K;
+    const bf16* V;
+    bf16* O;
+    int num_heads;
+    int num_kv_heads;
+    int head_dim;
+    const GraphControl* ctrl;
+    int kv_stride;
+    float scale;
+
+    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
+        SdpaDecodeGenericKernel{
+            Q, K, V, O, num_heads, num_kv_heads, head_dim, ctrl->seq_len, kv_stride, scale}(it);
+    }
+};
+
+template <int HeadDim, int Split>
+std::string append_decode_order1_ctrl_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                         const TensorView& Q, const TensorView& K,
+                                         const TensorView& V, const TensorView& Out,
+                                         const GraphControl* d_ctrl, int bh_total,
+                                         int num_heads, int num_kv_heads,
+                                         int kv_stride, float scale) {
+    using KT = SdpaDecodeOrder1CtrlKernel<HeadDim, Split>;
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(KT::kWG), sycl::range<1>(KT::kWG)),
+            KT{nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0, 0.0f});
+    }
+    const std::string key = "sdpa_decode_order1_ctrl_d" + std::to_string(HeadDim);
+    const bf16* qp = Q.ptr<bf16>();
+    const bf16* kp = K.ptr<bf16>();
+    const bf16* vp = V.ptr<bf16>();
+    bf16* op = Out.ptr<bf16>();
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 9).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_ctrl arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_ctrl arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_ctrl arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_ctrl arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_ctrl arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_ctrl arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "sdpa_ctrl arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(kv_stride), &kv_stride), "sdpa_ctrl arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(scale), &scale), "sdpa_ctrl arg8");
+    ze_check(zeKernelSetGroupSize(zk, KT::kWG, 1, 1), "setGroupSize(sdpa_ctrl)");
+    ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(sdpa_ctrl)");
+    return key;
+}
+} // namespace
+
+std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                        const TensorView& Q, const TensorView& K,
+                                        const TensorView& V, const TensorView& Out,
+                                        int num_heads, int num_kv_heads,
+                                        int seq_len_q, int seq_len_kv,
+                                        bool causal, int start_pos,
+                                        int kv_stride, float scale) {
+    if (!cmd_list) {
+        throw AurexException("append_sdpa_prefill_bf16_l0: null cmd_list");
+    }
+    if (!Q.valid() || !K.valid() || !V.valid() || !Out.valid() ||
+        Q.dtype != DType::BF16 || K.dtype != DType::BF16 ||
+        V.dtype != DType::BF16 || Out.dtype != DType::BF16 ||
+        Q.ndim != 2 || Out.ndim != 2 || Q.shape[0] != seq_len_q ||
+        Out.shape[0] != seq_len_q || Out.shape[1] != Q.shape[1] ||
+        num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
+        seq_len_q <= 0 || seq_len_kv <= 0 || start_pos < 0 ||
+        Q.shape[1] <= 0 || (Q.shape[1] % num_heads) != 0) {
+        throw AurexException("append_sdpa_prefill_bf16_l0: invalid tensor or head/seq args");
+    }
+    const int head_dim = static_cast<int>(Q.shape[1] / num_heads);
+    const int stride = (kv_stride > 0) ? kv_stride
+                                       : ((K.ndim == 3) ? static_cast<int>(K.shape[1]) : seq_len_kv);
+    if (stride <= 0 || seq_len_kv > stride) {
+        throw AurexException("append_sdpa_prefill_bf16_l0: invalid kv_stride / seq_len_kv");
+    }
+    const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const int causal_i = causal ? 1 : 0;
+
+    if (head_dim == 64) {
+        return append_prefill_flash_l0<64>(ctx, cmd_list, Q, K, V, Out, num_heads,
+                                           num_kv_heads, seq_len_q, seq_len_kv, stride,
+                                           causal_i, start_pos, sc);
+    }
+    if (head_dim == 128) {
+        return append_prefill_flash_l0<128>(ctx, cmd_list, Q, K, V, Out, num_heads,
+                                            num_kv_heads, seq_len_q, seq_len_kv, stride,
+                                            causal_i, start_pos, sc);
+    }
+    if (head_dim == 256) {
+        return append_prefill_flash_l0<256>(ctx, cmd_list, Q, K, V, Out, num_heads,
+                                            num_kv_heads, seq_len_q, seq_len_kv, stride,
+                                            causal_i, start_pos, sc);
+    }
+
+    const bf16* qp = Q.ptr<bf16>();
+    const bf16* kp = K.ptr<bf16>();
+    const bf16* vp = V.ptr<bf16>();
+    bf16* op = Out.ptr<bf16>();
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<SdpaPrefillGenericKernel>(ctx, "sdpa_prefill_generic", 13)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "prefill_g arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "prefill_g arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "prefill_g arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "prefill_g arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "prefill_g arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "prefill_g arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(head_dim), &head_dim), "prefill_g arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(seq_len_q), &seq_len_q), "prefill_g arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(seq_len_kv), &seq_len_kv), "prefill_g arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(stride), &stride), "prefill_g arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(causal_i), &causal_i), "prefill_g arg10");
+    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(start_pos), &start_pos), "prefill_g arg11");
+    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(sc), &sc), "prefill_g arg12");
+    const uint32_t wgs = static_cast<uint32_t>((seq_len_q * num_heads + 7) / 8);
+    ze_check(zeKernelSetGroupSize(zk, 128, 1, 1), "setGroupSize(sdpa_prefill_g)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(sdpa_prefill_g)");
+    return "sdpa_prefill_generic";
+}
+
+} // namespace detail
+
+namespace l0 {
+using detail::append_decode_order1_ctrl_l0;
+using detail::SdpaDecodeGenericCtrlKernel;
+
 
 int sdpa_gqa_splitk_num_splits(int seq_len_q, int sliding_window) {
     if (sliding_window > 0) {
@@ -2144,128 +2346,6 @@ std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
            std::to_string(qgroups);
 }
 
-std::string append_sdpa_decode_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                       const TensorView& Q,
-                                       const TensorView& K_cache,
-                                       const TensorView& V_cache,
-                                       const TensorView& Out,
-                                       int num_heads, int num_kv_heads,
-                                       int seq_len, int max_seq_len, float scale) {
-    const auto meta = validate_sdpa_decode(Q, K_cache, V_cache, Out, num_heads,
-                                           num_kv_heads, seq_len, max_seq_len, scale);
-    const int bh_total = meta.B * num_heads;
-
-    if (meta.head_dim == 128) {
-        if ((seq_len % 128) == 0) {
-            return append_decode_order1_l0<128, 16, true>(
-                ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
-                num_kv_heads, seq_len, meta.kv_stride, meta.scale);
-        }
-        return append_decode_order1_l0<128, 16, false>(
-            ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
-            num_kv_heads, seq_len, meta.kv_stride, meta.scale);
-    }
-    if (meta.head_dim == 64) {
-        if ((seq_len % 128) == 0) {
-            return append_decode_order1_l0<64, 16, true>(
-                ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
-                num_kv_heads, seq_len, meta.kv_stride, meta.scale);
-        }
-        return append_decode_order1_l0<64, 16, false>(
-            ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
-            num_kv_heads, seq_len, meta.kv_stride, meta.scale);
-    }
-    if (meta.head_dim == 256) {
-        if ((seq_len % 32) == 0) {
-            return append_decode_order1_l0<256, 8, true>(
-                ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
-                num_kv_heads, seq_len, meta.kv_stride, meta.scale);
-        }
-        return append_decode_order1_l0<256, 8, false>(
-            ctx, cmd_list, Q, K_cache, V_cache, Out, bh_total, num_heads,
-            num_kv_heads, seq_len, meta.kv_stride, meta.scale);
-    }
-
-    const bf16* qp = Q.ptr<bf16>();
-    const bf16* kp = K_cache.ptr<bf16>();
-    const bf16* vp = V_cache.ptr<bf16>();
-    bf16* op = Out.ptr<bf16>();
-    ze_kernel_handle_t zk =
-        ctx.kernel_registry()
-            .get_or_load<SdpaDecodeGenericKernel>(ctx, "sdpa_decode_generic", 10)
-            .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_g arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_g arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_g arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_g arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_g arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_g arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(meta.head_dim), &meta.head_dim), "sdpa_g arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(seq_len), &seq_len), "sdpa_g arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(meta.kv_stride), &meta.kv_stride), "sdpa_g arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(meta.scale), &meta.scale), "sdpa_g arg9");
-    ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(sdpa_generic)");
-    ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(sdpa_generic)");
-    return "sdpa_decode_generic";
-}
-
-namespace {
-struct SdpaDecodeGenericCtrlKernel {
-    const bf16* Q;
-    const bf16* K;
-    const bf16* V;
-    bf16* O;
-    int num_heads;
-    int num_kv_heads;
-    int head_dim;
-    const GraphControl* ctrl;
-    int kv_stride;
-    float scale;
-
-    [[sycl::reqd_sub_group_size(16)]] void operator()(sycl::nd_item<1> it) const {
-        SdpaDecodeGenericKernel{
-            Q, K, V, O, num_heads, num_kv_heads, head_dim, ctrl->seq_len, kv_stride, scale}(it);
-    }
-};
-
-template <int HeadDim, int Split>
-std::string append_decode_order1_ctrl_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                         const TensorView& Q, const TensorView& K,
-                                         const TensorView& V, const TensorView& Out,
-                                         const GraphControl* d_ctrl, int bh_total,
-                                         int num_heads, int num_kv_heads,
-                                         int kv_stride, float scale) {
-    using KT = SdpaDecodeOrder1CtrlKernel<HeadDim, Split>;
-    if (false) {
-        ctx.sycl_queue().parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(KT::kWG), sycl::range<1>(KT::kWG)),
-            KT{nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, 0, 0.0f});
-    }
-    const std::string key = "sdpa_decode_order1_ctrl_d" + std::to_string(HeadDim);
-    const bf16* qp = Q.ptr<bf16>();
-    const bf16* kp = K.ptr<bf16>();
-    const bf16* vp = V.ptr<bf16>();
-    bf16* op = Out.ptr<bf16>();
-    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_ctrl arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_ctrl arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_ctrl arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_ctrl arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_ctrl arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_ctrl arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "sdpa_ctrl arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(kv_stride), &kv_stride), "sdpa_ctrl arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(scale), &scale), "sdpa_ctrl arg8");
-    ze_check(zeKernelSetGroupSize(zk, KT::kWG, 1, 1), "setGroupSize(sdpa_ctrl)");
-    ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(sdpa_ctrl)");
-    return key;
-}
-} // namespace
-
 std::string append_sdpa_decode_bf16_ctrl_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                             const TensorView& Q,
                                             const TensorView& K_cache,
@@ -2320,79 +2400,5 @@ std::string append_sdpa_decode_bf16_ctrl_l0(Context& ctx, ze_command_list_handle
     return "sdpa_decode_generic_ctrl";
 }
 
-std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                        const TensorView& Q, const TensorView& K,
-                                        const TensorView& V, const TensorView& Out,
-                                        int num_heads, int num_kv_heads,
-                                        int seq_len_q, int seq_len_kv,
-                                        bool causal, int start_pos,
-                                        int kv_stride, float scale) {
-    if (!cmd_list) {
-        throw AurexException("append_sdpa_prefill_bf16_l0: null cmd_list");
-    }
-    if (!Q.valid() || !K.valid() || !V.valid() || !Out.valid() ||
-        Q.dtype != DType::BF16 || K.dtype != DType::BF16 ||
-        V.dtype != DType::BF16 || Out.dtype != DType::BF16 ||
-        Q.ndim != 2 || Out.ndim != 2 || Q.shape[0] != seq_len_q ||
-        Out.shape[0] != seq_len_q || Out.shape[1] != Q.shape[1] ||
-        num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0 ||
-        seq_len_q <= 0 || seq_len_kv <= 0 || start_pos < 0 ||
-        Q.shape[1] <= 0 || (Q.shape[1] % num_heads) != 0) {
-        throw AurexException("append_sdpa_prefill_bf16_l0: invalid tensor or head/seq args");
-    }
-    const int head_dim = static_cast<int>(Q.shape[1] / num_heads);
-    const int stride = (kv_stride > 0) ? kv_stride
-                                       : ((K.ndim == 3) ? static_cast<int>(K.shape[1]) : seq_len_kv);
-    if (stride <= 0 || seq_len_kv > stride) {
-        throw AurexException("append_sdpa_prefill_bf16_l0: invalid kv_stride / seq_len_kv");
-    }
-    const float sc = (scale > 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
-    const int causal_i = causal ? 1 : 0;
-
-    if (head_dim == 64) {
-        return append_prefill_flash_l0<64>(ctx, cmd_list, Q, K, V, Out, num_heads,
-                                           num_kv_heads, seq_len_q, seq_len_kv, stride,
-                                           causal_i, start_pos, sc);
-    }
-    if (head_dim == 128) {
-        return append_prefill_flash_l0<128>(ctx, cmd_list, Q, K, V, Out, num_heads,
-                                            num_kv_heads, seq_len_q, seq_len_kv, stride,
-                                            causal_i, start_pos, sc);
-    }
-    if (head_dim == 256) {
-        return append_prefill_flash_l0<256>(ctx, cmd_list, Q, K, V, Out, num_heads,
-                                            num_kv_heads, seq_len_q, seq_len_kv, stride,
-                                            causal_i, start_pos, sc);
-    }
-
-    const bf16* qp = Q.ptr<bf16>();
-    const bf16* kp = K.ptr<bf16>();
-    const bf16* vp = V.ptr<bf16>();
-    bf16* op = Out.ptr<bf16>();
-    ze_kernel_handle_t zk =
-        ctx.kernel_registry()
-            .get_or_load<SdpaPrefillGenericKernel>(ctx, "sdpa_prefill_generic", 13)
-            .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "prefill_g arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "prefill_g arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "prefill_g arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "prefill_g arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "prefill_g arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "prefill_g arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(head_dim), &head_dim), "prefill_g arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(seq_len_q), &seq_len_q), "prefill_g arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(seq_len_kv), &seq_len_kv), "prefill_g arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(stride), &stride), "prefill_g arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(causal_i), &causal_i), "prefill_g arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(start_pos), &start_pos), "prefill_g arg11");
-    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(sc), &sc), "prefill_g arg12");
-    const uint32_t wgs = static_cast<uint32_t>((seq_len_q * num_heads + 7) / 8);
-    ze_check(zeKernelSetGroupSize(zk, 128, 1, 1), "setGroupSize(sdpa_prefill_g)");
-    ze_group_count_t d{wgs, 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(sdpa_prefill_g)");
-    return "sdpa_prefill_generic";
-}
-
-} // namespace detail
+} // namespace l0
 } // namespace aurex

@@ -3277,7 +3277,7 @@ void bmm_bf16(Context& ctx, const TensorView& A, const TensorView& B,
 // Native Level Zero Regular Command List Emitters
 // =========================================================================
 
-namespace detail {
+namespace l0 {
 
 std::string append_gemm_bf16_nt_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                    const TensorView& A, const TensorView& B_nk,
@@ -3302,7 +3302,7 @@ std::string append_gemm_bf16_ext_l0(Context& ctx, ze_command_list_handle_t cmd_l
     validate_gemm_ext_args(A, B, C, epi, bias, residual, false, "append_gemm_bf16_ext_l0");
     if (alpha == 1.0f && is_legacy_gemm_epi(epi) &&
         !prefer_ext_nn_64x64(A.shape[0], B.shape[1], A.shape[1], B.layout)) {
-        return append_gemm_bf16_l0(ctx, cmd_list, A, B, C, epi, bias, residual);
+        return detail::append_gemm_bf16_l0(ctx, cmd_list, A, B, C, epi, bias, residual);
     }
     return append_gemm_ext_l0_impl<false>(ctx, cmd_list, A, B, C, epi, bias, residual, alpha);
 }
@@ -3317,5 +3317,5 @@ std::string append_bmm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     return append_bmm_l0_impl<false>(ctx, cmd_list, A, B, C, d, alpha);
 }
 
-} // namespace detail
+} // namespace l0
 } // namespace aurex

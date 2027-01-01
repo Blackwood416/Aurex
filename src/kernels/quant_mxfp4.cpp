@@ -2853,7 +2853,7 @@ sycl::event grouped_mxfp4_w2_col_f32(
     return launch.template operator()<64>();
 }
 
-namespace detail {
+namespace l0 {
 
 std::string append_gemv_mxfp4_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -3063,6 +3063,6 @@ std::string append_moe_mxfp4_w2_to_rank_routed_f32_l0(
     return append_moe_w2_l0<1, true>(ctx, cmd_list, resident_slots, layer_slot_map, router_ids, nullptr, h, out_acc, num_tokens, top_k, Eh, L);
 }
 
-} // namespace detail
+} // namespace l0
 
 } // namespace aurex

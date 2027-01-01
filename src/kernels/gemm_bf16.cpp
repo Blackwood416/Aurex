@@ -2297,7 +2297,7 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     if (B.layout == BLayout::ColMajorNT ||
         epi == EpilogueKind::GELU || epi == EpilogueKind::BiasGELU ||
         epi == EpilogueKind::ReLU || epi == EpilogueKind::BiasReLU) {
-        return append_gemm_bf16_ext_l0(ctx, cmd_list, A, B, C, epi, bias, residual, 1.0f,
+        return l0::append_gemm_bf16_ext_l0(ctx, cmd_list, A, B, C, epi, bias, residual, 1.0f,
                                        B.layout == BLayout::ColMajorNT);
     }
     validate_bf16_gemm(A, B, C, epi, bias, residual);
@@ -2333,7 +2333,7 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         ((M < 64 && N % 64 == 0 && K % 64 == 0) ||
          (M > 64 && M <= 192 && (M % 128 != 0) &&
           ((M + 127) / 128) * (N / 128) < 32 && N % 64 == 0 && K % 64 == 0))) {
-        return append_gemm_bf16_ext_l0(ctx, cmd_list, A, B, C, epi, bias, residual, 1.0f, false);
+        return l0::append_gemm_bf16_ext_l0(ctx, cmd_list, A, B, C, epi, bias, residual, 1.0f, false);
     }
 
     if (prefer_grf256) {

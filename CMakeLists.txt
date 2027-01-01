@@ -35,6 +35,8 @@ if(AUREX_ENABLE_COMPILER_CACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
 endif()
 option(AUREX_BUILD_BENCH "Build Aurex GPU benchmarks" ${PROJECT_IS_TOP_LEVEL})
 option(AUREX_BUILD_ONEDNN_BENCH "Build Aurex vs oneDNN head-to-head benchmark (if oneDNN is found)" ${PROJECT_IS_TOP_LEVEL})
+option(AUREX_ENABLE_WARNINGS "Enable compiler warnings for Aurex targets" ON)
+option(AUREX_ENABLE_INSTALL "Generate install and CMake package export rules for Aurex" ${PROJECT_IS_TOP_LEVEL})
 option(AUREX_SYCL_AOT_DG2 "Compile Aurex SYCL/ESIMD kernels AOT for Intel Arc DG2 (A770)" OFF)
 option(AUREX_SYCL_NO_RDC "Disable SYCL relocatable device code (-fno-sycl-rdc) for fast AOT compilation/linking" ON)
 set(AUREX_SYCL_DEVICE_CODE_SPLIT "per_kernel" CACHE STRING
@@ -158,18 +160,30 @@ endif()
 
 set(AUREX_SYCL_SPLIT_OPT "-fsycl-device-code-split=${AUREX_SYCL_DEVICE_CODE_SPLIT}")
 
+target_compile_features(aurex PRIVATE cxx_std_20 INTERFACE cxx_std_17)
+set_target_properties(aurex PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+set(AUREX_WARNING_OPTS)
+if(AUREX_ENABLE_WARNINGS)
+    if(MSVC)
+        list(APPEND AUREX_WARNING_OPTS /W3 -Wno-unused-command-line-argument -Wno-unknown-pragmas -Wno-unneeded-internal-declaration)
+    else()
+        list(APPEND AUREX_WARNING_OPTS -Wall -Wextra -Wno-unused-command-line-argument -Wno-unknown-pragmas)
+    endif()
+endif()
+
 if(MSVC)
     target_compile_options(aurex PUBLIC
         -fsycl
-        ${AUREX_SYCL_TARGET_OPTS}
-        ${AUREX_SYCL_RDC_COMPILE_OPTS}
         /EHsc
     )
     target_compile_options(aurex PRIVATE
         -O2
-        /Qstd=c++20
         /fp:precise
+        ${AUREX_SYCL_TARGET_OPTS}
+        ${AUREX_SYCL_RDC_COMPILE_OPTS}
         ${AUREX_SYCL_SPLIT_OPT}
+        ${AUREX_WARNING_OPTS}
     )
     target_link_options(aurex PUBLIC
         ${AUREX_SYCL_LINK_OPTS}
@@ -177,14 +191,14 @@ if(MSVC)
 else()
     target_compile_options(aurex PUBLIC
         -fsycl
-        ${AUREX_SYCL_TARGET_OPTS}
-        ${AUREX_SYCL_RDC_COMPILE_OPTS}
     )
     target_compile_options(aurex PRIVATE
         -O2
-        -std=c++20
         -fno-fast-math
+        ${AUREX_SYCL_TARGET_OPTS}
+        ${AUREX_SYCL_RDC_COMPILE_OPTS}
         ${AUREX_SYCL_SPLIT_OPT}
+        ${AUREX_WARNING_OPTS}
     )
     target_link_options(aurex PUBLIC
         ${AUREX_SYCL_LINK_OPTS}
@@ -195,44 +209,51 @@ target_link_libraries(aurex PUBLIC "${AUREX_L0_LOADER_LIB}")
 
 if(AUREX_BUILD_TESTS)
     enable_testing()
+    add_library(aurex_test_common INTERFACE)
+    target_compile_features(aurex_test_common INTERFACE cxx_std_20)
+    if(MSVC)
+        target_compile_options(aurex_test_common INTERFACE /fp:precise ${AUREX_WARNING_OPTS})
+    else()
+        target_compile_options(aurex_test_common INTERFACE -fno-fast-math ${AUREX_WARNING_OPTS})
+    endif()
     add_executable(test_aurex_mvp tests/test_aurex_mvp.cpp)
-    target_link_libraries(test_aurex_mvp PRIVATE Aurex::aurex)
+    target_link_libraries(test_aurex_mvp PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME aurex_mvp_tests COMMAND test_aurex_mvp)
 
     add_executable(test_aurex_v02 tests/test_aurex_v02.cpp)
-    target_link_libraries(test_aurex_v02 PRIVATE Aurex::aurex)
+    target_link_libraries(test_aurex_v02 PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME aurex_v02_tests COMMAND test_aurex_v02)
 
     add_executable(test_gemm_ext tests/test_gemm_ext.cpp)
-    target_link_libraries(test_gemm_ext PRIVATE Aurex::aurex)
+    target_link_libraries(test_gemm_ext PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME aurex_gemm_ext_tests COMMAND test_gemm_ext)
 
     add_executable(test_norm_tensor tests/test_norm_tensor.cpp)
-    target_link_libraries(test_norm_tensor PRIVATE Aurex::aurex)
+    target_link_libraries(test_norm_tensor PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME norm_tensor_tests COMMAND test_norm_tensor)
 
     add_executable(test_conv_pool tests/test_conv_pool.cpp)
-    target_link_libraries(test_conv_pool PRIVATE Aurex::aurex)
+    target_link_libraries(test_conv_pool PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME aurex_conv_pool_tests COMMAND test_conv_pool)
 
     add_executable(test_fp16 tests/test_fp16.cpp)
-    target_link_libraries(test_fp16 PRIVATE Aurex::aurex)
+    target_link_libraries(test_fp16 PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME aurex_fp16_tests COMMAND test_fp16)
 
     add_executable(test_moe_quant tests/test_moe_quant.cpp)
-    target_link_libraries(test_moe_quant PRIVATE Aurex::aurex)
+    target_link_libraries(test_moe_quant PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME moe_quant_tests COMMAND test_moe_quant)
 
     add_executable(test_mlx_quant tests/test_mlx_quant.cpp)
-    target_link_libraries(test_mlx_quant PRIVATE Aurex::aurex)
+    target_link_libraries(test_mlx_quant PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME mlx_quant_tests COMMAND test_mlx_quant)
 
     add_executable(test_mxfp4 tests/test_mxfp4.cpp)
-    target_link_libraries(test_mxfp4 PRIVATE Aurex::aurex)
+    target_link_libraries(test_mxfp4 PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME mxfp4_tests COMMAND test_mxfp4)
 
     add_executable(test_tier3_eltwise tests/test_tier3_eltwise.cpp)
-    target_link_libraries(test_tier3_eltwise PRIVATE Aurex::aurex)
+    target_link_libraries(test_tier3_eltwise PRIVATE Aurex::aurex aurex_test_common)
     add_test(NAME tier3_eltwise_tests COMMAND test_tier3_eltwise)
 
     set_tests_properties(aurex_mvp_tests PROPERTIES LABELS "gpu;aurex" RESOURCE_LOCK aila_gpu TIMEOUT 300)
@@ -305,4 +326,39 @@ if(AUREX_BUILD_BENCH)
             message(STATUS "oneDNN not found; skipping bench_vs_onednn")
         endif()
     endif()
+endif()
+
+if(AUREX_ENABLE_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    install(TARGETS aurex
+        EXPORT AurexTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(DIRECTORY include/aurex
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(EXPORT AurexTargets
+        FILE AurexTargets.cmake
+        NAMESPACE Aurex::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Aurex
+    )
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AurexConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/AurexConfig.cmake"
+        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Aurex
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/AurexConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMajorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/AurexConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/AurexConfigVersion.cmake"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Aurex
+    )
 endif()

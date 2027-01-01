@@ -42,7 +42,7 @@ class TestCheckDocsDrift(unittest.TestCase):
             rc = check_docs_drift.main(["--root", str(REPO_ROOT)])
         self.assertEqual(rc, 0, msg=stderr_buf.getvalue())
         self.assertIn("PASSED", stdout_buf.getvalue())
-        self.assertIn("16 sibling headers", stdout_buf.getvalue())
+        self.assertIn("17 sibling headers", stdout_buf.getvalue())
         self.assertIn("19 kernels", stdout_buf.getvalue())
         self.assertIn("10 unit tests", stdout_buf.getvalue())
 
@@ -105,6 +105,29 @@ class TestCheckDocsDrift(unittest.TestCase):
                 rc = check_docs_drift.main(["--root", str(root)])
             self.assertEqual(rc, 1)
             self.assertIn("banner reports 14 tests", stderr_buf.getvalue())
+
+
+    def test_detects_version_drift(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = _make_minimal_repo(pathlib.Path(td))
+            (root / "include" / "aurex" / "version.hpp").write_text(
+                '#pragma once\n'
+                '#define AUREX_VERSION_MAJOR 0\n'
+                '#define AUREX_VERSION_MINOR 9\n'
+                '#define AUREX_VERSION_PATCH 0\n'
+                '#define AUREX_VERSION_STRING "0.9.0"\n',
+                encoding="utf-8",
+            )
+            umbrella = root / "include" / "aurex" / "aurex.hpp"
+            umbrella.write_text(
+                umbrella.read_text(encoding="utf-8") + '#include "aurex/version.hpp"\n',
+                encoding="utf-8",
+            )
+            errors, _ = check_docs_drift.run_checks(root)
+            self.assertTrue(
+                any("Version drift" in e for e in errors),
+                msg=f"Expected version drift error, got: {errors}",
+            )
 
 
 if __name__ == "__main__":

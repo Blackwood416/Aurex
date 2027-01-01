@@ -121,7 +121,15 @@ struct MoeMlx4SlotDesc {
     const bf16*     down_scales    = nullptr; // [H, I/64] bf16
     const bf16*     down_biases    = nullptr; // [H, I/64] bf16
 };
-static_assert(sizeof(MoeMlx4SlotDesc) == 48, "MoeMlx4SlotDesc must be 48 bytes");
+static_assert(std::is_standard_layout_v<MoeMlx4SlotDesc>, "MoeMlx4SlotDesc must remain standard layout");
+static_assert(std::is_trivially_copyable_v<MoeMlx4SlotDesc>, "MoeMlx4SlotDesc must remain trivially copyable");
+static_assert(sizeof(MoeMlx4SlotDesc) == 48 && alignof(MoeMlx4SlotDesc) == 8, "MoeMlx4SlotDesc must be 48 bytes");
+static_assert(offsetof(MoeMlx4SlotDesc, gate_up_weight) == 0, "MoeMlx4SlotDesc::gate_up_weight offset mismatch");
+static_assert(offsetof(MoeMlx4SlotDesc, gate_up_scales) == 8, "MoeMlx4SlotDesc::gate_up_scales offset mismatch");
+static_assert(offsetof(MoeMlx4SlotDesc, gate_up_biases) == 16, "MoeMlx4SlotDesc::gate_up_biases offset mismatch");
+static_assert(offsetof(MoeMlx4SlotDesc, down_weight) == 24, "MoeMlx4SlotDesc::down_weight offset mismatch");
+static_assert(offsetof(MoeMlx4SlotDesc, down_scales) == 32, "MoeMlx4SlotDesc::down_scales offset mismatch");
+static_assert(offsetof(MoeMlx4SlotDesc, down_biases) == 40, "MoeMlx4SlotDesc::down_biases offset mismatch");
 
 // MLX 4-bit Hyper-Connection down projection + optional BF16 block_inject projection:
 //   w_down_packed : [lowrank, (groups*group_dim)/2] bytes (U32 LSB-first 4-bit)
@@ -255,7 +263,7 @@ sycl::event grouped_gemm_mlx4_down_f32(
     int K,
     const sycl::event* dep_event = nullptr);
 
-namespace detail {
+namespace l0 {
 
 std::string append_embedding_lookup_mlx_affine_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -313,6 +321,20 @@ std::string append_moe_mlx4_down_to_rank_routed_f32_l0(
     int num_tokens, int top_k, int intermediate, int hidden,
     int total_experts = 0, int slot_capacity = 0);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::append_embedding_lookup_mlx_affine_bf16_l0;
+using ::aurex::l0::append_gemv_mlx_affine_bf16_l0;
+using ::aurex::l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0;
+using ::aurex::l0::append_gemm_mlx_affine_bf16_l0;
+using ::aurex::l0::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0;
+using ::aurex::l0::append_hc_decode_down_inject_mlx4_bf16_l0;
+using ::aurex::l0::append_hc_decode_up_mix_mlx4_bf16_l0;
+using ::aurex::l0::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0;
+using ::aurex::l0::append_moe_mlx4_down_to_rank_routed_f32_l0;
 } // namespace detail
+#endif
 
 } // namespace aurex

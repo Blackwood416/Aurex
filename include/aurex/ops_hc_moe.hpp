@@ -22,6 +22,14 @@ struct MoeNestedScaleDesc {
     float offset = 0.0f;
     int blocksize = 256;
 };
+static_assert(std::is_standard_layout_v<MoeNestedScaleDesc>, "MoeNestedScaleDesc must remain standard layout");
+static_assert(std::is_trivially_copyable_v<MoeNestedScaleDesc>, "MoeNestedScaleDesc must remain trivially copyable");
+static_assert(sizeof(MoeNestedScaleDesc) == 32 && alignof(MoeNestedScaleDesc) == 8, "MoeNestedScaleDesc must be 32 bytes");
+static_assert(offsetof(MoeNestedScaleDesc, codes) == 0, "MoeNestedScaleDesc::codes offset mismatch");
+static_assert(offsetof(MoeNestedScaleDesc, nested_absmax) == 8, "MoeNestedScaleDesc::nested_absmax offset mismatch");
+static_assert(offsetof(MoeNestedScaleDesc, nested_quant_map) == 16, "MoeNestedScaleDesc::nested_quant_map offset mismatch");
+static_assert(offsetof(MoeNestedScaleDesc, offset) == 24, "MoeNestedScaleDesc::offset offset mismatch");
+static_assert(offsetof(MoeNestedScaleDesc, blocksize) == 28, "MoeNestedScaleDesc::blocksize offset mismatch");
 
 // Binary-compatible expert slot descriptor (matches Aila ops::MoeExpertSlotDev).
 struct MoeNf4NestedSlotDesc {
@@ -32,6 +40,15 @@ struct MoeNf4NestedSlotDesc {
     MoeNestedScaleDesc gate_up_nested{};
     MoeNestedScaleDesc down_nested{};
 };
+static_assert(std::is_standard_layout_v<MoeNf4NestedSlotDesc>, "MoeNf4NestedSlotDesc must remain standard layout");
+static_assert(std::is_trivially_copyable_v<MoeNf4NestedSlotDesc>, "MoeNf4NestedSlotDesc must remain trivially copyable");
+static_assert(sizeof(MoeNf4NestedSlotDesc) == 96 && alignof(MoeNf4NestedSlotDesc) == 8, "MoeNf4NestedSlotDesc must be 96 bytes");
+static_assert(offsetof(MoeNf4NestedSlotDesc, gate_up_packed) == 0, "MoeNf4NestedSlotDesc::gate_up_packed offset mismatch");
+static_assert(offsetof(MoeNf4NestedSlotDesc, gate_up_absmax) == 8, "MoeNf4NestedSlotDesc::gate_up_absmax offset mismatch");
+static_assert(offsetof(MoeNf4NestedSlotDesc, down_packed) == 16, "MoeNf4NestedSlotDesc::down_packed offset mismatch");
+static_assert(offsetof(MoeNf4NestedSlotDesc, down_absmax) == 24, "MoeNf4NestedSlotDesc::down_absmax offset mismatch");
+static_assert(offsetof(MoeNf4NestedSlotDesc, gate_up_nested) == 32, "MoeNf4NestedSlotDesc::gate_up_nested offset mismatch");
+static_assert(offsetof(MoeNf4NestedSlotDesc, down_nested) == 64, "MoeNf4NestedSlotDesc::down_nested offset mismatch");
 
 // Multi-row BF16 argmax + top1/top2 margin + nonfinite flag (16 bytes per row).
 struct alignas(16) ArgmaxMarginResult {
@@ -40,7 +57,13 @@ struct alignas(16) ArgmaxMarginResult {
     float top2 = 0.0f;
     int32_t nonfinite = 0;
 };
-static_assert(sizeof(ArgmaxMarginResult) == 16, "ArgmaxMarginResult must be 16 bytes");
+static_assert(std::is_standard_layout_v<ArgmaxMarginResult>, "ArgmaxMarginResult must remain standard layout");
+static_assert(std::is_trivially_copyable_v<ArgmaxMarginResult>, "ArgmaxMarginResult must remain trivially copyable");
+static_assert(sizeof(ArgmaxMarginResult) == 16 && alignof(ArgmaxMarginResult) == 16, "ArgmaxMarginResult must be 16 bytes");
+static_assert(offsetof(ArgmaxMarginResult, index) == 0, "ArgmaxMarginResult::index offset mismatch");
+static_assert(offsetof(ArgmaxMarginResult, top1) == 4, "ArgmaxMarginResult::top1 offset mismatch");
+static_assert(offsetof(ArgmaxMarginResult, top2) == 8, "ArgmaxMarginResult::top2 offset mismatch");
+static_assert(offsetof(ArgmaxMarginResult, nonfinite) == 12, "ArgmaxMarginResult::nonfinite offset mismatch");
 
 // --- 1. Hyper-Connection Decode Ops (ESIMD) ---
 
@@ -417,6 +440,12 @@ struct GdnDecodeRowState {
     float* conv_state = nullptr;
     int conv_head = 0;
 };
+static_assert(std::is_standard_layout_v<GdnDecodeRowState>, "GdnDecodeRowState must remain standard layout");
+static_assert(std::is_trivially_copyable_v<GdnDecodeRowState>, "GdnDecodeRowState must remain trivially copyable");
+static_assert(sizeof(GdnDecodeRowState) == 24 && alignof(GdnDecodeRowState) == 8, "GdnDecodeRowState must be 24 bytes");
+static_assert(offsetof(GdnDecodeRowState, state) == 0, "GdnDecodeRowState::state offset mismatch");
+static_assert(offsetof(GdnDecodeRowState, conv_state) == 8, "GdnDecodeRowState::conv_state offset mismatch");
+static_assert(offsetof(GdnDecodeRowState, conv_head) == 16, "GdnDecodeRowState::conv_head offset mismatch");
 
 void gdn_decode_rows_esimd_bf16(
     Context& ctx,
@@ -496,6 +525,14 @@ struct MoeCpuHostRowsDesc {
     float host_weights[16] = {};
     int has_host_weights = 0;
 };
+static_assert(std::is_standard_layout_v<MoeCpuHostRowsDesc>, "MoeCpuHostRowsDesc must remain standard layout");
+static_assert(std::is_trivially_copyable_v<MoeCpuHostRowsDesc>, "MoeCpuHostRowsDesc must remain trivially copyable");
+static_assert(sizeof(MoeCpuHostRowsDesc) == 144 && alignof(MoeCpuHostRowsDesc) == 8, "MoeCpuHostRowsDesc must be 144 bytes");
+static_assert(offsetof(MoeCpuHostRowsDesc, values) == 0, "MoeCpuHostRowsDesc::values offset mismatch");
+static_assert(offsetof(MoeCpuHostRowsDesc, rows) == 8, "MoeCpuHostRowsDesc::rows offset mismatch");
+static_assert(offsetof(MoeCpuHostRowsDesc, rank_to_row) == 12, "MoeCpuHostRowsDesc::rank_to_row offset mismatch");
+static_assert(offsetof(MoeCpuHostRowsDesc, host_weights) == 76, "MoeCpuHostRowsDesc::host_weights offset mismatch");
+static_assert(offsetof(MoeCpuHostRowsDesc, has_host_weights) == 140, "MoeCpuHostRowsDesc::has_host_weights offset mismatch");
 
 // Multi-token ordered MoE accumulate (tokens >= 1, arbitrary hidden, optional host rows / shared expert).
 // - When host_rows != nullptr (tokens in 1..4): uses per-token host_rows[t] (falling back to weights if !has_host_weights).
@@ -534,7 +571,57 @@ sycl::event moe_merge_compact_down_q36_f32(
 // =========================================================================
 // Native Level Zero Regular / Immediate Command List Recording Interfaces
 // =========================================================================
-namespace detail {
+enum class RoutedMoeMode { Slot = 0, Pair = 1, TileCachedL1L2 = 2 };
+
+struct KvStreamWriteDesc {
+    void* host_k[16] = {};
+    void* host_v[16] = {};
+    float* host_k_scale[16] = {};
+    float* host_v_scale[16] = {};
+    const int32_t* page_table = nullptr;
+    int host_capacity = 0;
+    int segment_tokens = 0;
+    int last_segment_tokens = 0;
+    int num_segments = 0;
+};
+static_assert(std::is_standard_layout_v<KvStreamWriteDesc>, "KvStreamWriteDesc must remain standard layout");
+static_assert(std::is_trivially_copyable_v<KvStreamWriteDesc>, "KvStreamWriteDesc must remain trivially copyable");
+static_assert(sizeof(KvStreamWriteDesc) == 536 && alignof(KvStreamWriteDesc) == 8, "KvStreamWriteDesc must be 536 bytes");
+static_assert(offsetof(KvStreamWriteDesc, host_k) == 0, "KvStreamWriteDesc::host_k offset mismatch");
+static_assert(offsetof(KvStreamWriteDesc, host_v) == 128, "KvStreamWriteDesc::host_v offset mismatch");
+static_assert(offsetof(KvStreamWriteDesc, host_k_scale) == 256, "KvStreamWriteDesc::host_k_scale offset mismatch");
+static_assert(offsetof(KvStreamWriteDesc, host_v_scale) == 384, "KvStreamWriteDesc::host_v_scale offset mismatch");
+static_assert(offsetof(KvStreamWriteDesc, page_table) == 512, "KvStreamWriteDesc::page_table offset mismatch");
+static_assert(offsetof(KvStreamWriteDesc, host_capacity) == 520, "KvStreamWriteDesc::host_capacity offset mismatch");
+static_assert(offsetof(KvStreamWriteDesc, segment_tokens) == 524, "KvStreamWriteDesc::segment_tokens offset mismatch");
+static_assert(offsetof(KvStreamWriteDesc, last_segment_tokens) == 528, "KvStreamWriteDesc::last_segment_tokens offset mismatch");
+static_assert(offsetof(KvStreamWriteDesc, num_segments) == 532, "KvStreamWriteDesc::num_segments offset mismatch");
+
+struct QsaKvStreamMapDesc {
+    int32_t* page_table = nullptr;
+    int32_t* slot_block = nullptr;
+    int32_t* slot_stamp = nullptr;
+    int32_t* slot_ref = nullptr;
+    int32_t* miss_block = nullptr;
+    int32_t* miss_slot = nullptr;
+    int32_t* ctl = nullptr;
+    int n_blocks = 0;
+    int n_slots = 0;
+};
+static_assert(std::is_standard_layout_v<QsaKvStreamMapDesc>, "QsaKvStreamMapDesc must remain standard layout");
+static_assert(std::is_trivially_copyable_v<QsaKvStreamMapDesc>, "QsaKvStreamMapDesc must remain trivially copyable");
+static_assert(sizeof(QsaKvStreamMapDesc) == 64 && alignof(QsaKvStreamMapDesc) == 8, "QsaKvStreamMapDesc must be 64 bytes");
+static_assert(offsetof(QsaKvStreamMapDesc, page_table) == 0, "QsaKvStreamMapDesc::page_table offset mismatch");
+static_assert(offsetof(QsaKvStreamMapDesc, slot_block) == 8, "QsaKvStreamMapDesc::slot_block offset mismatch");
+static_assert(offsetof(QsaKvStreamMapDesc, slot_stamp) == 16, "QsaKvStreamMapDesc::slot_stamp offset mismatch");
+static_assert(offsetof(QsaKvStreamMapDesc, slot_ref) == 24, "QsaKvStreamMapDesc::slot_ref offset mismatch");
+static_assert(offsetof(QsaKvStreamMapDesc, miss_block) == 32, "QsaKvStreamMapDesc::miss_block offset mismatch");
+static_assert(offsetof(QsaKvStreamMapDesc, miss_slot) == 40, "QsaKvStreamMapDesc::miss_slot offset mismatch");
+static_assert(offsetof(QsaKvStreamMapDesc, ctl) == 48, "QsaKvStreamMapDesc::ctl offset mismatch");
+static_assert(offsetof(QsaKvStreamMapDesc, n_blocks) == 56, "QsaKvStreamMapDesc::n_blocks offset mismatch");
+static_assert(offsetof(QsaKvStreamMapDesc, n_slots) == 60, "QsaKvStreamMapDesc::n_slots offset mismatch");
+
+namespace l0 {
 
 std::string append_hc_inject_add_grouped_rms_norm_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -606,7 +693,7 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
 // alignment and dimension requirements (Gate+Up: H divisible by 256, I by 32,
 // Down: H and I divisible by 128). Nonresident outputs remain untouched.
 // Invalid mode values throw AurexException even for fallback shapes.
-enum class RoutedMoeMode { Slot = 0, Pair = 1, TileCachedL1L2 = 2 };
+using ::aurex::RoutedMoeMode;
 
 std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -748,29 +835,8 @@ std::string append_copy_row_by_ctrl_bf16_l0(
 
 // --- 5. Long-Context 262K QSA Indexer, INT8 KV & Streamed KV L0 Emitters ---
 
-struct KvStreamWriteDesc {
-    void* host_k[16] = {};
-    void* host_v[16] = {};
-    float* host_k_scale[16] = {};
-    float* host_v_scale[16] = {};
-    const int32_t* page_table = nullptr;
-    int host_capacity = 0;
-    int segment_tokens = 0;
-    int last_segment_tokens = 0;
-    int num_segments = 0;
-};
-
-struct QsaKvStreamMapDesc {
-    int32_t* page_table = nullptr;
-    int32_t* slot_block = nullptr;
-    int32_t* slot_stamp = nullptr;
-    int32_t* slot_ref = nullptr;
-    int32_t* miss_block = nullptr;
-    int32_t* miss_slot = nullptr;
-    int32_t* ctl = nullptr;
-    int n_blocks = 0;
-    int n_slots = 0;
-};
+using ::aurex::KvStreamWriteDesc;
+using ::aurex::QsaKvStreamMapDesc;
 
 // Multi-row (1..4) Q/K RMSNorm + partial RoPE + gate split + BF16/INT8 KV write
 // (supports both direct device KV cache and dual-write streamed host+device KV).
@@ -837,5 +903,49 @@ std::string append_argmax_margin_rows_bf16_l0(
     ArgmaxMarginResult* dev_out, ArgmaxMarginResult* host_out,
     int rows, int vocab_size);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::RoutedMoeMode;
+using ::aurex::l0::KvStreamWriteDesc;
+using ::aurex::l0::QsaKvStreamMapDesc;
+using ::aurex::l0::append_hc_inject_add_grouped_rms_norm_bf16_l0;
+using ::aurex::l0::append_hc_decode_down_inject_bf16_l0;
+using ::aurex::l0::append_hc_decode_up_mix_bf16_l0;
+using ::aurex::l0::append_hc_inject_add_bf16_l0;
+using ::aurex::l0::append_hc_decode_down_inject_w8a16_bf16_l0;
+using ::aurex::l0::append_hc_decode_up_mix_w8a16_bf16_l0;
+using ::aurex::l0::append_ple_gate_value_bf16_l0;
+using ::aurex::l0::append_ple_dilated_conv_silu_add_bf16_l0;
+using ::aurex::l0::append_broadcast_add_rows_bf16_l0;
+using ::aurex::l0::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0;
+using ::aurex::l0::append_moe_nf4_nested256_down_to_rank_f32_l0;
+using ::aurex::l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0;
+using ::aurex::l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0;
+using ::aurex::l0::append_sdpa_decode_qsa_d256_ctrl_l0;
+using ::aurex::l0::append_gdn_decode_esimd_bf16_l0;
+using ::aurex::l0::append_gdn_decode_2step_esimd_bf16_l0;
+using ::aurex::l0::append_gdn_decode_3step_esimd_bf16_l0;
+using ::aurex::l0::append_gdn_decode_4step_esimd_bf16_l0;
+using ::aurex::l0::append_gdn_commit_conv_history_esimd_l0;
+using ::aurex::l0::append_moe_front_fused_bf16_l0;
+using ::aurex::l0::append_router_softmax_topk512_bf16_l0;
+using ::aurex::l0::append_router_softmax_topk256_bf16_l0;
+using ::aurex::l0::append_moe_ordered_accumulate_bf16_l0;
+using ::aurex::l0::append_gemv_bf16_l0;
+using ::aurex::l0::append_gemv_nf4_bf16_l0;
+using ::aurex::l0::append_gemv_nf4_gate_up_swiglu_bf16_l0;
+using ::aurex::l0::append_decode_prepare_qgkv_partial_bf16_ctrl_l0;
+using ::aurex::l0::append_sdpa_decode_bf16_ctrl_l0;
+using ::aurex::l0::append_sigmoid_mul_bf16_l0;
+using ::aurex::l0::append_copy_row_by_ctrl_bf16_l0;
+using ::aurex::l0::append_decode_prepare_qgkv_partial_ext_ctrl_l0;
+using ::aurex::l0::append_qsa_prepare_q_compress_k_ctrl_l0;
+using ::aurex::l0::append_qsa_score_and_select_blocks_ctrl_l0;
+using ::aurex::l0::append_qsa_kv_stream_resolve_ctrl_l0;
+using ::aurex::l0::append_argmax_bf16_l0;
+using ::aurex::l0::append_argmax_margin_rows_bf16_l0;
 } // namespace detail
+#endif
 } // namespace aurex

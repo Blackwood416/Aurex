@@ -5991,7 +5991,7 @@ void gemm_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
 // Native Level Zero Command List Appenders (for GraphBuilder)
 // ============================================================
 
-namespace detail {
+namespace l0 {
 
 std::string append_embedding_lookup_mlx_affine_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -6400,7 +6400,7 @@ std::string append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(
     });
 }
 
-} // namespace detail
+} // namespace l0
 
 // =========================================================================
 // MLX 4-bit (group_size=64, BF16 scales/biases) Hyper-Connection & MoE Ops
@@ -7875,7 +7875,7 @@ sycl::event grouped_gemm_mlx4_down_f32(
     });
 }
 
-namespace detail {
+namespace l0 {
 
 std::string append_hc_decode_down_inject_mlx4_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -8010,5 +8010,5 @@ std::string append_moe_mlx4_down_to_rank_routed_f32_l0(
     return key;
 }
 
-} // namespace detail
+} // namespace l0
 } // namespace aurex

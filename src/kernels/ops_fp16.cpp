@@ -4122,7 +4122,7 @@ void gelu_f16(Context& ctx, const TensorView& x, const TensorView& out) {
 // =========================================================================
 // Native Level Zero Command List Emitters (namespace aurex::detail)
 // =========================================================================
-namespace detail {
+namespace l0 {
 
 std::string append_gemm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& A, const TensorView& B,
@@ -4576,5 +4576,5 @@ std::string append_gelu_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     return "gelu_f16";
 }
 
-} // namespace detail
+} // namespace l0
 } // namespace aurex

@@ -691,9 +691,22 @@ void test_8_external_queue_wrapper(Context& primary_ctx) {
         check_true(wrapped.sycl_context() == primary_ctx.sycl_context(),
                    "Wrapped Context must share sycl::context");
 
+        const auto ver = version_info();
+        check_true(ver.major == AUREX_VERSION_MAJOR && ver.minor == AUREX_VERSION_MINOR &&
+                       ver.patch == AUREX_VERSION_PATCH && ver.abi_version == AUREX_ABI_VERSION,
+                   "version_info() must match AUREX_VERSION_* / AUREX_ABI_VERSION");
+        GraphControl ctrl_check{};
+        ctrl_check.set_rope_delta(-7);
+        check_true(ctrl_check.rope_delta() == -7 && ctrl_check.reserved0 == -7,
+                   "GraphControl::rope_delta accessor must alias reserved0");
+        check_true(l0::sdpa_gqa_splitk_scratch_bytes(8, 1, 4) == sdpa_gqa_splitk_scratch_bytes(8, 1, 4),
+                   "Public aurex::l0 and aurex scratch query aliases must match");
+
         void* p = wrapped.scratch_buffer(1024);
         check_true(p != nullptr && state.allocs == 1 && state.frees == 0,
                    "Wrapped scratch_buffer must route through external allocator");
+        check_true((reinterpret_cast<uintptr_t>(p) & 255u) == 0,
+                   "Wrapped scratch_buffer must guarantee 256-byte alignment");
         // Verify cross-context USM usage on a tiny GEMM
         const int M = 16, N = 16, K = 16;
         void* dA = sycl::malloc_device(M * K * sizeof(bf16), primary_ctx.sycl_queue());
@@ -716,7 +729,35 @@ void test_8_external_queue_wrapper(Context& primary_ctx) {
     }
     check_true(state.allocs == state.frees && state.frees == 1,
                "Wrapped Context destructor must free external scratch");
-    std::printf("  [PASS] Test 8 (shared ze_context, shared queue, external scratch freed)\n");
+
+    // Verify detach_external_scratch() releases external scratch before host teardown and is idempotent.
+    {
+        Context detached(primary_ctx.sycl_queue(), alloc_fn, free_fn, &state);
+        void* p1 = detached.scratch_buffer(512);
+        void* p2 = detached.scratch_buffer(4096);
+        check_true(p1 != nullptr && p2 != nullptr &&
+                       (reinterpret_cast<uintptr_t>(p1) & 255u) == 0 &&
+                       (reinterpret_cast<uintptr_t>(p2) & 255u) == 0,
+                   "External scratch chunks must stay 256-byte aligned across growth");
+        check_true(detached.has_external_scratch_hooks(),
+                   "Context should report active external scratch hooks before detach");
+        const int frees_before = state.frees;
+        detached.detach_external_scratch();
+        check_true(!detached.has_external_scratch_hooks(),
+                   "Context must clear external scratch hooks after detach");
+        check_true(state.frees == frees_before + 2,
+                   "detach_external_scratch() must free active + retired external scratch");
+        detached.detach_external_scratch(); // idempotent
+        // Fallback allocation after detach must use native L0 without invoking external hooks.
+        const int allocs_after_detach = state.allocs;
+        void* p_native = detached.scratch_buffer(512);
+        check_true(p_native != nullptr && (reinterpret_cast<uintptr_t>(p_native) & 255u) == 0 &&
+                       state.allocs == allocs_after_detach,
+                   "Post-detach scratch_buffer must fall back to native L0 allocator");
+    }
+    check_true(state.allocs == state.frees,
+               "External scratch alloc/free counts must remain balanced after detach + dtor");
+    std::printf("  [PASS] Test 8 (shared ze_context, 256B external scratch, detach_external_scratch, ABI/l0)\n");
 }
 
 } // namespace

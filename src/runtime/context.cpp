@@ -114,6 +114,56 @@ Context::Context(const sycl::queue& external_queue,
     init_level_zero();
 }
 
+void Context::release_scratch_allocations(bool external_only) noexcept {
+    auto free_one = [this](const ScratchAllocation& alloc) noexcept {
+        if (!alloc.raw_ptr) return;
+        if (alloc.external) {
+            if (ext_scratch_free_) {
+                try {
+                    ext_scratch_free_(alloc.raw_ptr, ext_scratch_user_);
+                } catch (...) {
+                }
+            }
+        } else if (ze_ctx_) {
+            (void)zeMemFree(ze_ctx_, alloc.raw_ptr);
+        }
+    };
+
+    if (active_scratch_.raw_ptr && (!external_only || active_scratch_.external)) {
+        free_one(active_scratch_);
+        active_scratch_ = {};
+    }
+
+    if (external_only) {
+        std::vector<ScratchAllocation> remaining;
+        remaining.reserve(retired_scratch_allocs_.size());
+        for (const auto& alloc : retired_scratch_allocs_) {
+            if (alloc.external) {
+                free_one(alloc);
+            } else {
+                remaining.push_back(alloc);
+            }
+        }
+        retired_scratch_allocs_.swap(remaining);
+    } else {
+        for (const auto& alloc : retired_scratch_allocs_) {
+            free_one(alloc);
+        }
+        retired_scratch_allocs_.clear();
+    }
+}
+
+void Context::detach_external_scratch() {
+    if (!ext_scratch_alloc_ && !ext_scratch_free_) {
+        return;
+    }
+    sync_compute();
+    release_scratch_allocations(/*external_only=*/true);
+    ext_scratch_alloc_ = nullptr;
+    ext_scratch_free_ = nullptr;
+    ext_scratch_user_ = nullptr;
+}
+
 Context::~Context() {
     try {
         sync_all();
@@ -121,21 +171,7 @@ Context::~Context() {
     }
     tier3_compiler_.reset();
     registry_.reset();
-    auto free_scratch_ptr = [this](void* p) {
-        if (!p) return;
-        if (ext_scratch_free_) {
-            ext_scratch_free_(p, ext_scratch_user_);
-        } else if (ze_ctx_) {
-            (void)zeMemFree(ze_ctx_, p);
-        }
-    };
-    free_scratch_ptr(scratch_ptr_);
-    scratch_ptr_ = nullptr;
-    scratch_bytes_ = 0;
-    for (void* p : retired_scratch_ptrs_) {
-        free_scratch_ptr(p);
-    }
-    retired_scratch_ptrs_.clear();
+    release_scratch_allocations(/*external_only=*/false);
     if (ze_copy_imm_) {
         (void)zeCommandListDestroy(ze_copy_imm_);
         ze_copy_imm_ = nullptr;
@@ -147,30 +183,44 @@ Context::~Context() {
 }
 
 void* Context::scratch_buffer(size_t bytes) {
-    if (bytes == 0) return scratch_ptr_;
-    if (bytes <= scratch_bytes_ && scratch_ptr_ != nullptr) {
-        return scratch_ptr_;
+    if (bytes == 0) return active_scratch_.aligned_ptr;
+    if (bytes <= active_scratch_.usable_bytes && active_scratch_.aligned_ptr != nullptr) {
+        return active_scratch_.aligned_ptr;
     }
     sync_compute();
-    const size_t alloc_bytes = (bytes + 255u) & ~size_t{255u};
-    void* next_ptr = nullptr;
+    constexpr size_t kAlign = 256u;
+    const size_t alloc_bytes = (bytes + (kAlign - 1u)) & ~(kAlign - 1u);
+    ScratchAllocation next{};
     if (ext_scratch_alloc_) {
-        next_ptr = ext_scratch_alloc_(alloc_bytes, ext_scratch_user_);
-        if (!next_ptr) {
+        // Request extra padding so external allocators with <256B alignment (e.g. 64B)
+        // still yield a guaranteed 256-byte aligned scratch pointer while preserving raw_ptr for free.
+        void* raw = ext_scratch_alloc_(alloc_bytes + kAlign, ext_scratch_user_);
+        if (!raw) {
             throw AurexException("External scratch allocator returned null");
         }
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
+        const uintptr_t aligned_addr = (addr + (kAlign - 1u)) & ~uintptr_t{kAlign - 1u};
+        next.raw_ptr = raw;
+        next.aligned_ptr = reinterpret_cast<void*>(aligned_addr);
+        next.usable_bytes = alloc_bytes;
+        next.external = true;
     } else {
+        void* raw = nullptr;
         ze_device_mem_alloc_desc_t mdesc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
-        ze_check(zeMemAllocDevice(ze_ctx_, &mdesc, alloc_bytes, 256, ze_dev_, &next_ptr),
+        ze_check(zeMemAllocDevice(ze_ctx_, &mdesc, alloc_bytes, kAlign, ze_dev_, &raw),
                  "zeMemAllocDevice(Context::scratch_buffer)");
+        next.raw_ptr = raw;
+        next.aligned_ptr = raw;
+        next.usable_bytes = alloc_bytes;
+        next.external = false;
     }
-    // Retain prior scratch chunk until ~Context() so pre-recorded L0 command lists stay valid.
-    if (scratch_ptr_) {
-        retired_scratch_ptrs_.push_back(scratch_ptr_);
+    // Retain prior scratch chunk until ~Context() or detach_external_scratch()
+    // so pre-recorded L0 command lists stay valid.
+    if (active_scratch_.raw_ptr) {
+        retired_scratch_allocs_.push_back(active_scratch_);
     }
-    scratch_ptr_ = next_ptr;
-    scratch_bytes_ = alloc_bytes;
-    return scratch_ptr_;
+    active_scratch_ = next;
+    return active_scratch_.aligned_ptr;
 }
 
 Tier3FusionCompiler& Context::tier3_compiler() {

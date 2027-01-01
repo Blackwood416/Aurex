@@ -28,6 +28,40 @@ def _strip_cpp_comments(text: str) -> str:
     return text
 
 
+
+CMAKE_VERSION_RE = re.compile(r"project\(\s*Aurex\s+VERSION\s+(\d+)\.(\d+)\.(\d+)")
+HDR_VER_MAJOR_RE = re.compile(r"^\s*#\s*define\s+AUREX_VERSION_MAJOR\s+(\d+)", re.MULTILINE)
+HDR_VER_MINOR_RE = re.compile(r"^\s*#\s*define\s+AUREX_VERSION_MINOR\s+(\d+)", re.MULTILINE)
+HDR_VER_PATCH_RE = re.compile(r"^\s*#\s*define\s+AUREX_VERSION_PATCH\s+(\d+)", re.MULTILINE)
+HDR_VER_STR_RE = re.compile(r'^\s*#\s*define\s+AUREX_VERSION_STRING\s+"([^"]+)"', re.MULTILINE)
+
+
+def check_version_sync(root: pathlib.Path, cmake_text: str) -> list[str]:
+    """Verify include/aurex/version.hpp matches project(Aurex VERSION ...) when present."""
+    ver_hdr = root / "include" / "aurex" / "version.hpp"
+    if not ver_hdr.is_file():
+        return []
+    cm = CMAKE_VERSION_RE.search(cmake_text)
+    if not cm:
+        return ["CMakeLists.txt: could not parse project(Aurex VERSION x.y.z)"]
+    ver_txt = ver_hdr.read_text(encoding="utf-8")
+    m_maj = HDR_VER_MAJOR_RE.search(ver_txt)
+    m_min = HDR_VER_MINOR_RE.search(ver_txt)
+    m_pat = HDR_VER_PATCH_RE.search(ver_txt)
+    m_str = HDR_VER_STR_RE.search(ver_txt)
+    if not (m_maj and m_min and m_pat and m_str):
+        return ["include/aurex/version.hpp: missing AUREX_VERSION_* macro definitions"]
+    expected = (cm.group(1), cm.group(2), cm.group(3))
+    actual = (m_maj.group(1), m_min.group(1), m_pat.group(1))
+    expected_str = ".".join(expected)
+    if actual != expected or m_str.group(1) != expected_str:
+        return [
+            f"Version drift: CMakeLists.txt declares {expected_str}, "
+            f"but include/aurex/version.hpp declares {'.'.join(actual)} ({m_str.group(1)!r})"
+        ]
+    return []
+
+
 def check_umbrella_header(root: pathlib.Path) -> tuple[list[str], int]:
     """Verify include/aurex/aurex.hpp directly includes every sibling public header."""
     errors: list[str] = []
@@ -181,6 +215,7 @@ def run_checks(root: pathlib.Path) -> tuple[list[str], dict[str, int]]:
     umbrella_errs, header_count = check_umbrella_header(root)
     errors.extend(umbrella_errs)
     errors.extend(check_docs_coverage(root, kernels, tests))
+    errors.extend(check_version_sync(root, cmake_text))
     v02_errs, v02_count = check_v02_test_banner(root)
     errors.extend(v02_errs)
 

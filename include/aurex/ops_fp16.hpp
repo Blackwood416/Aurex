@@ -98,7 +98,7 @@ void gelu_f16(Context& ctx, const TensorView& x, const TensorView& out);
 // =========================================================================
 // Native Level Zero Command List Recording APIs (aurex::detail)
 // =========================================================================
-namespace detail {
+namespace l0 {
 
 std::string append_gemm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& A, const TensorView& B,
@@ -164,5 +164,23 @@ std::string append_silu_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 std::string append_gelu_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& x, const TensorView& out);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::append_gemm_f16_l0;
+using ::aurex::l0::append_gemv_f16_l0;
+using ::aurex::l0::append_rmsnorm_f16_l0;
+using ::aurex::l0::append_fused_add_rmsnorm_f16_l0;
+using ::aurex::l0::append_layernorm_f16_l0;
+using ::aurex::l0::append_softmax_f16_l0;
+using ::aurex::l0::append_rope_f16_l0;
+using ::aurex::l0::append_sdpa_decode_f16_l0;
+using ::aurex::l0::append_residual_add_f16_l0;
+using ::aurex::l0::append_mul_f16_l0;
+using ::aurex::l0::append_bias_add_f16_l0;
+using ::aurex::l0::append_silu_f16_l0;
+using ::aurex::l0::append_gelu_f16_l0;
 } // namespace detail
+#endif
 } // namespace aurex

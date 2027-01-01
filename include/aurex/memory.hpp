@@ -105,7 +105,13 @@ struct alignas(64) DoorbellBlock {
     uint32_t total_spins;
     uint32_t reserved[12];
 };
-static_assert(sizeof(DoorbellBlock) == 64, "DoorbellBlock must be 64 bytes");
+static_assert(std::is_standard_layout_v<DoorbellBlock>, "DoorbellBlock must remain standard layout");
+static_assert(sizeof(DoorbellBlock) == 64 && alignof(DoorbellBlock) == 64, "DoorbellBlock must be 64 bytes");
+static_assert(offsetof(DoorbellBlock, gpu_seq) == 0, "DoorbellBlock::gpu_seq offset mismatch");
+static_assert(offsetof(DoorbellBlock, host_seq) == 4, "DoorbellBlock::host_seq offset mismatch");
+static_assert(offsetof(DoorbellBlock, status) == 8, "DoorbellBlock::status offset mismatch");
+static_assert(offsetof(DoorbellBlock, total_spins) == 12, "DoorbellBlock::total_spins offset mismatch");
+static_assert(offsetof(DoorbellBlock, reserved) == 16, "DoorbellBlock::reserved offset mismatch");
 
 // Static Level Zero Event Pool.
 // P14 (docs/101, C0355): zeEventPoolCreate+Destroy costs 103-232 us, whereas

@@ -704,17 +704,6 @@ std::string append_rope_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     return "rope_bf16_q";
 }
 
-std::string append_gemv_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                const TensorView& W_nk, const TensorView& x,
-                                const TensorView& y) {
-    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
-    if (rows == 1) return append_gemv_bf16_impl<1>(ctx, cmd_list, W_nk, x, y, 1);
-    if (rows == 2) return append_gemv_bf16_impl<2>(ctx, cmd_list, W_nk, x, y, 2);
-    if (rows == 3) return append_gemv_bf16_impl<3>(ctx, cmd_list, W_nk, x, y, 3);
-    if (rows == 4) return append_gemv_bf16_impl<4>(ctx, cmd_list, W_nk, x, y, 4);
-    return append_gemv_bf16_impl<0>(ctx, cmd_list, W_nk, x, y, rows);
-}
-
 std::string append_mul_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                const TensorView& a, const TensorView& b,
                                const TensorView& out) {
@@ -1092,6 +1081,21 @@ void run_decode_prepare_qkv_bf16_eager(Context& ctx, const TensorView& qkv,
 }
 
 } // namespace detail
+
+namespace l0 {
+
+std::string append_gemv_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                const TensorView& W_nk, const TensorView& x,
+                                const TensorView& y) {
+    const int rows = (x.ndim == 1) ? 1 : static_cast<int>(x.shape[0]);
+    if (rows == 1) return append_gemv_bf16_impl<1>(ctx, cmd_list, W_nk, x, y, 1);
+    if (rows == 2) return append_gemv_bf16_impl<2>(ctx, cmd_list, W_nk, x, y, 2);
+    if (rows == 3) return append_gemv_bf16_impl<3>(ctx, cmd_list, W_nk, x, y, 3);
+    if (rows == 4) return append_gemv_bf16_impl<4>(ctx, cmd_list, W_nk, x, y, 4);
+    return append_gemv_bf16_impl<0>(ctx, cmd_list, W_nk, x, y, rows);
+}
+
+} // namespace l0
 
 void decode_prepare_qkv_bf16(Context& ctx, const TensorView& qkv,
                              const TensorView& q_norm, const TensorView& k_norm,

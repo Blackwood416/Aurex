@@ -879,7 +879,7 @@ void min_f32(Context& ctx, const TensorView& a, const TensorView& b, const Tenso
 // Level Zero Regular Command List Emitters
 // =========================================================================
 
-namespace detail {
+namespace l0 {
 
 std::string append_gelu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const TensorView& x, const TensorView& out) {
@@ -1036,5 +1036,5 @@ std::string append_min_f32_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     return append_binary_f32_l0_impl<MinOp>(ctx, cmd_list, a, b, out, "min_f32");
 }
 
-} // namespace detail
+} // namespace l0
 } // namespace aurex

@@ -1246,29 +1246,6 @@ void argmax_bf16(Context& ctx, const TensorView& logits, const TensorView& out_i
 }
 
 namespace detail {
-
-std::string append_sigmoid_mul_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                       const TensorView& x, const TensorView& gate,
-                                       const TensorView& out) {
-    const bf16* xp = x.ptr<bf16>();
-    const bf16* gp = gate.ptr<bf16>();
-    bf16* op = out.ptr<bf16>();
-    const int total = static_cast<int>(x.numel());
-    ze_kernel_handle_t zk =
-        ctx.kernel_registry().get_or_load<SigmoidMulBf16Kernel>(ctx, "sigmoid_mul_bf16", 4).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "sigmul arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(gp), &gp), "sigmul arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "sigmul arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "sigmul arg3");
-    constexpr uint32_t wg = 256;
-    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
-    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(sigmoid_mul_bf16)");
-    ze_group_count_t d{wgs, 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(sigmoid_mul_bf16)");
-    return "sigmoid_mul_bf16";
-}
-
 std::string append_gemv_bf16_gate_up_swiglu_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                                const TensorView& W_nk, const TensorView& x,
                                                const TensorView& y) {
@@ -1278,72 +1255,6 @@ std::string append_gemv_bf16_gate_up_swiglu_l0(Context& ctx, ze_command_list_han
     if (rows == 3) return append_gemv_bf16_gate_up_swiglu_impl<3>(ctx, cmd_list, W_nk, x, y, 3);
     if (rows == 4) return append_gemv_bf16_gate_up_swiglu_impl<4>(ctx, cmd_list, W_nk, x, y, 4);
     return append_gemv_bf16_gate_up_swiglu_impl<0>(ctx, cmd_list, W_nk, x, y, rows);
-}
-
-std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
-    Context& ctx, ze_command_list_handle_t cmd_list,
-    const TensorView& full_qkv, const TensorView& q_norm, const TensorView& k_norm,
-    const TensorView& k_cache, const TensorView& v_cache,
-    const TensorView& q_out, const TensorView& gate_out,
-    const GraphControl* d_ctrl,
-    int num_heads_q, int num_heads_kv, int head_dim, int rotary_dim,
-    float theta, float eps) {
-    if (!cmd_list || !d_ctrl ||
-        !full_qkv.valid() || !q_norm.valid() || !k_norm.valid() ||
-        !k_cache.valid() || !v_cache.valid() || !q_out.valid() || !gate_out.valid() ||
-        full_qkv.dtype != DType::BF16 || q_norm.dtype != DType::BF16 ||
-        k_norm.dtype != DType::BF16 || k_cache.dtype != DType::BF16 ||
-        v_cache.dtype != DType::BF16 || q_out.dtype != DType::BF16 ||
-        gate_out.dtype != DType::BF16 ||
-        k_cache.ndim < 2 || v_cache.ndim < 2 ||
-        num_heads_q <= 0 || num_heads_kv <= 0 || head_dim <= 0 ||
-        rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim ||
-        !std::isfinite(theta) || !(theta > 0.0f) || !std::isfinite(eps) || !(eps >= 0.0f)) {
-        throw AurexException("append_decode_prepare_qgkv_partial_bf16_ctrl_l0: invalid args");
-    }
-    const int max_seq_len_chk = static_cast<int>(k_cache.shape[k_cache.ndim - 2]);
-    if (max_seq_len_chk <= 0 || static_cast<int>(v_cache.shape[v_cache.ndim - 2]) != max_seq_len_chk) {
-        throw AurexException("append_decode_prepare_qgkv_partial_bf16_ctrl_l0: invalid kv cache max_seq_len");
-    }
-    if (false) {
-        ctx.sycl_queue().parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
-            DecodePrepareQgkvPartialBf16CtrlKernel{
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, 0, 0, 0, 0, 0, 0.0f, 0.0f});
-    }
-    const bf16* qkvp = full_qkv.ptr<bf16>();
-    const bf16* qnp = q_norm.ptr<bf16>();
-    const bf16* knp = k_norm.ptr<bf16>();
-    bf16* qop = q_out.ptr<bf16>();
-    bf16* gop = gate_out.ptr<bf16>();
-    bf16* kcp = k_cache.ptr<bf16>();
-    bf16* vcp = v_cache.ptr<bf16>();
-    const int max_seq_len = static_cast<int>(k_cache.shape[k_cache.ndim - 2]);
-    ze_kernel_handle_t zk =
-        ctx.kernel_registry()
-            .get_or_load<DecodePrepareQgkvPartialBf16CtrlKernel>(ctx, "decode_prepare_qgkv_partial_bf16_ctrl", 15)
-            .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qkvp), &qkvp), "prep_qgkv arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(qnp), &qnp), "prep_qgkv arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(knp), &knp), "prep_qgkv arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(qop), &qop), "prep_qgkv arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(gop), &gop), "prep_qgkv arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(kcp), &kcp), "prep_qgkv arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(vcp), &vcp), "prep_qgkv arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(d_ctrl), &d_ctrl), "prep_qgkv arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads_q), &num_heads_q), "prep_qgkv arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_heads_kv), &num_heads_kv), "prep_qgkv arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(head_dim), &head_dim), "prep_qgkv arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(rotary_dim), &rotary_dim), "prep_qgkv arg11");
-    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(max_seq_len), &max_seq_len), "prep_qgkv arg12");
-    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(theta), &theta), "prep_qgkv arg13");
-    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(eps), &eps), "prep_qgkv arg14");
-    ze_check(zeKernelSetGroupSize(zk, 16, 1, 1), "setGroupSize(prep_qgkv)");
-    ze_group_count_t d{static_cast<uint32_t>(num_heads_q + num_heads_kv), 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
-             "append(prep_qgkv)");
-    return "decode_prepare_qgkv_partial_bf16_ctrl";
 }
 
 std::string append_gdn_decode_bf16_ctrl_l0(
@@ -1413,110 +1324,6 @@ std::string append_gdn_decode_bf16_ctrl_l0(
         return "gdn_decode_bf16_ctrl+commit_conv";
     }
     return "gdn_decode_bf16_ctrl";
-}
-
-std::string append_argmax_bf16_l0(
-    Context& ctx, ze_command_list_handle_t cmd_list,
-    const TensorView& logits, const TensorView& part_keys,
-    const TensorView& part_ids, const TensorView& out_idx,
-    int32_t* host_out) {
-    if (!logits.valid() || !part_keys.valid() || !part_ids.valid() || !out_idx.valid() ||
-        logits.dtype != DType::BF16 || part_keys.dtype != DType::I32 ||
-        part_ids.dtype != DType::I32 || out_idx.dtype != DType::I32 ||
-        logits.numel() <= 0 || part_keys.numel() < kArgmaxGroups ||
-        part_ids.numel() < kArgmaxGroups || out_idx.numel() < 1) {
-        throw AurexException("append_argmax_bf16_l0 invalid tensor arguments");
-    }
-    const uint16_t* raw = reinterpret_cast<const uint16_t*>(logits.data);
-    int32_t* pk = part_keys.ptr<int32_t>();
-    int32_t* pi = part_ids.ptr<int32_t>();
-    int32_t* out = out_idx.ptr<int32_t>();
-    const int vocab_size = static_cast<int>(logits.numel());
-
-    ze_kernel_handle_t zk1 =
-        ctx.kernel_registry().get_or_load<EsimdArgmaxPass1Kernel>(ctx, "argmax_bf16_p1", 4).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk1, 0, sizeof(raw), &raw), "argmax_p1 arg0");
-    ze_check(zeKernelSetArgumentValue(zk1, 1, sizeof(pk), &pk), "argmax_p1 arg1");
-    ze_check(zeKernelSetArgumentValue(zk1, 2, sizeof(pi), &pi), "argmax_p1 arg2");
-    ze_check(zeKernelSetArgumentValue(zk1, 3, sizeof(vocab_size), &vocab_size), "argmax_p1 arg3");
-    ze_check(zeKernelSetGroupSize(zk1, static_cast<uint32_t>(kArgmaxThreadsPerWg), 1, 1),
-             "setGroupSize(argmax_p1)");
-    ze_group_count_t gc1{static_cast<uint32_t>(kArgmaxGroups), 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr),
-             "append(argmax_p1)");
-    ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_p1)");
-
-    ze_kernel_handle_t zk2 =
-        ctx.kernel_registry().get_or_load<EsimdArgmaxPass2Kernel>(ctx, "argmax_bf16_p2", 3).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk2, 0, sizeof(pk), &pk), "argmax_p2 arg0");
-    ze_check(zeKernelSetArgumentValue(zk2, 1, sizeof(pi), &pi), "argmax_p2 arg1");
-    ze_check(zeKernelSetArgumentValue(zk2, 2, sizeof(out), &out), "argmax_p2 arg2");
-    ze_check(zeKernelSetGroupSize(zk2, 1, 1, 1), "setGroupSize(argmax_p2)");
-    ze_group_count_t gc2{1, 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr),
-             "append(argmax_p2)");
-
-    if (host_out != nullptr) {
-        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_d2h)");
-        ze_check(zeCommandListAppendMemoryCopy(
-                     cmd_list, host_out, out, sizeof(int32_t), nullptr, 0, nullptr),
-                 "copy(argmax_d2h)");
-        return "argmax_bf16+d2h";
-    }
-    return "argmax_bf16";
-}
-
-std::string append_argmax_margin_rows_bf16_l0(
-    Context& ctx, ze_command_list_handle_t cmd_list,
-    const bf16* logits, int32_t* scratch_i32,
-    ArgmaxMarginResult* dev_out, ArgmaxMarginResult* host_out,
-    int rows, int vocab_size) {
-    if (!logits || !scratch_i32 || !dev_out || rows < 1 || rows > 4 || vocab_size <= 0) {
-        throw AurexException("append_argmax_margin_rows_bf16_l0 invalid arguments");
-    }
-    if (false) {
-        ctx.sycl_queue().parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(kArgmaxThreadsPerWg), sycl::range<1>(kArgmaxThreadsPerWg)),
-            EsimdArgmaxMarginRowsPass1Kernel{nullptr, nullptr, 0});
-        ctx.sycl_queue().parallel_for(
-            sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
-            EsimdArgmaxMarginRowsPass2Kernel{nullptr, nullptr});
-    }
-    const uint16_t* raw = reinterpret_cast<const uint16_t*>(logits);
-
-    ze_kernel_handle_t zk1 =
-        ctx.kernel_registry().get_or_load<EsimdArgmaxMarginRowsPass1Kernel>(
-            ctx, "argmax_margin_rows_bf16_p1", 3).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk1, 0, sizeof(raw), &raw), "argmax_mr_p1 arg0");
-    ze_check(zeKernelSetArgumentValue(zk1, 1, sizeof(scratch_i32), &scratch_i32), "argmax_mr_p1 arg1");
-    ze_check(zeKernelSetArgumentValue(zk1, 2, sizeof(vocab_size), &vocab_size), "argmax_mr_p1 arg2");
-    ze_check(zeKernelSetGroupSize(zk1, static_cast<uint32_t>(kArgmaxThreadsPerWg), 1, 1),
-             "setGroupSize(argmax_mr_p1)");
-    ze_group_count_t gc1{static_cast<uint32_t>(rows * kArgmaxGroups), 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr),
-             "append(argmax_mr_p1)");
-    ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_mr_p1)");
-
-    ze_kernel_handle_t zk2 =
-        ctx.kernel_registry().get_or_load<EsimdArgmaxMarginRowsPass2Kernel>(
-            ctx, "argmax_margin_rows_bf16_p2", 2).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk2, 0, sizeof(scratch_i32), &scratch_i32), "argmax_mr_p2 arg0");
-    ze_check(zeKernelSetArgumentValue(zk2, 1, sizeof(dev_out), &dev_out), "argmax_mr_p2 arg1");
-    ze_check(zeKernelSetGroupSize(zk2, 1, 1, 1), "setGroupSize(argmax_mr_p2)");
-    ze_group_count_t gc2{static_cast<uint32_t>(rows), 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr),
-             "append(argmax_mr_p2)");
-
-    if (host_out != nullptr) {
-        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_mr_d2h)");
-        ze_check(zeCommandListAppendMemoryCopy(
-                     cmd_list, host_out, dev_out,
-                     static_cast<size_t>(rows) * sizeof(ArgmaxMarginResult),
-                     nullptr, 0, nullptr),
-                 "copy(argmax_mr_d2h)");
-        return "argmax_margin_rows_bf16+d2h";
-    }
-    return "argmax_margin_rows_bf16";
 }
 
 // =========================================================================
@@ -2067,6 +1874,210 @@ struct EsimdQsaKvStreamCopyMissesI8Kernel {
 
 } // namespace
 
+} // namespace detail
+
+namespace l0 {
+using detail::DecodePrepareQgkvExtBf16DirectKernel;
+using detail::DecodePrepareQgkvExtBf16StreamKernel;
+using detail::DecodePrepareQgkvExtI8DirectKernel;
+using detail::DecodePrepareQgkvExtI8StreamKernel;
+using detail::QsaKvStreamLookupClockCtrlKernel;
+using detail::EsimdQsaKvStreamCopyMissesBf16Kernel;
+using detail::EsimdQsaKvStreamCopyMissesI8Kernel;
+
+
+std::string append_sigmoid_mul_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                       const TensorView& x, const TensorView& gate,
+                                       const TensorView& out) {
+    const bf16* xp = x.ptr<bf16>();
+    const bf16* gp = gate.ptr<bf16>();
+    bf16* op = out.ptr<bf16>();
+    const int total = static_cast<int>(x.numel());
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry().get_or_load<SigmoidMulBf16Kernel>(ctx, "sigmoid_mul_bf16", 4).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "sigmul arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(gp), &gp), "sigmul arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "sigmul arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "sigmul arg3");
+    constexpr uint32_t wg = 256;
+    const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
+    ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(sigmoid_mul_bf16)");
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(sigmoid_mul_bf16)");
+    return "sigmoid_mul_bf16";
+}
+
+std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& full_qkv, const TensorView& q_norm, const TensorView& k_norm,
+    const TensorView& k_cache, const TensorView& v_cache,
+    const TensorView& q_out, const TensorView& gate_out,
+    const GraphControl* d_ctrl,
+    int num_heads_q, int num_heads_kv, int head_dim, int rotary_dim,
+    float theta, float eps) {
+    if (!cmd_list || !d_ctrl ||
+        !full_qkv.valid() || !q_norm.valid() || !k_norm.valid() ||
+        !k_cache.valid() || !v_cache.valid() || !q_out.valid() || !gate_out.valid() ||
+        full_qkv.dtype != DType::BF16 || q_norm.dtype != DType::BF16 ||
+        k_norm.dtype != DType::BF16 || k_cache.dtype != DType::BF16 ||
+        v_cache.dtype != DType::BF16 || q_out.dtype != DType::BF16 ||
+        gate_out.dtype != DType::BF16 ||
+        k_cache.ndim < 2 || v_cache.ndim < 2 ||
+        num_heads_q <= 0 || num_heads_kv <= 0 || head_dim <= 0 ||
+        rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim ||
+        !std::isfinite(theta) || !(theta > 0.0f) || !std::isfinite(eps) || !(eps >= 0.0f)) {
+        throw AurexException("append_decode_prepare_qgkv_partial_bf16_ctrl_l0: invalid args");
+    }
+    const int max_seq_len_chk = static_cast<int>(k_cache.shape[k_cache.ndim - 2]);
+    if (max_seq_len_chk <= 0 || static_cast<int>(v_cache.shape[v_cache.ndim - 2]) != max_seq_len_chk) {
+        throw AurexException("append_decode_prepare_qgkv_partial_bf16_ctrl_l0: invalid kv cache max_seq_len");
+    }
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
+            DecodePrepareQgkvPartialBf16CtrlKernel{
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, 0, 0, 0, 0, 0, 0.0f, 0.0f});
+    }
+    const bf16* qkvp = full_qkv.ptr<bf16>();
+    const bf16* qnp = q_norm.ptr<bf16>();
+    const bf16* knp = k_norm.ptr<bf16>();
+    bf16* qop = q_out.ptr<bf16>();
+    bf16* gop = gate_out.ptr<bf16>();
+    bf16* kcp = k_cache.ptr<bf16>();
+    bf16* vcp = v_cache.ptr<bf16>();
+    const int max_seq_len = static_cast<int>(k_cache.shape[k_cache.ndim - 2]);
+    ze_kernel_handle_t zk =
+        ctx.kernel_registry()
+            .get_or_load<DecodePrepareQgkvPartialBf16CtrlKernel>(ctx, "decode_prepare_qgkv_partial_bf16_ctrl", 15)
+            .ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qkvp), &qkvp), "prep_qgkv arg0");
+    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(qnp), &qnp), "prep_qgkv arg1");
+    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(knp), &knp), "prep_qgkv arg2");
+    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(qop), &qop), "prep_qgkv arg3");
+    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(gop), &gop), "prep_qgkv arg4");
+    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(kcp), &kcp), "prep_qgkv arg5");
+    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(vcp), &vcp), "prep_qgkv arg6");
+    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(d_ctrl), &d_ctrl), "prep_qgkv arg7");
+    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads_q), &num_heads_q), "prep_qgkv arg8");
+    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_heads_kv), &num_heads_kv), "prep_qgkv arg9");
+    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(head_dim), &head_dim), "prep_qgkv arg10");
+    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(rotary_dim), &rotary_dim), "prep_qgkv arg11");
+    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(max_seq_len), &max_seq_len), "prep_qgkv arg12");
+    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(theta), &theta), "prep_qgkv arg13");
+    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(eps), &eps), "prep_qgkv arg14");
+    ze_check(zeKernelSetGroupSize(zk, 16, 1, 1), "setGroupSize(prep_qgkv)");
+    ze_group_count_t d{static_cast<uint32_t>(num_heads_q + num_heads_kv), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(prep_qgkv)");
+    return "decode_prepare_qgkv_partial_bf16_ctrl";
+}
+
+std::string append_argmax_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& logits, const TensorView& part_keys,
+    const TensorView& part_ids, const TensorView& out_idx,
+    int32_t* host_out) {
+    if (!logits.valid() || !part_keys.valid() || !part_ids.valid() || !out_idx.valid() ||
+        logits.dtype != DType::BF16 || part_keys.dtype != DType::I32 ||
+        part_ids.dtype != DType::I32 || out_idx.dtype != DType::I32 ||
+        logits.numel() <= 0 || part_keys.numel() < kArgmaxGroups ||
+        part_ids.numel() < kArgmaxGroups || out_idx.numel() < 1) {
+        throw AurexException("append_argmax_bf16_l0 invalid tensor arguments");
+    }
+    const uint16_t* raw = reinterpret_cast<const uint16_t*>(logits.data);
+    int32_t* pk = part_keys.ptr<int32_t>();
+    int32_t* pi = part_ids.ptr<int32_t>();
+    int32_t* out = out_idx.ptr<int32_t>();
+    const int vocab_size = static_cast<int>(logits.numel());
+
+    ze_kernel_handle_t zk1 =
+        ctx.kernel_registry().get_or_load<EsimdArgmaxPass1Kernel>(ctx, "argmax_bf16_p1", 4).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk1, 0, sizeof(raw), &raw), "argmax_p1 arg0");
+    ze_check(zeKernelSetArgumentValue(zk1, 1, sizeof(pk), &pk), "argmax_p1 arg1");
+    ze_check(zeKernelSetArgumentValue(zk1, 2, sizeof(pi), &pi), "argmax_p1 arg2");
+    ze_check(zeKernelSetArgumentValue(zk1, 3, sizeof(vocab_size), &vocab_size), "argmax_p1 arg3");
+    ze_check(zeKernelSetGroupSize(zk1, static_cast<uint32_t>(kArgmaxThreadsPerWg), 1, 1),
+             "setGroupSize(argmax_p1)");
+    ze_group_count_t gc1{static_cast<uint32_t>(kArgmaxGroups), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr),
+             "append(argmax_p1)");
+    ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_p1)");
+
+    ze_kernel_handle_t zk2 =
+        ctx.kernel_registry().get_or_load<EsimdArgmaxPass2Kernel>(ctx, "argmax_bf16_p2", 3).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk2, 0, sizeof(pk), &pk), "argmax_p2 arg0");
+    ze_check(zeKernelSetArgumentValue(zk2, 1, sizeof(pi), &pi), "argmax_p2 arg1");
+    ze_check(zeKernelSetArgumentValue(zk2, 2, sizeof(out), &out), "argmax_p2 arg2");
+    ze_check(zeKernelSetGroupSize(zk2, 1, 1, 1), "setGroupSize(argmax_p2)");
+    ze_group_count_t gc2{1, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr),
+             "append(argmax_p2)");
+
+    if (host_out != nullptr) {
+        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_d2h)");
+        ze_check(zeCommandListAppendMemoryCopy(
+                     cmd_list, host_out, out, sizeof(int32_t), nullptr, 0, nullptr),
+                 "copy(argmax_d2h)");
+        return "argmax_bf16+d2h";
+    }
+    return "argmax_bf16";
+}
+
+std::string append_argmax_margin_rows_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const bf16* logits, int32_t* scratch_i32,
+    ArgmaxMarginResult* dev_out, ArgmaxMarginResult* host_out,
+    int rows, int vocab_size) {
+    if (!logits || !scratch_i32 || !dev_out || rows < 1 || rows > 4 || vocab_size <= 0) {
+        throw AurexException("append_argmax_margin_rows_bf16_l0 invalid arguments");
+    }
+    if (false) {
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(kArgmaxThreadsPerWg), sycl::range<1>(kArgmaxThreadsPerWg)),
+            EsimdArgmaxMarginRowsPass1Kernel{nullptr, nullptr, 0});
+        ctx.sycl_queue().parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
+            EsimdArgmaxMarginRowsPass2Kernel{nullptr, nullptr});
+    }
+    const uint16_t* raw = reinterpret_cast<const uint16_t*>(logits);
+
+    ze_kernel_handle_t zk1 =
+        ctx.kernel_registry().get_or_load<EsimdArgmaxMarginRowsPass1Kernel>(
+            ctx, "argmax_margin_rows_bf16_p1", 3).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk1, 0, sizeof(raw), &raw), "argmax_mr_p1 arg0");
+    ze_check(zeKernelSetArgumentValue(zk1, 1, sizeof(scratch_i32), &scratch_i32), "argmax_mr_p1 arg1");
+    ze_check(zeKernelSetArgumentValue(zk1, 2, sizeof(vocab_size), &vocab_size), "argmax_mr_p1 arg2");
+    ze_check(zeKernelSetGroupSize(zk1, static_cast<uint32_t>(kArgmaxThreadsPerWg), 1, 1),
+             "setGroupSize(argmax_mr_p1)");
+    ze_group_count_t gc1{static_cast<uint32_t>(rows * kArgmaxGroups), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr),
+             "append(argmax_mr_p1)");
+    ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_mr_p1)");
+
+    ze_kernel_handle_t zk2 =
+        ctx.kernel_registry().get_or_load<EsimdArgmaxMarginRowsPass2Kernel>(
+            ctx, "argmax_margin_rows_bf16_p2", 2).ze_kernel;
+    ze_check(zeKernelSetArgumentValue(zk2, 0, sizeof(scratch_i32), &scratch_i32), "argmax_mr_p2 arg0");
+    ze_check(zeKernelSetArgumentValue(zk2, 1, sizeof(dev_out), &dev_out), "argmax_mr_p2 arg1");
+    ze_check(zeKernelSetGroupSize(zk2, 1, 1, 1), "setGroupSize(argmax_mr_p2)");
+    ze_group_count_t gc2{static_cast<uint32_t>(rows), 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr),
+             "append(argmax_mr_p2)");
+
+    if (host_out != nullptr) {
+        ze_check(zeCommandListAppendBarrier(cmd_list, nullptr, 0, nullptr), "barrier(argmax_mr_d2h)");
+        ze_check(zeCommandListAppendMemoryCopy(
+                     cmd_list, host_out, dev_out,
+                     static_cast<size_t>(rows) * sizeof(ArgmaxMarginResult),
+                     nullptr, 0, nullptr),
+                 "copy(argmax_mr_d2h)");
+        return "argmax_margin_rows_bf16+d2h";
+    }
+    return "argmax_margin_rows_bf16";
+}
+
 std::string append_decode_prepare_qgkv_partial_ext_ctrl_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const bf16* full_qkv, const bf16* q_norm, const bf16* k_norm,
@@ -2207,7 +2218,7 @@ std::string append_qsa_kv_stream_resolve_ctrl_l0(
     return is_i8 ? "qsa_kv_stream_resolve_i8" : "qsa_kv_stream_resolve_bf16";
 }
 
-} // namespace detail
+} // namespace l0
 
 namespace {
 

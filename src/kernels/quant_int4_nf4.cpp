@@ -2384,6 +2384,60 @@ static std::string append_gemv_nf4_gate_up_fallback_l0(
     return key;
 }
 
+std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                     const TensorView& W_packed, const TensorView& scales,
+                                     const TensorView& x, const TensorView& y,
+                                     int group_size) {
+    if (!cmd_list) throw AurexException("append_gemv_int4_bf16_l0: null cmd_list");
+    int N = 0, K = 0, rows = 0;
+    validate_4bit_weights(W_packed, scales, group_size, nullptr, false, false, "append_gemv_int4_bf16_l0", N, K);
+    validate_4bit_gemv_io(x, y, N, K, "append_gemv_int4_bf16_l0", rows);
+    if (rows == 1) return append_gemv_4bit_impl<QuantKind::INT4Sym, 1>(ctx, cmd_list, W_packed, scales, x, y, group_size, 1);
+    if (rows == 2) return append_gemv_4bit_impl<QuantKind::INT4Sym, 2>(ctx, cmd_list, W_packed, scales, x, y, group_size, 2);
+    if (rows == 4) return append_gemv_4bit_impl<QuantKind::INT4Sym, 4>(ctx, cmd_list, W_packed, scales, x, y, group_size, 4);
+    return append_gemv_4bit_impl<QuantKind::INT4Sym, 0>(ctx, cmd_list, W_packed, scales, x, y, group_size, rows);
+}
+
+std::string append_gemm_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                    const TensorView& A, const TensorView& W_packed,
+                                    const TensorView& absmax, const TensorView& C,
+                                    int group_size, const TensorView* quant_map) {
+    if (!cmd_list) throw AurexException("append_gemm_nf4_bf16_l0: null cmd_list");
+    int N = 0, K = 0, M = 0;
+    validate_4bit_weights(W_packed, absmax, group_size, quant_map, true, false, "append_gemm_nf4_bf16_l0", N, K);
+    validate_4bit_gemm_io(A, C, N, K, "append_gemm_nf4_bf16_l0", M);
+    if (!quant_map || !quant_map->valid()) {
+        std::string label;
+        if (detail::try_append_esimd_nf4_gemm_bf16_l0(ctx, cmd_list, A, W_packed, absmax, C, group_size, label)) {
+            return label;
+        }
+    }
+    if (absmax.dtype != DType::F32) {
+        throw AurexException("append_gemm_nf4_bf16_l0 with BF16 absmax requires standard NF4 map, group_size==64, K%64==0, aligned A/W");
+    }
+    if (quant_map && quant_map->valid()) {
+        return append_gemm_4bit_impl<QuantKind::NF4, true>(ctx, cmd_list, A, W_packed, absmax, quant_map, C, group_size);
+    }
+    return append_gemm_4bit_nomap_impl<QuantKind::NF4>(ctx, cmd_list, A, W_packed, absmax, C, group_size);
+}
+
+std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                     const TensorView& A, const TensorView& W_packed,
+                                     const TensorView& scales, const TensorView& C,
+                                     int group_size) {
+    if (!cmd_list) throw AurexException("append_gemm_int4_bf16_l0: null cmd_list");
+    int N = 0, K = 0, M = 0;
+    validate_4bit_weights(W_packed, scales, group_size, nullptr, false, false, "append_gemm_int4_bf16_l0", N, K);
+    validate_4bit_gemm_io(A, C, N, K, "append_gemm_int4_bf16_l0", M);
+    return append_gemm_4bit_nomap_impl<QuantKind::INT4Sym>(ctx, cmd_list, A, W_packed, scales, C, group_size);
+}
+
+} // namespace detail
+
+namespace l0 {
+using detail::append_gemv_nf4_cmap_impl;
+using detail::append_gemv_nf4_gate_up_fallback_l0;
+
 std::string append_gemv_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                     const TensorView& W_packed, const TensorView& absmax,
                                     const TensorView& x, const TensorView& y,
@@ -2470,53 +2524,5 @@ std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
     return label;
 }
 
-std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                     const TensorView& W_packed, const TensorView& scales,
-                                     const TensorView& x, const TensorView& y,
-                                     int group_size) {
-    if (!cmd_list) throw AurexException("append_gemv_int4_bf16_l0: null cmd_list");
-    int N = 0, K = 0, rows = 0;
-    validate_4bit_weights(W_packed, scales, group_size, nullptr, false, false, "append_gemv_int4_bf16_l0", N, K);
-    validate_4bit_gemv_io(x, y, N, K, "append_gemv_int4_bf16_l0", rows);
-    if (rows == 1) return append_gemv_4bit_impl<QuantKind::INT4Sym, 1>(ctx, cmd_list, W_packed, scales, x, y, group_size, 1);
-    if (rows == 2) return append_gemv_4bit_impl<QuantKind::INT4Sym, 2>(ctx, cmd_list, W_packed, scales, x, y, group_size, 2);
-    if (rows == 4) return append_gemv_4bit_impl<QuantKind::INT4Sym, 4>(ctx, cmd_list, W_packed, scales, x, y, group_size, 4);
-    return append_gemv_4bit_impl<QuantKind::INT4Sym, 0>(ctx, cmd_list, W_packed, scales, x, y, group_size, rows);
-}
-
-std::string append_gemm_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                    const TensorView& A, const TensorView& W_packed,
-                                    const TensorView& absmax, const TensorView& C,
-                                    int group_size, const TensorView* quant_map) {
-    if (!cmd_list) throw AurexException("append_gemm_nf4_bf16_l0: null cmd_list");
-    int N = 0, K = 0, M = 0;
-    validate_4bit_weights(W_packed, absmax, group_size, quant_map, true, false, "append_gemm_nf4_bf16_l0", N, K);
-    validate_4bit_gemm_io(A, C, N, K, "append_gemm_nf4_bf16_l0", M);
-    if (!quant_map || !quant_map->valid()) {
-        std::string label;
-        if (detail::try_append_esimd_nf4_gemm_bf16_l0(ctx, cmd_list, A, W_packed, absmax, C, group_size, label)) {
-            return label;
-        }
-    }
-    if (absmax.dtype != DType::F32) {
-        throw AurexException("append_gemm_nf4_bf16_l0 with BF16 absmax requires standard NF4 map, group_size==64, K%64==0, aligned A/W");
-    }
-    if (quant_map && quant_map->valid()) {
-        return append_gemm_4bit_impl<QuantKind::NF4, true>(ctx, cmd_list, A, W_packed, absmax, quant_map, C, group_size);
-    }
-    return append_gemm_4bit_nomap_impl<QuantKind::NF4>(ctx, cmd_list, A, W_packed, absmax, C, group_size);
-}
-
-std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                     const TensorView& A, const TensorView& W_packed,
-                                     const TensorView& scales, const TensorView& C,
-                                     int group_size) {
-    if (!cmd_list) throw AurexException("append_gemm_int4_bf16_l0: null cmd_list");
-    int N = 0, K = 0, M = 0;
-    validate_4bit_weights(W_packed, scales, group_size, nullptr, false, false, "append_gemm_int4_bf16_l0", N, K);
-    validate_4bit_gemm_io(A, C, N, K, "append_gemm_int4_bf16_l0", M);
-    return append_gemm_4bit_nomap_impl<QuantKind::INT4Sym>(ctx, cmd_list, A, W_packed, scales, C, group_size);
-}
-
-} // namespace detail
+} // namespace l0
 } // namespace aurex

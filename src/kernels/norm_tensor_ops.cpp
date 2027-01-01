@@ -2856,7 +2856,7 @@ void concat(Context& ctx, const std::vector<TensorView>& inputs,
 // Native Level Zero Regular Command List Emitters
 // =========================================================================
 
-namespace detail {
+namespace l0 {
 
 std::string append_layernorm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& x,
@@ -3192,7 +3192,7 @@ std::string append_concat_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     return append_concat_typed_l0<uint8_t>(ctx, cmd_list, inputs, out, meta, "b1");
 }
 
-} // namespace detail
+} // namespace l0
 
 // =========================================================================
 // 7. Unit-Offset RMSNorm & Fused 3-in-1 Post-Norm + Add + Pre-Norm (BF16)
@@ -3516,7 +3516,7 @@ void post_norm_add_pre_norm_unit_offset_bf16(
         PostNormAddPreNormBf16Kernel{pp, pw, hp, nw, no, cols, post_eps, next_eps, flags});
 }
 
-namespace detail {
+namespace l0 {
 
 std::string append_rms_norm_unit_offset_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -3594,6 +3594,6 @@ std::string append_post_norm_add_pre_norm_unit_offset_bf16_l0(
     return "post_add_pre_rms_bf16";
 }
 
-} // namespace detail
+} // namespace l0
 
 } // namespace aurex

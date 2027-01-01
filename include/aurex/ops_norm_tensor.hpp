@@ -93,7 +93,7 @@ void post_norm_add_pre_norm_unit_offset_bf16(
 // =========================================================================
 // Native Level Zero Regular Command List Emitters
 // =========================================================================
-namespace detail {
+namespace l0 {
 
 std::string append_layernorm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& x,
@@ -162,5 +162,27 @@ std::string append_post_norm_add_pre_norm_unit_offset_bf16_l0(
     float post_eps = 1e-8f, float next_eps = 1e-5f,
     bool post_unit_offset = true, bool next_unit_offset = true);
 
+} // namespace l0
+
+#ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
+namespace detail {
+using ::aurex::l0::append_layernorm_bf16_l0;
+using ::aurex::l0::append_layernorm_f32_l0;
+using ::aurex::l0::append_groupnorm_bf16_l0;
+using ::aurex::l0::append_groupnorm_f32_l0;
+using ::aurex::l0::append_softmax_bf16_l0;
+using ::aurex::l0::reduce_bf16_scratch_bytes;
+using ::aurex::l0::append_reduce_bf16_l0;
+using ::aurex::l0::append_reduce_f32_l0;
+using ::aurex::l0::append_transpose_2d_l0;
+using ::aurex::l0::append_permute_l0;
+using ::aurex::l0::append_cast_tensor_l0;
+using ::aurex::l0::append_concat_l0;
+using ::aurex::l0::append_residual_add_bf16_l0;
+using ::aurex::l0::append_rms_norm_unit_offset_bf16_l0;
+using ::aurex::l0::append_post_norm_add_pre_norm_unit_offset_bf16_l0;
 } // namespace detail
+#endif
+
+using l0::reduce_bf16_scratch_bytes;
 } // namespace aurex
