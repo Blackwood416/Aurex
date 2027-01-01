@@ -3262,7 +3262,7 @@ int main() {
         test_f7_p2_safety_regressions(ctx);
         std::printf("\n--- Kernel Registry Diagnostics ---\n");
         ctx.dump_kernel_diagnostics();
-        std::printf("\nALL 14 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
+        std::printf("\nALL 17 AUREX v0.2 TESTS PASSED (0 ERRORS)\n");
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL EXCEPTION: %s\n", ex.what());

@@ -59,8 +59,9 @@ void embedding_lookup_mlx_affine_bf16(Context& ctx,
 // Weight-only MLX affine GEMV:
 //   Y[rows, N] = X[rows, K] @ dequant(W_packed, scales, biases)^T
 // Supports 1D x[K]/y[N] (rows=1) or 2D X[rows, K]/Y[rows, N] (ESIMD fast path for
-// rows in {1..4, 7, 8} with group_size == 64, K % 256 == 0, and XMX dpas<8,8>
-// single-pass small-M path for rows in {5, 6, 9..16} with group_size == 64, K % 64 == 0).
+// rows in {1..4, 7, 8} with group_size == 64 or (bits == 4 && group_size == 256),
+// K % 256 == 0, and XMX dpas<8,8> single-pass small-M path for rows in {5, 6, 9..16}
+// with group_size == 64, K % 64 == 0 or bits == 4 && group_size == 256, K % 256 == 0).
 void gemv_mlx_affine_bf16(Context& ctx,
                           const TensorView& W_packed,
                           const TensorView& scales,
@@ -83,8 +84,9 @@ void gemv_mlx_affine_gate_up_swiglu_bf16(Context& ctx,
 // Weight-only MLX affine GEMM:
 //   C[M, N] = A[M, K] @ dequant(W_packed, scales, biases)^T
 // Uses ESIMD XMX dpasw<8,8> on-the-fly dequantization in SLM staging (zero extra buffer)
-// for group_size == 64 and K % 64 == 0; dispatches GEMV for M <= 4 and dedicated
-// small-M direct-register XMX dpas<8,8> for 5 <= M <= 16.
+// for group_size == 64 (K % 64 == 0) and native bits == 4, group_size == 256 (K % 256 == 0
+// on 128x128 and small-M paths); dispatches GEMV for M <= 4 and dedicated small-M
+// direct-register XMX dpas<8,8> for 5 <= M <= 16.
 void gemm_mlx_affine_bf16(Context& ctx,
                           const TensorView& A,
                           const TensorView& W_packed,
