@@ -91,9 +91,11 @@ def build_main_svg(data: dict) -> str:
     summ = data["summary"]
     suites = data["suites"]
     cases = data["cases"]
+    meta = data["metadata"]
+    verif = meta["verification_summary"]
     sorted_cases = sorted(cases, key=lambda c: c["ratio_exact"])
     tie_cases = [c for c in sorted_cases if c["status"] == "TIE"]
-    tie_min, tie_max = tie_cases[0]["ratio_exact"], tie_cases[-1]["ratio_exact"]
+    lose_cases = [c for c in sorted_cases if c["status"] == "LOSE"]
 
     parts = [svg_header(3840, 2160)]
     parts.append(f'  <rect x="0" y="0" width="3840" height="5" fill="{AUREX_CYAN}"/>')
@@ -115,16 +117,17 @@ def build_main_svg(data: dict) -> str:
         f'  <text x="96" y="226" class="sans" font-size="30" font-weight="600" fill="{TEXT_SECONDARY}">'
         f'Intel Arc A770 · ISA-Level Kernel Optimization'
         f'<tspan class="mono" font-size="23" fill="{TEXT_MUTED}" dx="24">'
-        f'Win11 25H2 · Driver 32.0.101.9150 · oneAPI 2026.2 · Commit 2ad91cf</tspan></text>'
+        f'{esc(meta["os"])} · Driver {esc(meta["driver"])} · {esc(meta["primary_mode"])}</tspan></text>'
     )
 
-    # Top-Right 4 Hero Metrics: 202, 1.72x (highest), 84.7%, 0 LOSE (highest)
+    # Top-Right 4 Hero Metrics
     # (x, value, label, color, font_size)
+    lose_col = LOSE_CORAL if summ["lose"] > 0 else AUREX_WIN_LIGHT
     kpis = [
         (2160, str(summ["total"]),            "Benchmark Cases",  TEXT_PRIMARY,    90),
         (2490, f'{summ["geomean"]:.2f}×',     "Geomean Speedup",  AUREX_CYAN,     106),
         (2960, f'{summ["win_pct"]:.1f}%',     "WIN Rate",         AUREX_WIN_LIGHT, 90),
-        (3410, f'{summ["lose"]}',             "LOSE",             AUREX_WIN_LIGHT,106),
+        (3410, f'{summ["lose"]}',             "LOSE",             lose_col,       106),
     ]
     for i, (kx, val, lbl, col, fsz) in enumerate(kpis):
         if i > 0:
@@ -132,22 +135,39 @@ def build_main_svg(data: dict) -> str:
         parts.append(f'  <text x="{kx}" y="178" class="mono" font-size="{fsz}" font-weight="800" fill="{col}">{esc(val)}</text>')
         parts.append(f'  <text x="{kx}" y="224" class="sans" font-size="26" font-weight="700" fill="{TEXT_SECONDARY}">{esc(lbl)}</text>')
 
-    # Horizontal Stacked Ratio Bar (171 WIN / 31 TIE / 0 LOSE)
+    # Horizontal Stacked Ratio Bar (WIN / TIE / LOSE)
     bar_x, bar_y, bar_w, bar_h = 96, 272, 3648, 52
     win_w = bar_w * summ["win"] / summ["total"]
-    tie_w = bar_w - win_w
+    tie_w = bar_w * summ["tie"] / summ["total"]
+    lose_w = max(0.0, bar_w - win_w - tie_w)
     parts.append(f'  <rect x="{bar_x}" y="{bar_y}" width="{win_w:.1f}" height="{bar_h}" rx="6" fill="url(#aurexWinGrad)"/>')
-    parts.append(f'  <rect x="{bar_x + win_w:.1f}" y="{bar_y}" width="{tie_w:.1f}" height="{bar_h}" rx="6" fill="{TIE_BLUE}" fill-opacity="0.88"/>')
+    parts.append(f'  <rect x="{bar_x + win_w:.1f}" y="{bar_y}" width="{tie_w:.1f}" height="{bar_h}" rx="4" fill="{TIE_BLUE}" fill-opacity="0.88"/>')
+    if lose_w > 0:
+        parts.append(f'  <rect x="{bar_x + win_w + tie_w:.1f}" y="{bar_y}" width="{lose_w:.1f}" height="{bar_h}" rx="6" fill="{LOSE_CORAL}" fill-opacity="0.90"/>')
     parts.append(
         f'  <text x="{bar_x + 28}" y="{bar_y + 35}" class="sans" font-size="27" font-weight="800" fill="#042F2E">'
         f'{summ["win"]} 项领先 WIN ({summ["win_pct"]:.1f}%)</text>'
     )
-    parts.append(
-        f'  <text x="{bar_x + win_w + tie_w / 2:.1f}" y="{bar_y + 35}" text-anchor="middle" class="sans" font-size="26" font-weight="800" fill="#082F49">'
-        f'{summ["tie"]} 项持平 TIE ({summ["tie_pct"]:.1f}%)</text>'
-    )
+    if tie_w >= 300:
+        tie_bar_lbl = f'{summ["tie"]} 项持平 TIE ({summ["tie_pct"]:.1f}%)'
+    elif tie_w >= 180:
+        tie_bar_lbl = f'{summ["tie"]} TIE ({summ["tie_pct"]:.1f}%)'
+    else:
+        tie_bar_lbl = f'{summ["tie"]}T'
+    if tie_w >= 70:
+        parts.append(
+            f'  <text x="{bar_x + win_w + tie_w / 2:.1f}" y="{bar_y + 35}" text-anchor="middle" class="sans" font-size="24" font-weight="800" fill="#082F49">'
+            f'{tie_bar_lbl}</text>'
+        )
+    if lose_w >= 90:
+        parts.append(
+            f'  <text x="{bar_x + win_w + tie_w + lose_w / 2:.1f}" y="{bar_y + 35}" text-anchor="middle" class="sans" font-size="22" font-weight="800" fill="#4C0519">'
+            f'{summ["lose"]} LOSE</text>'
+        )
 
     # Precise Qualifying Line (all required auxiliary facts, zero misleading claim)
+    min_col = LOSE_CORAL if summ["lose"] > 0 else TIE_BLUE
+    min_note = f'（含 {summ["lose"]} 项 LOSE）' if summ["lose"] > 0 else '（均在 TIE 区间）'
     parts.append(
         f'  <text x="96" y="366" class="sans" font-size="23" fill="{TEXT_SECONDARY}">'
         f'<tspan class="mono" font-weight="700" fill="{TEXT_PRIMARY}">{summ["win"]} WIN / {summ["tie"]} TIE / {summ["lose"]} LOSE</tspan>'
@@ -155,8 +175,8 @@ def build_main_svg(data: dict) -> str:
         f'<tspan class="mono" fill="{TIE_BLUE}">TIE (0.97×, 1.03×)</tspan> / '
         f'<tspan class="mono" fill="{LOSE_CORAL}">LOSE ≤ 0.97×</tspan>'
         f'　·　<tspan class="mono" font-weight="700" fill="{TEXT_PRIMARY}">{summ["gt_or_eq_1_00x"]}/{summ["total"]}</tspan> 达到或超过 oneDNN，'
-        f'最低 <tspan class="mono" font-weight="700" fill="{TIE_BLUE}">{summ["min"]:.3f}×</tspan>（均在 TIE 区间）'
-        f'　·　<tspan class="mono" fill="{AUREX_WIN_LIGHT}" font-weight="700">CPU Cross-Check Errors = 0 · Zero Spill (0 B)</tspan></text>'
+        f'最低 <tspan class="mono" font-weight="700" fill="{min_col}">{summ["min"]:.3f}×</tspan>{min_note}'
+        f'　·　<tspan class="mono" fill="{AUREX_WIN_LIGHT}" font-weight="700">Full-Tensor Verified ({verif["validated_elements"] / 1e9:.2f}B elems, {verif["mismatched_elements"]} Err) · Zero Spill (0 B)</tspan></text>'
     )
     parts.append(f'  <line x1="96" y1="398" x2="3744" y2="398" stroke="{BORDER_SUBTLE}" stroke-width="2"/>')
 
@@ -212,6 +232,7 @@ def build_main_svg(data: dict) -> str:
         ry = row_y0 + idx * row_step
         ratio = c["ratio_exact"]
         is_win = c["status"] == "WIN"
+        is_lose = c["status"] == "LOSE"
         pct_diff = (ratio - 1.0) * 100.0
         sign = "+" if pct_diff >= 0 else ""
 
@@ -227,7 +248,7 @@ def build_main_svg(data: dict) -> str:
         # Col 2: Paired Bars (Aurex vs oneDNN=1.00x)
         aw = ratio * scale_x
         ow = 1.00 * scale_x
-        bar_fill = "url(#aurexBarGrad)" if is_win else "#38BDF8"
+        bar_fill = LOSE_CORAL if is_lose else ("url(#aurexBarGrad)" if is_win else "#38BDF8")
         parts.append(
             f'  <rect x="{gx_bar0}" y="{ry + 10}" width="{aw:.1f}" height="24" rx="4" '
             f'fill="{bar_fill}" fill-opacity="{"1.0" if is_win else "0.78"}"/>'
@@ -245,8 +266,8 @@ def build_main_svg(data: dict) -> str:
         )
 
         # Col 4: Right-aligned high-contrast gain column
-        gain_col = AUREX_WIN_LIGHT if is_win else TIE_BLUE
-        status_tag = "" if is_win else " TIE"
+        gain_col = LOSE_CORAL if is_lose else (AUREX_WIN_LIGHT if is_win else TIE_BLUE)
+        status_tag = "" if is_win else (" LOSE" if is_lose else " TIE")
         parts.append(
             f'  <text x="2325" y="{ry + 38}" text-anchor="end" class="mono" font-size="32" font-weight="800" fill="{gain_col}">'
             f'{sign}{pct_diff:.1f}%<tspan font-size="22" font-weight="700"> ({ratio:.2f}×{status_tag})</tspan></text>'
@@ -326,8 +347,9 @@ def build_main_svg(data: dict) -> str:
         parts.append(
             f'  <text x="3660" y="{ry + 42}" text-anchor="end" class="mono" font-size="24" font-weight="700" fill="{TIE_BLUE}">{s["tie"]:>2d}T</text>'
         )
+        l_col = LOSE_CORAL if s["lose"] > 0 else TEXT_MUTED
         parts.append(
-            f'  <text x="3744" y="{ry + 42}" text-anchor="end" class="mono" font-size="24" font-weight="700" fill="{TEXT_MUTED}">{s["lose"]}L</text>'
+            f'  <text x="3744" y="{ry + 42}" text-anchor="end" class="mono" font-size="24" font-weight="700" fill="{l_col}">{s["lose"]}L</text>'
         )
 
     parts.append(f'  <line x1="96" y1="1392" x2="3744" y2="1392" stroke="{BORDER_SUBTLE}" stroke-width="2"/>')
@@ -341,7 +363,7 @@ def build_main_svg(data: dict) -> str:
     )
     # Enlarged Statistical Callouts directly calculated from JSON
     stats_txt = (
-        f'Min <tspan fill="{TIE_BLUE}">{summ["min"]:.3f}×</tspan> · '
+        f'Min <tspan fill="{min_col}">{summ["min"]:.3f}×</tspan> · '
         f'P25 <tspan fill="{TEXT_PRIMARY}">{summ["p25"]:.2f}×</tspan> · '
         f'Median <tspan fill="{AUREX_CYAN}">{summ["median"]:.2f}×</tspan> · '
         f'Geomean <tspan fill="{AUREX_WIN_LIGHT}">{summ["geomean"]:.2f}×</tspan> · '
@@ -352,7 +374,13 @@ def build_main_svg(data: dict) -> str:
 
     px0, px1 = 185, 3720
     py_top, py_bot = 1500, 1990
-    y_min, y_max = 0.80, 235.0
+    y_min = min(0.45, summ["min"] * 0.85)
+    if summ["max"] <= 32.0:
+        y_max = 32.0
+        y_ticks = ((0.5, "0.5×"), (1.0, "1.0×"), (2.0, "2×"), (5.0, "5×"), (12.0, "12×"), (25.0, "25×"))
+    else:
+        y_max = max(235.0, summ["max"] * 1.25)
+        y_ticks = ((0.5, "0.5×"), (1.0, "1.0×"), (2.0, "2×"), (5.0, "5×"), (15.0, "15×"), (50.0, "50×"), (170.0, "170×"))
     lmin, lmax = math.log10(y_min), math.log10(y_max)
 
     def y_pos(val: float) -> float:
@@ -363,7 +391,7 @@ def build_main_svg(data: dict) -> str:
     parts.append(f'  <rect x="{px0}" y="{y_103:.1f}" width="{px1 - px0}" height="{y_097 - y_103:.1f}" fill="{TIE_BLUE}" fill-opacity="0.18"/>')
 
     # Y-axis ticks & gridlines
-    for yt, ylbl in ((1.0, "1.0×"), (2.0, "2×"), (5.0, "5×"), (15.0, "15×"), (50.0, "50×"), (170.0, "170×")):
+    for yt, ylbl in y_ticks:
         yy = y_pos(yt)
         is_one = abs(yt - 1.0) < 1e-6
         dash = 'stroke-dasharray="8,6"' if is_one else ""
@@ -381,9 +409,9 @@ def build_main_svg(data: dict) -> str:
     zoom_cases = [(i, c) for i, c in enumerate(sorted_cases) if c["ratio_exact"] <= 2.00]
     zoom_last_idx = zoom_cases[-1][0]
     zx_end = px0 + (zoom_last_idx + 1.0) / n_cases * (px1 - px0)
-    zy_top, zy_bot = y_pos(2.00), y_pos(0.95)
+    zy_top, zy_bot = y_pos(2.00), y_pos(0.50)
 
-    # Dashed highlight rectangle around the zoomed region [1..zoom_last_idx+1, 0.95x..2.00x] on main plot
+    # Dashed highlight rectangle around the zoomed region [1..zoom_last_idx+1, 0.50x..2.00x] on main plot
     parts.append(
         f'  <rect x="{px0}" y="{zy_top:.1f}" width="{zx_end - px0:.1f}" height="{zy_bot - zy_top:.1f}" '
         f'fill="none" stroke="{AUREX_CYAN}" stroke-width="2" stroke-dasharray="6,5" stroke-opacity="0.75"/>'
@@ -394,7 +422,11 @@ def build_main_svg(data: dict) -> str:
     for i, c in enumerate(sorted_cases):
         cx = px0 + (i + 0.5) / n_cases * (px1 - px0)
         cy = y_pos(c["ratio_exact"])
-        col = TIE_BLUE if c["status"] == "TIE" else (AUREX_WIN_LIGHT if c["ratio_exact"] >= 2.0 else AUREX_CYAN)
+        col = (
+            LOSE_CORAL if c["status"] == "LOSE"
+            else (TIE_BLUE if c["status"] == "TIE"
+                  else (AUREX_WIN_LIGHT if c["ratio_exact"] >= 2.0 else AUREX_CYAN))
+        )
         parts.append(f'  <line x1="{cx:.1f}" y1="{y_base:.1f}" x2="{cx:.1f}" y2="{cy:.1f}" stroke="{col}" stroke-width="4" stroke-opacity="0.45"/>')
         parts.append(f'  <circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.2" fill="{col}"/>')
 
@@ -419,27 +451,28 @@ def build_main_svg(data: dict) -> str:
     parts.append(f'  <rect x="{ix0}" y="{iy0}" width="{iw}" height="{ih}" rx="10" fill="{BG_INSET}" stroke="{AUREX_CYAN}" stroke-width="2" stroke-opacity="0.7"/>')
     parts.append(
         f'  <text x="{ix0 + 24}" y="{iy0 + 34}" class="sans" font-size="23" font-weight="700" fill="{TEXT_PRIMARY}">'
-        f'局部线性放大视窗（0.95× – 2.00× · 真实 #1–#{len(zoom_cases)} 实测用例，线性纵轴）</text>'
+        f'局部线性放大视窗（0.50× – 2.00× · 真实 #1–#{len(zoom_cases)} 实测用例，线性纵轴）</text>'
     )
     parts.append(
         f'  <text x="{ix0 + iw - 24}" y="{iy0 + 34}" text-anchor="end" class="mono" font-size="21" font-weight="700" fill="{TIE_BLUE}">'
-        f'TIE 区间 0.97×–1.03× ({len(tie_cases)} 项) · 0 LOSE</text>'
+        f'TIE 区间 0.97×–1.03× ({len(tie_cases)} 项) · <tspan fill="{lose_col}">{len(lose_cases)} LOSE</tspan></text>'
     )
 
-    iy_min, iy_max = 0.95, 2.00
+    iy_min, iy_max = 0.50, 2.00
 
     def iy_pos(val: float) -> float:
         return iy_plot1 - (val - iy_min) / (iy_max - iy_min) * (iy_plot1 - iy_plot0)
 
-    # Shaded TIE region [0.97, 1.03] inside linear inset
-    iy_097, iy_103 = iy_pos(0.97), iy_pos(1.03)
+    # Shaded LOSE [0.50, 0.97] & TIE [0.97, 1.03] regions inside linear inset
+    iy_050, iy_097, iy_103 = iy_pos(0.50), iy_pos(0.97), iy_pos(1.03)
+    parts.append(f'  <rect x="{ix_plot0}" y="{iy_097:.1f}" width="{ix_plot1 - ix_plot0}" height="{iy_050 - iy_097:.1f}" fill="{LOSE_CORAL}" fill-opacity="0.09"/>')
     parts.append(f'  <rect x="{ix_plot0}" y="{iy_103:.1f}" width="{ix_plot1 - ix_plot0}" height="{iy_097 - iy_103:.1f}" fill="{TIE_BLUE}" fill-opacity="0.22"/>')
 
-    # Linear Y-axis ticks (stagger 0.95x & 1.00x cleanly so zero overlap at 20px)
+    # Linear Y-axis ticks
     for yt, ylbl, col, is_emph, dy in (
-        (0.95, "0.95×", TEXT_MUTED, False, 14),
+        (0.50, "0.50×", LOSE_CORAL, False, 12),
         (1.00, "1.00×", "#F8FAFC",  True,  -1),
-        (1.18, "1.18×", AUREX_CYAN, True,   6),
+        (summ["median"], f'{summ["median"]:.2f}×', AUREX_CYAN, True, 6),
         (1.50, "1.50×", TEXT_MUTED, False,  6),
         (2.00, "2.00×", TEXT_MUTED, False,  6),
     ):
@@ -461,7 +494,7 @@ def build_main_svg(data: dict) -> str:
     for pos_i, (orig_idx, c) in enumerate(zoom_cases):
         cx = ix_plot0 + (pos_i + 0.5) / nz * (ix_plot1 - ix_plot0)
         cy = iy_pos(c["ratio_exact"])
-        col = TIE_BLUE if c["status"] == "TIE" else AUREX_CYAN
+        col = LOSE_CORAL if c["status"] == "LOSE" else (TIE_BLUE if c["status"] == "TIE" else AUREX_CYAN)
         parts.append(f'  <line x1="{cx:.1f}" y1="{iy_base:.1f}" x2="{cx:.1f}" y2="{cy:.1f}" stroke="{col}" stroke-width="3.2" stroke-opacity="0.45"/>')
         parts.append(f'  <circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.8" fill="{col}"/>')
 
@@ -490,7 +523,7 @@ def build_main_svg(data: dict) -> str:
     )
     parts.append(
         f'  <text x="3744" y="2114" text-anchor="end" class="mono" font-size="20" fill="{TEXT_MUTED}">'
-        f'Aurex v0.2 · Commit 2ad91cf · CPU Errors = 0 · Zero Spill (0 B)</text>'
+        f'{esc(meta["project"])} · {esc(meta["primary_mode"])} · Errors = {verif["mismatched_elements"]} · Zero Spill (0 B)</text>'
     )
     parts.append("</svg>")
     return "\n".join(parts)
@@ -504,6 +537,8 @@ def build_domain1_svg(data: dict) -> str:
       Right:     Tier-3 .zebin DAG Fusion vs oneDNN Multi-Primitive Execution (Latency + Speedup focus)
     """
     cases = data["cases"]
+    meta = data["metadata"]
+    verif = meta["verification_summary"]
     parts = [svg_header(3840, 2160)]
     parts.append(f'  <rect x="0" y="0" width="3840" height="5" fill="{AUREX_WIN_LIGHT}"/>')
 
@@ -581,7 +616,7 @@ def build_domain1_svg(data: dict) -> str:
             f'{c["aurex_val"]:.1f} <tspan fill="{TEXT_MUTED}" font-weight="400">vs</tspan> '
             f'<tspan fill="{TEXT_SECONDARY}">{c["onednn_val"]:.1f}</tspan> GB/s</text>'
         )
-        st_col = AUREX_WIN_LIGHT if c["status"] == "WIN" else TIE_BLUE
+        st_col = LOSE_CORAL if c["status"] == "LOSE" else (AUREX_WIN_LIGHT if c["status"] == "WIN" else TIE_BLUE)
         parts.append(
             f'  <text x="2320" y="{ry + 33}" text-anchor="end" class="mono" font-size="27" font-weight="800" fill="{st_col}">'
             f'{c["ratio_exact"]:.2f}× [{c["status"]}]</text>'
@@ -632,8 +667,9 @@ def build_domain1_svg(data: dict) -> str:
             f'{c["aurex_val"]:.1f} <tspan fill="{TEXT_MUTED}" font-weight="400">vs</tspan> '
             f'<tspan fill="{TEXT_SECONDARY}">{c["onednn_val"]:.1f}</tspan> GB/s</text>'
         )
+        st_col = LOSE_CORAL if c["status"] == "LOSE" else (AUREX_WIN_LIGHT if c["status"] == "WIN" else TIE_BLUE)
         parts.append(
-            f'  <text x="2320" y="{ry + 33}" text-anchor="end" class="mono" font-size="27" font-weight="800" fill="{AUREX_WIN_LIGHT}">'
+            f'  <text x="2320" y="{ry + 33}" text-anchor="end" class="mono" font-size="27" font-weight="800" fill="{st_col}">'
             f'{c["ratio_exact"]:.2f}× [{c["status"]}]</text>'
         )
 
@@ -766,11 +802,11 @@ def build_domain1_svg(data: dict) -> str:
     # Footer
     parts.append(
         f'  <text x="96" y="2114" class="sans" font-size="20" fill="{TEXT_MUTED}">'
-        f'环境与口径：Intel Arc A770 · Win11 25H2 · Driver 32.0.101.9150 · oneAPI 2026.2 · oneDNN 3.13.2 · Commit 2ad91cf · Tier-3 条形以 oneDNN 耗时为 100%（越短越快）。</text>'
+        f'环境与口径：Intel Arc A770 · {esc(meta["os"])} · Driver {esc(meta["driver"])} · {esc(meta["baseline"])} · {esc(meta["primary_mode"])} · Tier-3 条形以 oneDNN 耗时为 100%（越短越快）。</text>'
     )
     parts.append(
         f'  <text x="3744" y="2114" text-anchor="end" class="mono" font-size="20" fill="{TEXT_MUTED}">'
-        f'Aurex v0.2 · Domain-I &amp; Tier-3 Showcase · errors = 0 · Zero Spill</text>'
+        f'{esc(meta["project"])} · Domain-I &amp; Tier-3 Showcase · errors = {verif["mismatched_elements"]} · Zero Spill</text>'
     )
     parts.append("</svg>")
     return "\n".join(parts)

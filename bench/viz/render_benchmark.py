@@ -465,7 +465,7 @@ def build_keynote_svg(data: dict, lang: str) -> str:
     for yt, ylbl, col, is_emph, dy in (
         (0.50, "0.50×", LOSE_CORAL,     False, 12),
         (1.00, "1.00×", "#F8FAFC",      True,  -1),
-        (1.29, "1.29×", AUREX_CYAN,     True,   7),
+        (summ["median"], f'{summ["median"]:.2f}×', AUREX_CYAN, True, 7),
         (1.50, "1.50×", TEXT_SECONDARY, False,  7),
         (2.00, "2.00×", TEXT_SECONDARY, False,  7),
     ):
@@ -715,7 +715,7 @@ def build_domain1_svg(data: dict, lang: str) -> str:
     return "\n".join(parts)
 
 
-def verify_consistency(data: dict, svg_text: str, lang: str):
+def verify_consistency(data: dict, svg_text: str, lang: str, chart_kind: str | None = None):
     ET.fromstring(svg_text)
 
     suites = data["suites"]
@@ -730,6 +730,18 @@ def verify_consistency(data: dict, svg_text: str, lang: str):
     assert verif["mismatched_elements"] == 0 and verif["nan_inf_count"] == 0
     for c in cases:
         assert abs(c["ratio_exact"] - c["onednn_us"] / c["aurex_us"]) < 1e-4
+
+    assert not re.search(r"(?<!BENCHMARK_)METHODOLOGY\.md", svg_text), (
+        f"Broken METHODOLOGY.md reference found in {lang} SVG"
+    )
+    if chart_kind == "keynote":
+        expected_median_tick = f'{summ["median"]:.2f}×'
+        assert f">{expected_median_tick}</text>" in svg_text, (
+            f"Dynamic median tick {expected_median_tick} missing from {lang} keynote SVG"
+        )
+        assert "BENCHMARK_METHODOLOGY.md" in svg_text, (
+            f"BENCHMARK_METHODOLOGY.md reference missing from {lang} keynote SVG"
+        )
 
     if lang == "en-US":
         cjk = re.findall(r"[\u4e00-\u9fff]", svg_text)
@@ -836,8 +848,8 @@ def main(argv=None):
 
         k_text = build_keynote_svg(data, lang)
         d_text = build_domain1_svg(data, lang)
-        verify_consistency(data, k_text, lang)
-        verify_consistency(data, d_text, lang)
+        verify_consistency(data, k_text, lang, chart_kind="keynote")
+        verify_consistency(data, d_text, lang, chart_kind="domain1")
 
         with open(k_svg, "w", encoding="utf-8") as f:
             f.write(k_text)

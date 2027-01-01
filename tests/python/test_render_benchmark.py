@@ -81,6 +81,30 @@ class TestRenderBenchmark(unittest.TestCase):
         with self.assertRaises(AssertionError):
             render_benchmark.verify_consistency(bad_data, valid_svg, "en-US")
 
+    def test_verify_consistency_keynote_median_and_methodology_checks(self):
+        expected_median = f'{self.data["summary"]["median"]:.2f}×'
+        for lang in ("zh-CN", "en-US"):
+            keynote_svg = render_benchmark.build_keynote_svg(self.data, lang)
+            render_benchmark.verify_consistency(self.data, keynote_svg, lang, chart_kind="keynote")
+            self.assertIn(f">{expected_median}</text>", keynote_svg)
+            self.assertNotIn(">1.29×</text>", keynote_svg)
+            self.assertIn("BENCHMARK_METHODOLOGY.md", keynote_svg)
+
+        # Reject broken standalone METHODOLOGY.md reference
+        broken_link_svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>Details in METHODOLOGY.md.</text></svg>'
+        with self.assertRaises(AssertionError):
+            render_benchmark.verify_consistency(self.data, broken_link_svg, "en-US")
+
+        # Reject keynote SVG missing dynamic median tick
+        missing_median_svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>BENCHMARK_METHODOLOGY.md</text><text>1.29×</text></svg>'
+        with self.assertRaises(AssertionError):
+            render_benchmark.verify_consistency(self.data, missing_median_svg, "en-US", chart_kind="keynote")
+
+        # Reject keynote SVG missing BENCHMARK_METHODOLOGY.md
+        missing_doc_svg = f'<svg xmlns="http://www.w3.org/2000/svg"><text>{expected_median}</text></svg>'
+        with self.assertRaises(AssertionError):
+            render_benchmark.verify_consistency(self.data, missing_doc_svg, "en-US", chart_kind="keynote")
+
     def test_render_png_and_scaled_preview_mocked(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)

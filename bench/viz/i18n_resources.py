@@ -246,7 +246,7 @@ LOCALES = {
             "inset_median": "Median = {med:.2f}× (#101/#102)",
             "max_callout": "Max {val:.2f}× ({name} [ocl:ref]) →",
             "nonref_max_callout": "Non-Ref Max {val:.2f}× ({name})",
-            "footer_left": "Scope: Mode A replays pre-recorded L0 CL (excludes setup); Mode B uses symmetric SYCL command_graph vs L0 CL batch replay; Non-Ref excludes 13 ocl:ref:any cases. Details in METHODOLOGY.md.",
+            "footer_left": "Scope: Mode A replays pre-recorded L0 CL (excludes setup); Mode B uses symmetric SYCL command_graph vs L0 CL batch replay; Non-Ref excludes 13 ocl:ref:any cases. Details in BENCHMARK_METHODOLOGY.md.",
             "footer_right": "Aurex v0.2 · Mode A/B/C Audited · 1.20B/1.20B Verified (0 Err) · Zero Spill",
         },
         "domain1": {
