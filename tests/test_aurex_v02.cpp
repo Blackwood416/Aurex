@@ -23,7 +23,7 @@ std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
 std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& A, const TensorView& W_packed,
                                      const TensorView& scales, const TensorView& C,
-                                     int group_size);
+                                     int group_size, bool s4_ba = false);
 std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& Q, const TensorView& K,
                                         const TensorView& V, const TensorView& Out,
