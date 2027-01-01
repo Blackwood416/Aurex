@@ -263,8 +263,12 @@ void Tier3FusionCompiler::reap_pending_eager_cmds(bool wait_all) {
 void Tier3FusionCompiler::clear_memory_cache() {
     // Wait for any in-flight compute work (both eager async CLs and compiled graphs)
     // before destroying Level Zero command lists, kernels, and modules.
-    if (ctx_.ze_compute_queue()) {
-        (void)zeCommandQueueSynchronize(ctx_.ze_compute_queue(), UINT64_MAX);
+    try {
+        ctx_.sync_compute();
+    } catch (...) {
+        if (ctx_.ze_compute_queue()) {
+            (void)zeCommandQueueSynchronize(ctx_.ze_compute_queue(), UINT64_MAX);
+        }
     }
     reap_pending_eager_cmds(/*wait_all=*/true);
     for (auto& kv : mem_cache_) {
@@ -1361,26 +1365,39 @@ void Tier3FusionCompiler::execute_eager(const Tier3CompiledKernel& compiled,
         ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx_.compute_ordinal(), 0};
     ze_command_list_handle_t cl = nullptr;
     ze_fence_handle_t fence = nullptr;
+    bool submitted = false;
     ze_check(zeCommandListCreate(ctx_.ze_context(), ctx_.ze_device(), &cl_desc, &cl),
              "zeCommandListCreate(tier3_eager)");
     try {
         append_to_command_list(cl, compiled, input_ptrs, output_ptrs, rows, cols);
         ze_check(zeCommandListClose(cl), "zeCommandListClose(tier3_eager)");
         if (sync) {
+            submitted = true;
             ctx_.execute_command_list(cl, true);
+            submitted = false;
             ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(tier3_eager)");
             cl = nullptr;
         } else {
             ze_fence_desc_t fdesc{ZE_STRUCTURE_TYPE_FENCE_DESC, nullptr, 0};
             ze_check(zeFenceCreate(ctx_.ze_compute_queue(), &fdesc, &fence),
                      "zeFenceCreate(tier3_eager)");
+            // Reserve storage before GPU submission so tracking push_back cannot throw after submit.
+            pending_eager_cmds_.reserve(pending_eager_cmds_.size() + 1);
             ze_check(zeCommandQueueExecuteCommandLists(ctx_.ze_compute_queue(), 1, &cl, fence),
                      "zeCommandQueueExecuteCommandLists(tier3_eager_async)");
+            submitted = true;
             pending_eager_cmds_.push_back(PendingEagerCmd{cl, fence});
             cl = nullptr;
             fence = nullptr;
         }
     } catch (...) {
+        if (submitted) {
+            if (fence) {
+                (void)zeFenceHostSynchronize(fence, UINT64_MAX);
+            } else if (ctx_.ze_compute_queue()) {
+                (void)zeCommandQueueSynchronize(ctx_.ze_compute_queue(), UINT64_MAX);
+            }
+        }
         if (fence) (void)zeFenceDestroy(fence);
         if (cl) (void)zeCommandListDestroy(cl);
         throw;

@@ -184,12 +184,21 @@ Context::~Context() {
 
 void* Context::scratch_buffer(size_t bytes) {
     if (bytes == 0) return active_scratch_.aligned_ptr;
+    constexpr size_t kAlign = 256u;
+    const size_t max_bytes =
+        ext_scratch_alloc_ ? (SIZE_MAX - (2u * kAlign - 1u)) : (SIZE_MAX - (kAlign - 1u));
+    if (bytes > max_bytes) {
+        throw AurexException("Context::scratch_buffer: requested size overflows 256-byte alignment");
+    }
     if (bytes <= active_scratch_.usable_bytes && active_scratch_.aligned_ptr != nullptr) {
         return active_scratch_.aligned_ptr;
     }
     sync_compute();
-    constexpr size_t kAlign = 256u;
     const size_t alloc_bytes = (bytes + (kAlign - 1u)) & ~(kAlign - 1u);
+    if (active_scratch_.raw_ptr) {
+        // Reserve before device allocation so retiring active_scratch_ cannot throw after alloc.
+        retired_scratch_allocs_.reserve(retired_scratch_allocs_.size() + 1);
+    }
     ScratchAllocation next{};
     if (ext_scratch_alloc_) {
         // Request extra padding so external allocators with <256B alignment (e.g. 64B)
@@ -199,6 +208,10 @@ void* Context::scratch_buffer(size_t bytes) {
             throw AurexException("External scratch allocator returned null");
         }
         const uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
+        if (addr > UINTPTR_MAX - (kAlign - 1u)) {
+            ext_scratch_free_(raw, ext_scratch_user_);
+            throw AurexException("External scratch allocator returned overflowing address");
+        }
         const uintptr_t aligned_addr = (addr + (kAlign - 1u)) & ~uintptr_t{kAlign - 1u};
         next.raw_ptr = raw;
         next.aligned_ptr = reinterpret_cast<void*>(aligned_addr);
@@ -327,8 +340,15 @@ void Context::init_level_zero() {
         0,
         ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
         ZE_COMMAND_QUEUE_PRIORITY_NORMAL};
-    ze_check(zeCommandListCreateImmediate(ze_ctx_, ze_dev_, &copy_q_desc, &ze_copy_imm_),
-             "zeCommandListCreateImmediate(copy)");
+    const ze_result_t copy_res =
+        zeCommandListCreateImmediate(ze_ctx_, ze_dev_, &copy_q_desc, &ze_copy_imm_);
+    if (copy_res != ZE_RESULT_SUCCESS) {
+        if (ze_compute_q_) {
+            (void)zeCommandQueueDestroy(ze_compute_q_);
+            ze_compute_q_ = nullptr;
+        }
+        ze_check(copy_res, "zeCommandListCreateImmediate(copy)");
+    }
 }
 
 void Context::sync_compute() {
@@ -359,15 +379,41 @@ void Context::sync_copy() {
 }
 
 void Context::sync_all() {
-    sync_compute();
-    sync_copy();
+    std::exception_ptr first_exc;
+    try {
+        sync_compute();
+    } catch (...) {
+        first_exc = std::current_exception();
+    }
+    try {
+        sync_copy();
+    } catch (...) {
+        if (!first_exc) first_exc = std::current_exception();
+    }
+    if (first_exc) {
+        std::rethrow_exception(first_exc);
+    }
 }
 
 void Context::copy_async(void* dst, const void* src, size_t bytes,
                          ze_event_handle_t signal_event,
                          uint32_t num_wait_events,
                          ze_event_handle_t* wait_events) {
-    if (bytes == 0) return;
+    if (num_wait_events > 0 && !wait_events) {
+        throw AurexException("Context::copy_async: wait_events must not be null when num_wait_events > 0");
+    }
+    if (bytes == 0) {
+        // Still preserve event ordering and signal completion event so waiters never deadlock.
+        if (num_wait_events > 0) {
+            ze_check(zeCommandListAppendWaitOnEvents(ze_copy_imm_, num_wait_events, wait_events),
+                     "zeCommandListAppendWaitOnEvents(copy_engine_zero_bytes)");
+        }
+        if (signal_event) {
+            ze_check(zeCommandListAppendSignalEvent(ze_copy_imm_, signal_event),
+                     "zeCommandListAppendSignalEvent(copy_engine_zero_bytes)");
+        }
+        return;
+    }
     ze_check(zeCommandListAppendMemoryCopy(
                  ze_copy_imm_, dst, src, bytes, signal_event,
                  num_wait_events, wait_events),

@@ -78,6 +78,9 @@ PinnedHostBuffer::PinnedHostBuffer(Context& ctx, size_t bytes, size_t alignment)
     if (bytes_ == 0) {
         throw AurexException("PinnedHostBuffer size must be positive");
     }
+    if (alignment != 0 && !is_power_of_two(alignment)) {
+        throw AurexException("PinnedHostBuffer alignment must be a power of two");
+    }
     ze_host_mem_alloc_desc_t desc{
         ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
     ze_check(zeMemAllocHost(ze_ctx_, &desc, bytes_, alignment, &ptr_),
@@ -97,6 +100,9 @@ UncachedHostBuffer::UncachedHostBuffer(Context& ctx, size_t bytes, size_t alignm
     : ze_ctx_(ctx.ze_context()), bytes_(bytes) {
     if (bytes_ == 0) {
         throw AurexException("UncachedHostBuffer size must be positive");
+    }
+    if (alignment != 0 && !is_power_of_two(alignment)) {
+        throw AurexException("UncachedHostBuffer alignment must be a power of two");
     }
     ze_host_mem_alloc_desc_t desc{
         ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr,
@@ -130,15 +136,27 @@ EventPool::EventPool(Context& ctx, uint32_t capacity, bool host_visible,
     ze_check(zeEventPoolCreate(ctx.ze_context(), &pdesc, 1, &dev, &pool_),
              "zeEventPoolCreate");
 
-    events_.resize(capacity, nullptr);
-    for (uint32_t i = 0; i < capacity; ++i) {
-        ze_event_desc_t edesc{
-            ZE_STRUCTURE_TYPE_EVENT_DESC,
-            nullptr,
-            i,
-            host_visible ? ZE_EVENT_SCOPE_FLAG_HOST : ZE_EVENT_SCOPE_FLAG_DEVICE,
-            host_visible ? ZE_EVENT_SCOPE_FLAG_HOST : ZE_EVENT_SCOPE_FLAG_DEVICE};
-        ze_check(zeEventCreate(pool_, &edesc, &events_[i]), "zeEventCreate");
+    try {
+        events_.resize(capacity, nullptr);
+        for (uint32_t i = 0; i < capacity; ++i) {
+            ze_event_desc_t edesc{
+                ZE_STRUCTURE_TYPE_EVENT_DESC,
+                nullptr,
+                i,
+                host_visible ? ZE_EVENT_SCOPE_FLAG_HOST : ZE_EVENT_SCOPE_FLAG_DEVICE,
+                host_visible ? ZE_EVENT_SCOPE_FLAG_HOST : ZE_EVENT_SCOPE_FLAG_DEVICE};
+            ze_check(zeEventCreate(pool_, &edesc, &events_[i]), "zeEventCreate");
+        }
+    } catch (...) {
+        for (auto ev : events_) {
+            if (ev) (void)zeEventDestroy(ev);
+        }
+        events_.clear();
+        if (pool_) {
+            (void)zeEventPoolDestroy(pool_);
+            pool_ = nullptr;
+        }
+        throw;
     }
 }
 

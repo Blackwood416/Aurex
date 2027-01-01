@@ -859,6 +859,60 @@ void test_8_external_queue_wrapper(Context& primary_ctx) {
         sycl::free(d_buf, primary_ctx.sycl_queue());
         sycl::free(d_out, primary_ctx.sycl_queue());
     }
+    // Regression tests for 0-byte copy_async signaling, scratch_buffer overflow, and EventPool/HostBuffer validation.
+    {
+        auto expect_throws = [](auto&& fn, const char* msg) {
+            bool threw = false;
+            try {
+                fn();
+            } catch (const AurexException&) {
+                threw = true;
+            }
+            check_true(threw, msg);
+        };
+
+        // 1. 0-byte copy_async must still signal completion event (no deadlock) and respect wait_events
+        {
+            EventPool ep(primary_ctx, 3, /*host_visible=*/true);
+            ep.reset_all();
+            primary_ctx.copy_async(nullptr, nullptr, 0, ep.event(0));
+            ep.host_sync(0, 5'000'000'000ULL); // 5s timeout -> would fail/deadlock if unsignaled
+
+            // Chained 0-byte copy waiting on event(1) -> signals event(2)
+            ze_event_handle_t wait_ev = ep.event(1);
+            primary_ctx.copy_async(nullptr, nullptr, 0, ep.event(2), 1, &wait_ev);
+            ep.host_signal(1);
+            ep.host_sync(2, 5'000'000'000ULL);
+
+            expect_throws([&]() { primary_ctx.copy_async(nullptr, nullptr, 0, nullptr, 1, nullptr); },
+                          "copy_async with num_wait_events > 0 and null wait_events must throw");
+        }
+
+        // 2. scratch_buffer overflow checks (native and external paths)
+        {
+            void* before_ptr = primary_ctx.scratch_buffer(256);
+            check_true(before_ptr != nullptr, "native scratch_buffer(256) must succeed");
+            expect_throws([&]() { (void)primary_ctx.scratch_buffer(SIZE_MAX); },
+                          "scratch_buffer(SIZE_MAX) must throw overflow error");
+            expect_throws([&]() { (void)primary_ctx.scratch_buffer(SIZE_MAX - 100); },
+                          "scratch_buffer(SIZE_MAX - 100) must throw overflow error");
+            check_true(primary_ctx.scratch_buffer(256) == before_ptr,
+                       "failed overflow scratch_buffer must not corrupt active scratch");
+
+            Context ext_overflow(primary_ctx.sycl_queue(), alloc_fn, free_fn, &state);
+            expect_throws([&]() { (void)ext_overflow.scratch_buffer(SIZE_MAX - 300); },
+                          "external scratch_buffer(SIZE_MAX - 300) must throw overflow error");
+        }
+
+        // 3. EventPool & HostBuffer negative argument validation
+        {
+            expect_throws([&]() { EventPool bad(primary_ctx, 0); }, "EventPool(0) must throw");
+            expect_throws([&]() { PinnedHostBuffer bad(primary_ctx, 64, 3); },
+                          "PinnedHostBuffer non-power-of-two alignment must throw");
+            expect_throws([&]() { UncachedHostBuffer bad(primary_ctx, 64, 3); },
+                          "UncachedHostBuffer non-power-of-two alignment must throw");
+        }
+    }
     std::printf("  [PASS] Test 8 (shared ze_context, 256B external scratch, detach_external_scratch, ABI/l0)\n");
 }
 
