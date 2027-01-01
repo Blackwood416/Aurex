@@ -389,9 +389,9 @@ void run_hc_mlx4_test(Context& ctx, int rows, int group_dim, int lowrank, const 
         ++g_failures;
         return;
     }
-    detail::append_hc_decode_down_inject_mlx4_bf16_l0(ctx, cl, d_N, d_wd, d_sd, d_bd, d_wi, d_act, d_inj, lowrank, group_dim, kGroups, rows);
+    l0::append_hc_decode_down_inject_mlx4_bf16_l0(ctx, cl, d_N, d_wd, d_sd, d_bd, d_wi, d_act, d_inj, lowrank, group_dim, kGroups, rows);
     zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
-    detail::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, cl, d_act, d_wu, d_su, d_bu, d_N, d_x, lowrank, group_dim, kGroups, rows);
+    l0::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, cl, d_act, d_wu, d_su, d_bu, d_N, d_x, lowrank, group_dim, kGroups, rows);
     zeCommandListClose(cl);
     zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
     ctx.sync_compute();
@@ -519,9 +519,9 @@ void run_moe_mlx4_test(Context& ctx, int num_tokens, int top_k, int hidden, int 
     ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
     ze_command_list_handle_t cl = nullptr;
     zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
-    detail::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(ctx, cl, d_slots, d_map, d_rids, d_x, d_h, num_tokens, top_k, hidden, intermediate);
+    l0::append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(ctx, cl, d_slots, d_map, d_rids, d_x, d_h, num_tokens, top_k, hidden, intermediate);
     zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
-    detail::append_moe_mlx4_down_to_rank_routed_f32_l0(ctx, cl, d_slots, d_map, d_rids, d_h, d_down, num_tokens, top_k, intermediate, hidden);
+    l0::append_moe_mlx4_down_to_rank_routed_f32_l0(ctx, cl, d_slots, d_map, d_rids, d_h, d_down, num_tokens, top_k, intermediate, hidden);
     zeCommandListClose(cl);
     zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
     ctx.sync_compute();
@@ -902,7 +902,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
         ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
         ze_command_list_handle_t cl = nullptr;
         zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
-        detail::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, group_size);
+        l0::append_gemm_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, group_size);
         zeCommandListClose(cl);
         zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
         ctx.sync_compute();
@@ -980,7 +980,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
         ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
         ze_command_list_handle_t cl = nullptr;
         zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
-        detail::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, 64);
+        l0::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, 64);
         zeCommandListClose(cl);
         zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
         ctx.sync_compute();
@@ -1089,9 +1089,9 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
 
         BenchStats st = bench_l0_op(ctx, warmup, iters, batch, [&](ze_command_list_handle_t cl) {
             if (mode == 0) {
-                kname = detail::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs, vb, vx, vy, bits, gs);
+                kname = l0::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs, vb, vx, vy, bits, gs);
             } else if (mode == 1) {
-                kname = detail::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, gs);
+                kname = l0::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs, vb, vy, bits, gs);
             } else if (mode == 2) {
                 for (int off = 0; off < M; off += 4) {
                     const int chunk = std::min(4, M - off);
@@ -1099,10 +1099,10 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
                         static_cast<bf16*>(d_x) + static_cast<size_t>(off) * K, chunk, K, DType::BF16);
                     auto cy = TensorView::make_2d(
                         static_cast<bf16*>(d_y) + static_cast<size_t>(off) * N, chunk, N, DType::BF16);
-                    kname = detail::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs, vb, cx, cy, bits, gs);
+                    kname = l0::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs, vb, cx, cy, bits, gs);
                 }
             } else if (mode == 3) {
-                kname = detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vw, vs, vb, vx, vy, bits, gs);
+                kname = l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vw, vs, vb, vx, vy, bits, gs);
             } else if (mode == 4) {
                 for (int off = 0; off < M; off += 4) {
                     const int chunk = std::min(4, M - off);
@@ -1110,7 +1110,7 @@ void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, c
                         static_cast<bf16*>(d_x) + static_cast<size_t>(off) * K, chunk, K, DType::BF16);
                     auto cy = TensorView::make_2d(
                         static_cast<bf16*>(d_y) + static_cast<size_t>(off) * N, chunk, N, DType::BF16);
-                    kname = detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vw, vs, vb, cx, cy, bits, gs);
+                    kname = l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl, vw, vs, vb, cx, cy, bits, gs);
                 }
             }
         });
@@ -1452,9 +1452,9 @@ int main(int argc, char** argv) {
             ze_command_list_handle_t cl = nullptr;
             ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create f16");
             if (M <= 4) {
-                detail::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs16, vb16, vx, vy16, 8, gs);
+                l0::append_gemv_mlx_affine_bf16_l0(ctx, cl, vw, vs16, vb16, vx, vy16, 8, gs);
             } else {
-                detail::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs16, vb16, vy16, 8, gs);
+                l0::append_gemm_mlx_affine_bf16_l0(ctx, cl, vx, vw, vs16, vb16, vy16, 8, gs);
             }
             ze_check(zeCommandListClose(cl), "cl close f16");
             ctx.execute_command_list(cl, true);
@@ -1559,7 +1559,7 @@ int main(int argc, char** argv) {
             ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
             ze_command_list_handle_t cl = nullptr;
             ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create hc320");
-            detail::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, cl, dAct, dWp, dSc, dBi, dN, dX_l, lowrank, group_dim, groups, rows);
+            l0::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, cl, dAct, dWp, dSc, dBi, dN, dX_l, lowrank, group_dim, groups, rows);
             ze_check(zeCommandListClose(cl), "cl close hc320");
             ctx.execute_command_list(cl, true);
             zeCommandListDestroy(cl);
@@ -1575,7 +1575,7 @@ int main(int argc, char** argv) {
                 hc_decode_up_mix_mlx4_bf16(ctx, dAct + 1, dWp, dSc, dBi, dN, dX_e, 320, group_dim, 4, 1);
             }, "hc_decode_up_mix_mlx4_bf16 must reject unaligned act");
             expect_throws([&]() {
-                detail::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, nullptr, dAct, dWp, dSc, dBi, dN, dX_l, 320, group_dim, 4, 1);
+                l0::append_hc_decode_up_mix_mlx4_bf16_l0(ctx, nullptr, dAct, dWp, dSc, dBi, dN, dX_l, 320, group_dim, 4, 1);
             }, "append_hc_decode_up_mix_mlx4_bf16_l0 must reject null cmd_list");
 
             // Routed MoE: hidden==0 rejected; OOB router_ids guarded by total_experts/slot_capacity
@@ -1595,7 +1595,7 @@ int main(int argc, char** argv) {
                 moe_mlx4_gate_up_swiglu_routed_bf16(ctx, dSlots, dMap, dRids, dDummy, dH, 1, 2, 0, 32);
             }, "moe_mlx4_gate_up_swiglu_routed_bf16 must reject hidden == 0");
             expect_throws([&]() {
-                detail::append_moe_mlx4_down_to_rank_routed_f32_l0(ctx, nullptr, dSlots, dMap, dRids, dH, dAcc, 1, 2, 128, 128);
+                l0::append_moe_mlx4_down_to_rank_routed_f32_l0(ctx, nullptr, dSlots, dMap, dRids, dH, dAcc, 1, 2, 128, 128);
             }, "append_moe_mlx4_down_to_rank_routed_f32_l0 must reject null cmd_list");
 
             // Safe OOB execution with capacity bounds (must skip all invalid entries without faulting)
@@ -1611,15 +1611,15 @@ int main(int argc, char** argv) {
             auto vtids = TensorView::make_1d(dRids, 2, DType::I32);
             ze_command_list_handle_t cl2 = nullptr;
             ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl2), "cl create mlx val");
-            expect_throws([&]() { detail::append_embedding_lookup_mlx_affine_bf16_l0(ctx, cl2, vw, vs, vb, vtids, vy, 4, 64); },
+            expect_throws([&]() { l0::append_embedding_lookup_mlx_affine_bf16_l0(ctx, cl2, vw, vs, vb, vtids, vy, 4, 64); },
                           "append_embedding_lookup_mlx_affine_bf16_l0 must reject output size mismatch");
-            expect_throws([&]() { detail::append_gemv_mlx_affine_bf16_l0(ctx, cl2, vw, vs, vb, vx_bad, vy, 4, 64); },
+            expect_throws([&]() { l0::append_gemv_mlx_affine_bf16_l0(ctx, cl2, vw, vs, vb, vx_bad, vy, 4, 64); },
                           "append_gemv_mlx_affine_bf16_l0 must reject x K mismatch");
-            expect_throws([&]() { detail::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl2, vw, vs, vb, vx_bad, vy, 4, 64); },
+            expect_throws([&]() { l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0(ctx, cl2, vw, vs, vb, vx_bad, vy, 4, 64); },
                           "append_gemv_mlx_affine_gate_up_swiglu_bf16_l0 must reject x/y mismatch");
-            expect_throws([&]() { detail::append_gemm_mlx_affine_bf16_l0(ctx, cl2, vx_bad, vw, vs, vb, vy, 4, 64); },
+            expect_throws([&]() { l0::append_gemm_mlx_affine_bf16_l0(ctx, cl2, vx_bad, vw, vs, vb, vy, 4, 64); },
                           "append_gemm_mlx_affine_bf16_l0 must reject A K mismatch");
-            expect_throws([&]() { detail::append_gemv_mlx_affine_bf16_l0(ctx, nullptr, vw, vs, vb, vx_bad, vy, 4, 64); },
+            expect_throws([&]() { l0::append_gemv_mlx_affine_bf16_l0(ctx, nullptr, vw, vs, vb, vx_bad, vy, 4, 64); },
                           "append_gemv_mlx_affine_bf16_l0 must reject null cmd_list");
             zeCommandListDestroy(cl2);
             std::printf("[PASS] MLX Batch 2 Safety Regressions completed.\n");

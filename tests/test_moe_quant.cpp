@@ -126,7 +126,7 @@ void test_grouped_gemm_bf16(Context& ctx) {
 
         // 2. Native L0 Command List path
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_grouped_gemm_bf16_l0(ctx, cl, dA, dW, dOff, dC_l0, tc.trans_b, bp);
+            return l0::append_grouped_gemm_bf16_l0(ctx, cl, dA, dW, dOff, dC_l0, tc.trans_b, bp);
         });
 
         // CPU reference
@@ -318,7 +318,7 @@ void test_gemv_w8a16(Context& ctx) {
         ctx.sync_compute();
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_gemv_w8a16_bf16_l0(ctx, cl, dW, dSc, dX, dY_l0, tc.gs, zp_ptr, bp);
+            return l0::append_gemv_w8a16_bf16_l0(ctx, cl, dW, dSc, dX, dY_l0, tc.gs, zp_ptr, bp);
         });
 
         // CPU reference
@@ -468,7 +468,7 @@ void test_gemm_w8a16(Context& ctx) {
         ctx.sync_compute();
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_gemm_w8a16_bf16_l0(ctx, cl, dA, dW, dSc, dC_l, tc.gs, zp_ptr, bp);
+            return l0::append_gemm_w8a16_bf16_l0(ctx, cl, dA, dW, dSc, dC_l, tc.gs, zp_ptr, bp);
         });
 
         // Pre-dequantize to bf16 to match exact on-the-fly bf16 dpasw semantics
@@ -596,7 +596,7 @@ void test_gemm_w8a8(Context& ctx) {
         ctx.sync_compute();
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_gemm_w8a8_bf16_l0(ctx, cl, dA, dAs, dW, dWs, dC_l, bp);
+            return l0::append_gemm_w8a8_bf16_l0(ctx, cl, dA, dAs, dW, dWs, dC_l, bp);
         });
 
         // Exact integer dot + float scale/bias CPU reference
@@ -901,11 +901,11 @@ void test_hc_decode_esimd(Context& ctx) {
         ctx.sync_compute();
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(ctx, cl, dHl, dY, dInjI, dNormW, dNl, eps, rows, G, D, true);
+            l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(ctx, cl, dHl, dY, dInjI, dNormW, dNl, eps, rows, G, D, true);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc b1");
-            detail::append_hc_decode_down_inject_bf16_l0(ctx, cl, dNl, dWdown, dWinj, dActL, dInjL, L, D, G, rows);
+            l0::append_hc_decode_down_inject_bf16_l0(ctx, cl, dNl, dWdown, dWinj, dActL, dInjL, L, D, G, rows);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc b2");
-            return detail::append_hc_decode_up_mix_bf16_l0(ctx, cl, dActL, dWup, dNl, dXl, L, D, G, rows);
+            return l0::append_hc_decode_up_mix_bf16_l0(ctx, cl, dActL, dWup, dNl, dXl, L, D, G, rows);
         });
 
         std::vector<bf16> outXe(refX.size()), outXl(refX.size());
@@ -1021,10 +1021,10 @@ void test_hc_w8a16_ple_nf4_quant(Context& ctx) {
             ctx.sync_compute();
 
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                detail::append_hc_decode_down_inject_w8a16_bf16_l0(
+                l0::append_hc_decode_down_inject_w8a16_bf16_l0(
                     ctx, cl, dN, dWdQ, dSd, sc_dt, dWinj, dActL, dInjL, L, D, G, rows);
                 ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc_w8 b");
-                return detail::append_hc_decode_up_mix_w8a16_bf16_l0(
+                return l0::append_hc_decode_up_mix_w8a16_bf16_l0(
                     ctx, cl, dActL, dWuQ, dSu, sc_dt, dN, dXL, L, D, G, rows);
             });
 
@@ -1142,11 +1142,11 @@ void test_hc_w8a16_ple_nf4_quant(Context& ctx) {
             ctx.copy_sync(dHead, &init_head, sizeof(int));
 
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                detail::append_hc_inject_add_bf16_l0(ctx, cl, dRes, dY, dInj, DType::F32, rows, H, G);
+                l0::append_hc_inject_add_bf16_l0(ctx, cl, dRes, dY, dInj, DType::F32, rows, H, G);
                 ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "ple b0");
-                detail::append_ple_gate_value_bf16_l0(ctx, cl, dK, dQ, dV, dGV, rows, G, H);
+                l0::append_ple_gate_value_bf16_l0(ctx, cl, dK, dQ, dV, dGV, rows, G, H);
                 ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "ple b1");
-                return detail::append_ple_dilated_conv_silu_add_bf16_l0(
+                return l0::append_ple_dilated_conv_silu_add_bf16_l0(
                     ctx, cl, dGvN, dGV, dSt, 0, dHead, dCW, nullptr, dRes, rows, C);
             });
 
@@ -1173,7 +1173,7 @@ void test_hc_w8a16_ple_nf4_quant(Context& ctx) {
         ctx.copy_sync(dDst, hDst.data(), C * 2);
         ctx.copy_sync(dSrc, hSrc.data(), H * 2);
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_broadcast_add_rows_bf16_l0(ctx, cl, dDst, dSrc, G, H);
+            return l0::append_broadcast_add_rows_bf16_l0(ctx, cl, dDst, dSrc, G, H);
         });
         std::vector<bf16> outDst(C);
         ctx.copy_sync(outDst.data(), dDst, C * 2);
@@ -1299,7 +1299,7 @@ void test_hc_w8a16_ple_nf4_quant(Context& ctx) {
         ctx.sync_compute();
         auto* mirror = static_cast<int*>(arena.allocate(2 * topK * sizeof(int)));
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_router_softmax_topk256_bf16_l0(ctx, cl, dSc, dIdsL, dWL, 2, topK, true, mirror);
+            return l0::append_router_softmax_topk256_bf16_l0(ctx, cl, dSc, dIdsL, dWL, 2, topK, true, mirror);
         });
 
         std::vector<int> outIdsE(2 * topK), outIdsL(2 * topK);
@@ -1430,10 +1430,10 @@ void test_moe_nested256_esimd(Context& ctx) {
         ctx.sync_compute();
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            detail::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
+            l0::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
                 ctx, cl, dSlots, nullptr, nullptr, dNestedQmap, dX, dHl, activeN, H, I);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "moe b1");
-            return detail::append_moe_nf4_nested256_down_to_rank_f32_l0(
+            return l0::append_moe_nf4_nested256_down_to_rank_f32_l0(
                 ctx, cl, dSlots, nullptr, dRanks, nullptr, dNestedQmap, dHl, dDownL, activeN, topK, I, H);
         });
 
@@ -1548,7 +1548,7 @@ void test_gdn_decode_esimd(Context& ctx) {
         ctx.sync_compute();
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_gdn_decode_esimd_bf16_l0(
+            return l0::append_gdn_decode_esimd_bf16_l0(
                 ctx, cl, dLin, dConvW, dNormW, dALog, dDtBias,
                 dStateL, dConvL, dOutL, 0, dHead,
                 qH, vH, eps, scale, sigmoid_gate, true);
@@ -1667,9 +1667,9 @@ void test_moe_front_router_accum_esimd(Context& ctx) {
     ctx.sync_compute();
 
     run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-        detail::append_moe_front_fused_bf16_l0(ctx, cl, dRw, dSgw, dX, dScoresL, dSgL, dXhostL, H, E, 1);
+        l0::append_moe_front_fused_bf16_l0(ctx, cl, dRw, dSgw, dX, dScoresL, dSgL, dXhostL, H, E, 1);
         ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "front b1");
-        return detail::append_router_softmax_topk512_bf16_l0(ctx, cl, dScoresL, dIdsL, dWL, 1, topK, true);
+        return l0::append_router_softmax_topk512_bf16_l0(ctx, cl, dScoresL, dIdsL, dWL, 1, topK, true);
     });
 
     // CPU reference for front + topk
@@ -1750,7 +1750,7 @@ void test_moe_front_router_accum_esimd(Context& ctx) {
     moe_ordered_accumulate_bf16(ctx, dDown, dCpu, dR2R, dWE, dShOut, dSgE, dYe, topK, H);
     ctx.sync_compute();
     run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-        return detail::append_moe_ordered_accumulate_bf16_l0(ctx, cl, dDown, dCpu, dR2R, dWE, dShOut, dSgE, dYl, topK, H);
+        return l0::append_moe_ordered_accumulate_bf16_l0(ctx, cl, dDown, dCpu, dR2R, dWE, dShOut, dSgE, dYl, topK, H);
     });
 
     std::vector<bf16> outYe(H), outYl(H);
@@ -2643,13 +2643,13 @@ void test_phase2_llm_ext_ops(Context& ctx) {
         ctx.sync_compute();
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(ctx, cl, dHl, dY, dIj, dNw, dNl, eps, 1, G, D, true);
+            l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(ctx, cl, dHl, dY, dIj, dNw, dNl, eps, 1, G, D, true);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc35 b1");
-            detail::append_hc_decode_down_inject_bf16_l0(ctx, cl, dNl, dWd, dWi, dAl, dIl, L, D, G, 1);
+            l0::append_hc_decode_down_inject_bf16_l0(ctx, cl, dNl, dWd, dWi, dAl, dIl, L, D, G, 1);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc35 b2");
-            detail::append_hc_decode_up_mix_bf16_l0(ctx, cl, dAl, dWu, dNl, dXl, L, D, G, 1);
+            l0::append_hc_decode_up_mix_bf16_l0(ctx, cl, dAl, dWu, dNl, dXl, L, D, G, 1);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "hc35 b3");
-            return detail::append_router_softmax_topk256_bf16_l0(ctx, cl, dRs, dIdL, dWtL, 2, TopK, true);
+            return l0::append_router_softmax_topk256_bf16_l0(ctx, cl, dRs, dIdL, dWtL, 2, TopK, true);
         });
 
         std::vector<bf16> gXe(D), gXl(D);
@@ -2710,7 +2710,7 @@ void test_phase2_llm_ext_ops(Context& ctx) {
         ctx.copy_sync(dCtrl, &ctrl, sizeof(ctrl));
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_copy_row_by_ctrl_bf16_l0(ctx, cl, dSrc, dDst, dCtrl, RowElems, 2, 0);
+            return l0::append_copy_row_by_ctrl_bf16_l0(ctx, cl, dSrc, dDst, dCtrl, RowElems, 2, 0);
         });
         std::vector<bf16> hOut(Cap * RowElems);
         ctx.copy_sync(hOut.data(), dDst, hOut.size() * sizeof(bf16));
@@ -2765,12 +2765,12 @@ void test_phase2_llm_ext_ops(Context& ctx) {
         ctx.copy_sync(dHead, hHead, sizeof(hHead));
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            detail::append_gdn_decode_esimd_bf16_l0(ctx, cl, dLin, dCw, dNw, dAl, dDt, dSt1, dCv1, dO1, 0, &dHead[0], Q, V, 1e-6f, 0.0f, true, true);
+            l0::append_gdn_decode_esimd_bf16_l0(ctx, cl, dLin, dCw, dNw, dAl, dDt, dSt1, dCv1, dO1, 0, &dHead[0], Q, V, 1e-6f, 0.0f, true, true);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "gdn1 b");
-            return detail::append_gdn_decode_esimd_bf16_l0(ctx, cl, dLin + stride, dCw, dNw, dAl, dDt, dSt1, dCv1, dO1 + vdim, 0, &dHead[1], Q, V, 1e-6f, 0.0f, true, true);
+            return l0::append_gdn_decode_esimd_bf16_l0(ctx, cl, dLin + stride, dCw, dNw, dAl, dDt, dSt1, dCv1, dO1 + vdim, 0, &dHead[1], Q, V, 1e-6f, 0.0f, true, true);
         });
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            return detail::append_gdn_decode_2step_esimd_bf16_l0(ctx, cl, dLin, dCw, dNw, dAl, dDt, dSt2, dCv2, dO2, 0, &dHead[0], Q, V, 1e-6f, 0.0f, true, true);
+            return l0::append_gdn_decode_2step_esimd_bf16_l0(ctx, cl, dLin, dCw, dNw, dAl, dDt, dSt2, dCv2, dO2, 0, &dHead[0], Q, V, 1e-6f, 0.0f, true, true);
         });
 
         std::vector<bf16> o1(2 * vdim), o2(2 * vdim);
@@ -2838,10 +2838,10 @@ void test_phase2_llm_ext_ops(Context& ctx) {
 // Neither projection may silently route an integer (e.g. 2) through a bool overload.
 template<class T>
 concept AcceptsRoutedMode = requires(Context& ctx, ze_command_list_handle_t cl, T mode) {
-    detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+    l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
         ctx, cl, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 2, 8, 2048, 512, mode);
 } || requires(Context& ctx, ze_command_list_handle_t cl, T mode) {
-    detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+    l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
         ctx, cl, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 2, 8, 512, 2048, mode);
 };
 static_assert(!AcceptsRoutedMode<bool>);
@@ -2889,17 +2889,17 @@ void test_pair_replay(Context& ctx) {
     std::vector<bf16> input(2 * H), got_h(N * I);
     std::vector<float> got_y(N * H);
     int runs = 0;
-    using Mode = detail::RoutedMoeMode;
+    using Mode = l0::RoutedMoeMode;
     auto exercise = [&](int tokens, int top, Mode request, bool duplicates) {
         const bool supported = H == 2048 && I == 512 && tokens == 2 && top == K;
         const bool pair = supported && request == Mode::Pair;
         const bool gc2 = supported && request == Mode::TileCachedL1L2;
         GraphBuilder gb(ctx, arena);
         gb.custom_l0_node({}, {}, [&](ze_command_list_handle_t cl, const auto&, const auto&) {
-            auto gu = detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+            auto gu = l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
                 ctx, cl, slots, map, ids, zeros, x, h, tokens, top, H, I, request);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "pair replay barrier");
-            auto dn = detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+            auto dn = l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 ctx, cl, slots, map, ids, zeros, h, y, tokens, top, I, H, request);
             check_true(gu == (gc2 ? "esimd_moe_n256_gu_gc2_77" :
                               pair ? "esimd_moe_n256_gu_pair" : "esimd_moe_n256_gu_routed") &&
@@ -2965,10 +2965,10 @@ void test_pair_replay(Context& ctx) {
         exercise(2, K, Mode::Slot, true);
         // Check the original call syntax on a shape eligible for all three modes.
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            auto gu = detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+            auto gu = l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
                 ctx, cl, slots, map, ids, zeros, x, h, 2, K, H, I);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "default projection barrier");
-            auto dn = detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+            auto dn = l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 ctx, cl, slots, map, ids, zeros, h, y, 2, K, I, H);
             // Invalid modes must fail before either optimized dispatch or shape fallback.
             auto expect_invalid = [](auto append) {
@@ -2984,11 +2984,11 @@ void test_pair_replay(Context& ctx) {
             for (int tokens : {1, 2}) {
                 const auto invalid = static_cast<Mode>(99);
                 expect_invalid([&] {
-                    detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+                    l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
                         ctx, cl, slots, map, ids, zeros, x, h, tokens, K, H, I, invalid);
                 });
                 expect_invalid([&] {
-                    detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                    l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                         ctx, cl, slots, map, ids, zeros, h, y, tokens, K, I, H, invalid);
                 });
             }
@@ -3199,13 +3199,13 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
         ctx.sync_compute();
 
         run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-            detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+            l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
                 ctx, cl, dSlots, dSlotMap, dRouterIds, dQmap, dX, dHRtL, rows, topK, H, I,
-                detail::RoutedMoeMode::Pair);
+                l0::RoutedMoeMode::Pair);
             ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "routed b");
-            return detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+            return l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 ctx, cl, dSlots, dSlotMap, dRouterIds, dQmap, dHRtL, dDnRtL, rows, topK, I, H,
-                detail::RoutedMoeMode::Pair);
+                l0::RoutedMoeMode::Pair);
         });
 
         std::vector<bf16> hE(rows * topK * I), hL(hE.size());
@@ -3269,9 +3269,9 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             ctx.copy_sync(ids, route, sizeof(route));
             ctx.sycl_queue().memset(output, 0xff, y.size() * sizeof(float)).wait_and_throw();
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                return l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                     ctx, cl, slots, map, ids, zeros, input, output, 2, K, I, H,
-                    detail::RoutedMoeMode::Pair);
+                    l0::RoutedMoeMode::Pair);
             });
             ctx.copy_sync(y.data(), output, y.size() * sizeof(float));
             for (int j = 0; j < N; ++j) {
@@ -3377,7 +3377,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             ctx.sync_compute();
 
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                return l0::append_sdpa_decode_qsa_d256_ctrl_l0(
                     ctx, cl, dQ, dK, dV, is_int8 ? DType::I8 : DType::BF16,
                     dKs, dVs, with_gate ? dZ : nullptr, dOl, dPart, dCtrl,
                     rows, num_heads, num_kv, kv_cap, 32,
@@ -3498,7 +3498,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             for (auto& row : hCtrl) row.reserved0 = rope_delta;
             ctx.copy_sync(dCtrl, hCtrl, sizeof(hCtrl));
 
-            detail::KvStreamWriteDesc* dStream = nullptr;
+            l0::KvStreamWriteDesc* dStream = nullptr;
             void* dHostK = nullptr; void* dHostV = nullptr;
             float* dHostKs = nullptr; float* dHostVs = nullptr;
             int32_t* dPt = nullptr;
@@ -3517,7 +3517,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
                 hPt[start_pos >> 2] = 5; // mapped block 3 -> physical slot 5
                 dPt = static_cast<int32_t*>(arena.allocate(hPt.size() * 4));
                 ctx.copy_sync(dPt, hPt.data(), hPt.size() * 4);
-                detail::KvStreamWriteDesc hSd{};
+                l0::KvStreamWriteDesc hSd{};
                 hSd.host_k[0] = dHostK; hSd.host_v[0] = dHostV;
                 hSd.host_k_scale[0] = dHostKs; hSd.host_v_scale[0] = dHostVs;
                 hSd.page_table = dPt;
@@ -3525,13 +3525,13 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
                 hSd.segment_tokens = cap;
                 hSd.last_segment_tokens = cap;
                 hSd.num_segments = 1;
-                dStream = static_cast<detail::KvStreamWriteDesc*>(arena.allocate(sizeof(hSd)));
+                dStream = static_cast<l0::KvStreamWriteDesc*>(arena.allocate(sizeof(hSd)));
                 ctx.copy_sync(dStream, &hSd, sizeof(hSd));
             }
             ctx.sync_compute();
 
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+                return l0::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
                     ctx, cl, dQkv, dQn, dKn, dQ, dG, dK, dV,
                     is_i8 ? DType::I8 : DType::BF16, dKs, dVs, dStream, dCtrl,
                     rows, nhq, nhkv, D, rot, cap, theta, eps);
@@ -3652,7 +3652,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             ctx.sync_compute();
 
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_qsa_prepare_q_compress_k_ctrl_l0(
+                return l0::append_qsa_prepare_q_compress_k_ctrl_l0(
                     ctx, cl, dQk, dQn1, dKn1, dIdxK, dCompK, dQOut, dCtrl, 2, theta, /*tail_only=*/true);
             });
 
@@ -3713,7 +3713,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             }
             // Also verify K-only path compiles and executes cleanly (0 errors)
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_qsa_prepare_q_compress_k_ctrl_l0(
+                return l0::append_qsa_prepare_q_compress_k_ctrl_l0(
                     ctx, cl, dQk, nullptr, dKn1, dIdxK, dCompK, nullptr, dCtrl, 1, theta, /*tail_only=*/true);
             });
             check_true(errs == 0, "append_qsa_prepare_q_compress_k_ctrl_l0 mismatch");
@@ -3741,7 +3741,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
             ctx.sync_compute();
 
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_qsa_score_and_select_blocks_ctrl_l0(
+                return l0::append_qsa_score_and_select_blocks_ctrl_l0(
                     ctx, cl, dIq, dCk, dSc, dAb, dCtrl, 2, stride_sc, btopk);
             });
 
@@ -3830,8 +3830,8 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
                     ctx.copy_sync(dHostVs, hHKs.data(), hHKs.size() * 4);
                 }
 
-                detail::QsaKvStreamMapDesc hMap{dPt, dSb, dSs, dSr, dMb, dMs, dCtl, n_blks, n_slots};
-                detail::KvStreamWriteDesc hSd{};
+                l0::QsaKvStreamMapDesc hMap{dPt, dSb, dSs, dSr, dMb, dMs, dCtl, n_blks, n_slots};
+                l0::KvStreamWriteDesc hSd{};
                 hSd.host_k[0] = dHostK; hSd.host_v[0] = dHostV;
                 hSd.host_k_scale[0] = dHostKs; hSd.host_v_scale[0] = dHostVs;
                 hSd.page_table = dPt;
@@ -3839,8 +3839,8 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
                 hSd.segment_tokens = host_cap;
                 hSd.last_segment_tokens = host_cap;
                 hSd.num_segments = 1;
-                auto* dMap = static_cast<detail::QsaKvStreamMapDesc*>(arena.allocate(sizeof(hMap)));
-                auto* dSd = static_cast<detail::KvStreamWriteDesc*>(arena.allocate(sizeof(hSd)));
+                auto* dMap = static_cast<l0::QsaKvStreamMapDesc*>(arena.allocate(sizeof(hMap)));
+                auto* dSd = static_cast<l0::KvStreamWriteDesc*>(arena.allocate(sizeof(hSd)));
                 ctx.copy_sync(dMap, &hMap, sizeof(hMap));
                 ctx.copy_sync(dSd, &hSd, sizeof(hSd));
 
@@ -3861,7 +3861,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
                 ctx.sync_compute();
 
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_qsa_kv_stream_resolve_ctrl_l0(
+                    return l0::append_qsa_kv_stream_resolve_ctrl_l0(
                         ctx, cl, dMap, dSd, dSlotK, dSlotV, is_i8 ? DType::I8 : DType::BF16,
                         dSlotKs, dSlotVs, dLog, dRes, dCtrl, 2, kv_h, slot_toks, hd, btopk);
                 });
@@ -3891,7 +3891,7 @@ void test_wave1b_sampling_routed_qsa(Context& ctx) {
                 }
                 // Run a second time: all blocks must be hits (ctl[2] == 0)!
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_qsa_kv_stream_resolve_ctrl_l0(
+                    return l0::append_qsa_kv_stream_resolve_ctrl_l0(
                         ctx, cl, dMap, dSd, dSlotK, dSlotV, is_i8 ? DType::I8 : DType::BF16,
                         dSlotKs, dSlotVs, dLog, dRes, dCtrl, 2, kv_h, slot_toks, hd, btopk);
                 });
@@ -4258,16 +4258,16 @@ void test_wave1_to_3_tg_ops(Context& ctx) {
 
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
                 if (steps == 3) {
-                    detail::append_gdn_decode_3step_esimd_bf16_l0(
+                    l0::append_gdn_decode_3step_esimd_bf16_l0(
                         ctx, cl, dLin, dConvW, dNormW, dALog, dDtBias, dSL0, dCL0, dOL0,
                         0, dHead, q_heads, v_heads, eps, scale, sig_gate, /*commit_history=*/false);
                 } else {
-                    detail::append_gdn_decode_4step_esimd_bf16_l0(
+                    l0::append_gdn_decode_4step_esimd_bf16_l0(
                         ctx, cl, dLin, dConvW, dNormW, dALog, dDtBias, dSL0, dCL0, dOL0,
                         0, dHead, q_heads, v_heads, eps, scale, sig_gate, /*commit_history=*/false);
                 }
                 ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "b gdnk");
-                return detail::append_gdn_commit_conv_history_esimd_l0(
+                return l0::append_gdn_commit_conv_history_esimd_l0(
                     ctx, cl, dLin, dCL0, 0, dHead, q_heads, v_heads, steps);
             });
 
@@ -4339,7 +4339,7 @@ void test_wave1_to_3_tg_ops(Context& ctx) {
             ctx.copy_sync(dLogits, hLogits.data(), hLogits.size() * 2);
 
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_argmax_margin_rows_bf16_l0(
+                return l0::append_argmax_margin_rows_bf16_l0(
                     ctx, cl, dLogits, dScratch, dOut, hOutBuf.as<ArgmaxMarginResult>(), rows, V);
             });
 
@@ -4416,12 +4416,12 @@ void test_wave1_to_3_tg_ops(Context& ctx) {
         // Stage 0
         ze_check(zeCommandListAppendBarrier(cl, evGpu0, 0, nullptr), "mono sig0");
         ze_check(zeCommandListAppendWaitOnEvents(cl, 1, &evCpu0), "mono wait0");
-        detail::append_moe_ordered_accumulate_bf16_l0(
+        l0::append_moe_ordered_accumulate_bf16_l0(
             ctx, cl, dDown, hCpuVals, hR2r, hW, nullptr, nullptr, dOut0, topK, H);
         ze_check(zeCommandListAppendBarrier(cl, evGpu1, 0, nullptr), "mono sig1");
         // Stage 1 (reuses exact same hCpuVals/hR2r/hW addresses -> tests GPU L1/L2 uncached coherency!)
         ze_check(zeCommandListAppendWaitOnEvents(cl, 1, &evCpu1), "mono wait1");
-        detail::append_moe_ordered_accumulate_bf16_l0(
+        l0::append_moe_ordered_accumulate_bf16_l0(
             ctx, cl, dDown, hCpuVals, hR2r, hW, nullptr, nullptr, dOut1, topK, H);
         ze_check(zeCommandListAppendBarrier(cl, evDone, 0, nullptr), "mono done");
         ze_check(zeCommandListClose(cl), "mono cl close");
@@ -4463,8 +4463,8 @@ void test_wave1_to_3_tg_ops(Context& ctx) {
 
 enum class PairOrder { Reverse, Same, Shuffled };
 
-const char* routed_mode_name(detail::RoutedMoeMode mode) {
-    using Mode = detail::RoutedMoeMode;
+const char* routed_mode_name(l0::RoutedMoeMode mode) {
+    using Mode = l0::RoutedMoeMode;
     switch (mode) {
     case Mode::TileCachedL1L2: return "gc2_77";
     case Mode::Pair: return "pair";
@@ -4473,8 +4473,8 @@ const char* routed_mode_name(detail::RoutedMoeMode mode) {
 }
 
 template<class Bench>
-void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool reverse_pair, PairOrder order, detail::RoutedMoeMode candidate_mode) {
-    using Mode = detail::RoutedMoeMode;
+void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool reverse_pair, PairOrder order, l0::RoutedMoeMode candidate_mode) {
+    using Mode = l0::RoutedMoeMode;
     // Routed MoE Nested256 (H=2048, I=512, numE=8 and 16)
     for (int numE : {8, 16}) {
         arena.rewind(0);
@@ -4533,12 +4533,12 @@ void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool re
         char lbl[64];
         std::snprintf(lbl, sizeof(lbl), "moe_n256_gu (E=%d,H=2048,I=512)", numE);
         bench_l0(lbl, C, 32, double(numE) * (gu_wb + gu_cb), 40, [&](ze_command_list_handle_t cl, int c) {
-            detail::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
+            l0::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
                 ctx, cl, hSlots + c * numE, nullptr, numE > 8 ? hToks : nullptr, dQmap, dX, dH, numE, H, I);
         }, tokens_per_call);
         std::snprintf(lbl, sizeof(lbl), "moe_n256_dn (E=%d,I=512,H=2048)", numE);
         bench_l0(lbl, C, 32, double(numE) * (dn_wb + dn_cb), 40, [&](ze_command_list_handle_t cl, int c) {
-            detail::append_moe_nf4_nested256_down_to_rank_f32_l0(
+            l0::append_moe_nf4_nested256_down_to_rank_f32_l0(
                 ctx, cl, hSlots + c * numE, nullptr, hRanks, numE > 8 ? hToks : nullptr, dQmap, dH, dDn, numE, topK, I, H);
         }, tokens_per_call);
 
@@ -4576,11 +4576,11 @@ void bench_routed_moe(Context& ctx, DeviceArena& arena, Bench& bench_l0, bool re
                     const auto policy = candidate ? candidate_mode : Mode::Slot;
                     const int reads = hits - (policy == Mode::Pair ? shared : 0);
                     auto gu = [&](ze_command_list_handle_t cl, int c) {
-                        detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+                        l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
                             ctx, cl, hSlots + c * numE, dMap, dRids, dQmap, dX, dH, numE / topK, topK, H, I, policy);
                     };
                     auto dn = [&](ze_command_list_handle_t cl, int c) {
-                        detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+                        l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                             ctx, cl, hSlots + c * numE, dMap, dRids, dQmap, dH, dDn, numE / topK, topK, I, H, policy);
                     };
                     // Bytes are logical packed weights + codes, not DRAM counters.
@@ -4766,11 +4766,11 @@ static void test_batch2_moe_safety_regressions(Context& ctx) {
         ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
         ze_command_list_handle_t cl = nullptr;
         ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create b2");
-        expect_throws([&]() { detail::append_gemv_w8a16_bf16_l0(ctx, nullptr, dW, dS, dY, dY, 64); },
+        expect_throws([&]() { l0::append_gemv_w8a16_bf16_l0(ctx, nullptr, dW, dS, dY, dY, 64); },
                       "Batch2 append_gemv_w8a16_bf16_l0 must reject null cmd_list");
-        expect_throws([&]() { detail::append_gemv_w8a16_bf16_l0(ctx, cl, dW, dS, dX_bad, dY, 64); },
+        expect_throws([&]() { l0::append_gemv_w8a16_bf16_l0(ctx, cl, dW, dS, dX_bad, dY, 64); },
                       "Batch2 append_gemv_w8a16_bf16_l0 must reject mismatched x");
-        expect_throws([&]() { detail::append_gemm_w8a16_bf16_l0(ctx, cl, dX_bad, dW, dS, dY, 64); },
+        expect_throws([&]() { l0::append_gemm_w8a16_bf16_l0(ctx, cl, dX_bad, dW, dS, dY, 64); },
                       "Batch2 append_gemm_w8a16_bf16_l0 must reject mismatched A");
         zeCommandListDestroy(cl);
     }
@@ -4815,13 +4815,13 @@ int main(int argc, char** argv) {
         bool do_bench = false;
         PairOrder order = PairOrder::Reverse;
         bool do_bench_35b = false, pair_only = false, reverse_pair = false;
-        auto candidate_mode = detail::RoutedMoeMode::Pair;
+        auto candidate_mode = l0::RoutedMoeMode::Pair;
         for (int i = 1; i < argc; ++i) {
             const std::string arg(argv[i]);
             if (arg == "--bench") do_bench = true;
             if (arg == "--bench-gc2-77" || arg == "--bench-pair") {
-                const auto requested = arg == "--bench-gc2-77" ? detail::RoutedMoeMode::TileCachedL1L2
-                                                               : detail::RoutedMoeMode::Pair;
+                const auto requested = arg == "--bench-gc2-77" ? l0::RoutedMoeMode::TileCachedL1L2
+                                                               : l0::RoutedMoeMode::Pair;
                 if (pair_only && requested != candidate_mode)
                     throw AurexException("--bench-pair and --bench-gc2-77 are mutually exclusive");
                 pair_only = do_bench_35b = true;
@@ -4934,16 +4934,16 @@ int main(int argc, char** argv) {
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "hc_norm (H=2048,G=4) r=%d", rows);
                 bench_l0(lbl, 1, 80, rows * (G * D * 6 + D * 2) + G * D * 4, 81, [&](ze_command_list_handle_t cl, int) {
-                    detail::append_hc_inject_add_grouped_rms_norm_bf16_l0(ctx, cl, dH, dY, dInj, dNW, dN, 1e-6f, rows, G, D, true);
+                    l0::append_hc_inject_add_grouped_rms_norm_bf16_l0(ctx, cl, dH, dY, dInj, dNW, dN, 1e-6f, rows, G, D, true);
                 });
                 std::snprintf(lbl, sizeof(lbl), "hc_down (R=256,K=8192) r=%d", rows);
                 bench_l0(lbl, C, 40, (R + G) * G * D * 2.0, 81, [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_hc_decode_down_inject_bf16_l0(ctx, cl, dN, dWd + size_t(c) * R * G * D,
+                    l0::append_hc_decode_down_inject_bf16_l0(ctx, cl, dN, dWd + size_t(c) * R * G * D,
                         dWi + size_t(c) * G * G * D, dAct, dInj, R, D, G, rows);
                 });
                 std::snprintf(lbl, sizeof(lbl), "hc_up (D=2048,G=4,R=256) r=%d", rows);
                 bench_l0(lbl, C, 40, G * D * R * 2.0, 81, [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_hc_decode_up_mix_bf16_l0(ctx, cl, dAct, dWu + size_t(c) * G * D * R, dN, dX, R, D, G, rows);
+                    l0::append_hc_decode_up_mix_bf16_l0(ctx, cl, dAct, dWu + size_t(c) * G * D * R, dN, dX, R, D, G, rows);
                 });
                 auto* dWdq = static_cast<int8_t*>(arena.allocate(static_cast<size_t>(C) * R * G * D));
                 auto* dSdq = static_cast<bf16*>(arena.allocate(static_cast<size_t>(C) * R * (G * D / 64) * 2));
@@ -4951,14 +4951,14 @@ int main(int argc, char** argv) {
                 auto* dSuq = static_cast<bf16*>(arena.allocate(static_cast<size_t>(C) * G * D * (R / 64) * 2));
                 std::snprintf(lbl, sizeof(lbl), "hc_down_w8 (R=256,K=8192) r=%d", rows);
                 bench_l0(lbl, C, 40, R * G * D * 1.03125 + G * G * D * 2.0, 81, [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_hc_decode_down_inject_w8a16_bf16_l0(
+                    l0::append_hc_decode_down_inject_w8a16_bf16_l0(
                         ctx, cl, dN, dWdq + size_t(c) * R * G * D,
                         dSdq + size_t(c) * R * (G * D / 64), DType::BF16,
                         dWi + size_t(c) * G * G * D, dAct, dInj, R, D, G, rows);
                 });
                 std::snprintf(lbl, sizeof(lbl), "hc_up_w8 (D=2048,G=4,R=256) r=%d", rows);
                 bench_l0(lbl, C, 40, G * D * R * 1.03125, 81, [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_hc_decode_up_mix_w8a16_bf16_l0(
+                    l0::append_hc_decode_up_mix_w8a16_bf16_l0(
                         ctx, cl, dAct, dWuq + size_t(c) * G * D * R,
                         dSuq + size_t(c) * G * D * (R / 64), DType::BF16,
                         dN, dX, R, D, G, rows);
@@ -5031,9 +5031,9 @@ int main(int argc, char** argv) {
                         auto y_v = (rows == 1) ? TensorView::make_1d(dY, outN, DType::BF16)
                                                : TensorView::make_2d(dY, rows, outN, DType::BF16);
                         if (tc.gate_up) {
-                            detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(ctx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                            l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(ctx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
                         } else {
-                            detail::append_gemv_nf4_bf16_l0(ctx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
+                            l0::append_gemv_nf4_bf16_l0(ctx, cl, w_v, s_v, x_v, y_v, 64, nullptr);
                         }
                     });
                 }
@@ -5058,12 +5058,12 @@ int main(int argc, char** argv) {
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "moe_front (E=256,H=2048) r=%d", rows);
                 bench_l0(lbl, C, 64, double(rw_b + sg_b), 40, [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_moe_front_fused_bf16_l0(ctx, cl, dRw + size_t(c) * E * H,
+                    l0::append_moe_front_fused_bf16_l0(ctx, cl, dRw + size_t(c) * E * H,
                         dSgw + size_t(c) * H, dX, dSc, dSg, nullptr, H, E, rows);
                 });
                 std::snprintf(lbl, sizeof(lbl), "router_topk256 r=%d", rows);
                 bench_l0(lbl, 1, 80, double(rows * E * 2), 40, [&](ze_command_list_handle_t cl, int) {
-                    detail::append_router_softmax_topk256_bf16_l0(ctx, cl, dSc, dIds, dWts, rows, 8, true);
+                    l0::append_router_softmax_topk256_bf16_l0(ctx, cl, dSc, dIds, dWts, rows, 8, true);
                 });
             }
 
@@ -5091,13 +5091,13 @@ int main(int argc, char** argv) {
                 ctx.sycl_queue().wait_and_throw();
                 bench_l0("gdn_decode (q=16,v=32,D=128) 1-step", C, 48, double(st_b * 2), 30,
                          [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_gdn_decode_esimd_bf16_l0(ctx, cl, dLin, dCw, dNw, dAl, dDt,
+                    l0::append_gdn_decode_esimd_bf16_l0(ctx, cl, dLin, dCw, dNw, dAl, dDt,
                         dSt + size_t(c) * V * D * D, dCv + size_t(c) * 3 * qkv,
                         dOut, 0, dHead, Q, V, 1e-6f, 0.0f, true, true);
                 });
                 bench_l0("gdn_decode (q=16,v=32,D=128) 2-step", C, 48, double(st_b * 2), 30,
                          [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_gdn_decode_2step_esimd_bf16_l0(ctx, cl, dLin, dCw, dNw, dAl, dDt,
+                    l0::append_gdn_decode_2step_esimd_bf16_l0(ctx, cl, dLin, dCw, dNw, dAl, dDt,
                         dSt + size_t(c) * V * D * D, dCv + size_t(c) * 3 * qkv,
                         dOut, 0, dHead, Q, V, 1e-6f, 0.0f, true, true);
                 });
@@ -5142,14 +5142,14 @@ int main(int argc, char** argv) {
 
                 bench_l0("sdpa_qsa256 BF16+gate S=256 sp=32", C, 40, double(KV * 256 * D * 2 * 2), 10,
                          [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                    l0::append_sdpa_decode_qsa_d256_ctrl_l0(
                         ctx, cl, dQ, dKbf + size_t(c) * KV * 256 * D, dVbf + size_t(c) * KV * 256 * D,
                         DType::BF16, nullptr, nullptr, dZ, dO, dP, dCtrl256,
                         1, H, KV, 256, 32, 0, nullptr, 0, 1.0f / 16.0f);
                 });
                 bench_l0("sdpa_qsa256 I8+gate S=2051 sp=64", C, 40, double(KV * 2051 * D * 2), 10,
                          [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                    l0::append_sdpa_decode_qsa_d256_ctrl_l0(
                         ctx, cl, dQ, dKi8 + size_t(c) * KV * cap * D, dVi8 + size_t(c) * KV * cap * D,
                         DType::I8, dKs + size_t(c) * KV * cap, dVs + size_t(c) * KV * cap,
                         dZ, dO, dP, dCtrl2051,
@@ -5157,7 +5157,7 @@ int main(int argc, char** argv) {
                 });
                 bench_l0("sdpa_qsa256 I8+gate S=2051 sp=128", C, 40, double(KV * 2051 * D * 2), 10,
                          [&](ze_command_list_handle_t cl, int c) {
-                    detail::append_sdpa_decode_qsa_d256_ctrl_l0(
+                    l0::append_sdpa_decode_qsa_d256_ctrl_l0(
                         ctx, cl, dQ, dKi8 + size_t(c) * KV * cap * D, dVi8 + size_t(c) * KV * cap * D,
                         DType::I8, dKs + size_t(c) * KV * cap, dVs + size_t(c) * KV * cap,
                         dZ, dO, dP, dCtrl2051,

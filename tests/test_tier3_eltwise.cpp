@@ -594,101 +594,101 @@ void test_3_standalone_unary(Context& ctx) {
     // BF16 Unary (12 ops)
     check_unary_bf16("gelu_bf16", -3.0f, 3.0f,
                      [&](auto& x, auto& o) { gelu_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_gelu_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_gelu_bf16_l0(ctx, cl, x, o); },
                      ref_gelu_tanh);
     check_unary_bf16("gelu_erf_bf16", -3.0f, 3.0f,
                      [&](auto& x, auto& o) { gelu_erf_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_gelu_erf_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_gelu_erf_bf16_l0(ctx, cl, x, o); },
                      ref_gelu_erf);
     check_unary_bf16("relu_bf16", -3.0f, 3.0f,
                      [&](auto& x, auto& o) { relu_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_relu_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_relu_bf16_l0(ctx, cl, x, o); },
                      [](double v) { return std::max(v, 0.0); });
     check_unary_bf16("sigmoid_bf16", -4.0f, 4.0f,
                      [&](auto& x, auto& o) { sigmoid_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_sigmoid_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_sigmoid_bf16_l0(ctx, cl, x, o); },
                      ref_sigmoid);
     check_unary_bf16("tanh_bf16", -3.0f, 3.0f,
                      [&](auto& x, auto& o) { tanh_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_tanh_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_tanh_bf16_l0(ctx, cl, x, o); },
                      [](double v) { return std::tanh(v); });
     check_unary_bf16("exp_bf16", -2.0f, 2.0f,
                      [&](auto& x, auto& o) { exp_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_exp_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_exp_bf16_l0(ctx, cl, x, o); },
                      [](double v) { return std::exp(v); });
     check_unary_bf16("log_bf16", 0.1f, 5.0f,
                      [&](auto& x, auto& o) { log_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_log_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_log_bf16_l0(ctx, cl, x, o); },
                      [](double v) { return std::log(v); });
     check_unary_bf16("sqrt_bf16", 0.05f, 10.0f,
                      [&](auto& x, auto& o) { sqrt_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_sqrt_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_sqrt_bf16_l0(ctx, cl, x, o); },
                      [](double v) { return std::sqrt(v); });
     check_unary_bf16("rsqrt_bf16", 0.1f, 10.0f,
                      [&](auto& x, auto& o) { rsqrt_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_rsqrt_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_rsqrt_bf16_l0(ctx, cl, x, o); },
                      [](double v) { return 1.0 / std::sqrt(v); });
     check_unary_bf16("abs_bf16", -3.0f, 3.0f,
                      [&](auto& x, auto& o) { abs_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_abs_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_abs_bf16_l0(ctx, cl, x, o); },
                      [](double v) { return std::fabs(v); });
     check_unary_bf16("neg_bf16", -3.0f, 3.0f,
                      [&](auto& x, auto& o) { neg_bf16(ctx, x, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_neg_bf16_l0(ctx, cl, x, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_neg_bf16_l0(ctx, cl, x, o); },
                      [](double v) { return -v; });
     check_unary_bf16("clamp_bf16", -3.0f, 3.0f,
                      [&](auto& x, auto& o) { clamp_bf16(ctx, x, -0.75f, 1.25f, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_clamp_bf16_l0(ctx, cl, x, -0.75f, 1.25f, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_clamp_bf16_l0(ctx, cl, x, -0.75f, 1.25f, o); },
                      [](double v) { return std::min(std::max(v, -0.75), 1.25); });
     check_unary_bf16("scale_bf16", -3.0f, 3.0f,
                      [&](auto& x, auto& o) { scale_bf16(ctx, x, 1.75f, -0.4f, o); },
-                     [&](auto cl, auto& x, auto& o) { detail::append_scale_bf16_l0(ctx, cl, x, 1.75f, -0.4f, o); },
+                     [&](auto cl, auto& x, auto& o) { l0::append_scale_bf16_l0(ctx, cl, x, 1.75f, -0.4f, o); },
                      [](double v) { return v * 1.75 - 0.4; });
 
     // F32 Unary (11 ops)
     check_unary_f32("gelu_erf_f32", -3.0f, 3.0f,
                     [&](auto& x, auto& o) { gelu_erf_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_gelu_erf_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_gelu_erf_f32_l0(ctx, cl, x, o); },
                     ref_gelu_erf);
     check_unary_f32("relu_f32", -3.0f, 3.0f,
                     [&](auto& x, auto& o) { relu_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_relu_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_relu_f32_l0(ctx, cl, x, o); },
                     [](double v) { return std::max(v, 0.0); });
     check_unary_f32("sigmoid_f32", -4.0f, 4.0f,
                     [&](auto& x, auto& o) { sigmoid_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_sigmoid_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_sigmoid_f32_l0(ctx, cl, x, o); },
                     ref_sigmoid);
     check_unary_f32("tanh_f32", -3.0f, 3.0f,
                     [&](auto& x, auto& o) { tanh_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_tanh_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_tanh_f32_l0(ctx, cl, x, o); },
                     [](double v) { return std::tanh(v); });
     check_unary_f32("exp_f32", -2.0f, 2.0f,
                     [&](auto& x, auto& o) { exp_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_exp_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_exp_f32_l0(ctx, cl, x, o); },
                     [](double v) { return std::exp(v); });
     check_unary_f32("log_f32", 0.1f, 5.0f,
                     [&](auto& x, auto& o) { log_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_log_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_log_f32_l0(ctx, cl, x, o); },
                     [](double v) { return std::log(v); });
     check_unary_f32("sqrt_f32", 0.05f, 10.0f,
                     [&](auto& x, auto& o) { sqrt_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_sqrt_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_sqrt_f32_l0(ctx, cl, x, o); },
                     [](double v) { return std::sqrt(v); });
     check_unary_f32("rsqrt_f32", 0.1f, 10.0f,
                     [&](auto& x, auto& o) { rsqrt_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_rsqrt_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_rsqrt_f32_l0(ctx, cl, x, o); },
                     [](double v) { return 1.0 / std::sqrt(v); });
     check_unary_f32("abs_f32", -3.0f, 3.0f,
                     [&](auto& x, auto& o) { abs_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_abs_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_abs_f32_l0(ctx, cl, x, o); },
                     [](double v) { return std::fabs(v); });
     check_unary_f32("neg_f32", -3.0f, 3.0f,
                     [&](auto& x, auto& o) { neg_f32(ctx, x, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_neg_f32_l0(ctx, cl, x, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_neg_f32_l0(ctx, cl, x, o); },
                     [](double v) { return -v; });
     check_unary_f32("clamp_f32", -3.0f, 3.0f,
                     [&](auto& x, auto& o) { clamp_f32(ctx, x, -0.75f, 1.25f, o); },
-                    [&](auto cl, auto& x, auto& o) { detail::append_clamp_f32_l0(ctx, cl, x, -0.75f, 1.25f, o); },
+                    [&](auto cl, auto& x, auto& o) { l0::append_clamp_f32_l0(ctx, cl, x, -0.75f, 1.25f, o); },
                     [](double v) { return std::min(std::max(v, -0.75), 1.25); });
 
     std::printf("  [PASS] Test 3 (All Standalone Unary Ops BF16/F32, Eager + L0, Aligned + Odd: 0 errors)\n");
@@ -809,38 +809,38 @@ void test_4_standalone_binary(Context& ctx) {
 
     check_binary_bf16("sub_bf16", -2.0f, 2.0f,
                       [&](auto& a, auto& b, auto& o) { sub_bf16(ctx, a, b, o); },
-                      [&](auto cl, auto& a, auto& b, auto& o) { detail::append_sub_bf16_l0(ctx, cl, a, b, o); },
+                      [&](auto cl, auto& a, auto& b, auto& o) { l0::append_sub_bf16_l0(ctx, cl, a, b, o); },
                       [](double a, double b) { return a - b; });
     check_binary_f32("sub_f32", -2.0f, 2.0f,
                      [&](auto& a, auto& b, auto& o) { sub_f32(ctx, a, b, o); },
-                     [&](auto cl, auto& a, auto& b, auto& o) { detail::append_sub_f32_l0(ctx, cl, a, b, o); },
+                     [&](auto cl, auto& a, auto& b, auto& o) { l0::append_sub_f32_l0(ctx, cl, a, b, o); },
                      [](double a, double b) { return a - b; });
 
     check_binary_bf16("div_bf16", 0.4f, 3.0f,
                       [&](auto& a, auto& b, auto& o) { div_bf16(ctx, a, b, o); },
-                      [&](auto cl, auto& a, auto& b, auto& o) { detail::append_div_bf16_l0(ctx, cl, a, b, o); },
+                      [&](auto cl, auto& a, auto& b, auto& o) { l0::append_div_bf16_l0(ctx, cl, a, b, o); },
                       [](double a, double b) { return a / b; });
     check_binary_f32("div_f32", 0.4f, 3.0f,
                      [&](auto& a, auto& b, auto& o) { div_f32(ctx, a, b, o); },
-                     [&](auto cl, auto& a, auto& b, auto& o) { detail::append_div_f32_l0(ctx, cl, a, b, o); },
+                     [&](auto cl, auto& a, auto& b, auto& o) { l0::append_div_f32_l0(ctx, cl, a, b, o); },
                      [](double a, double b) { return a / b; });
 
     check_binary_bf16("max_bf16", -2.0f, 2.0f,
                       [&](auto& a, auto& b, auto& o) { max_bf16(ctx, a, b, o); },
-                      [&](auto cl, auto& a, auto& b, auto& o) { detail::append_max_bf16_l0(ctx, cl, a, b, o); },
+                      [&](auto cl, auto& a, auto& b, auto& o) { l0::append_max_bf16_l0(ctx, cl, a, b, o); },
                       [](double a, double b) { return std::max(a, b); });
     check_binary_f32("max_f32", -2.0f, 2.0f,
                      [&](auto& a, auto& b, auto& o) { max_f32(ctx, a, b, o); },
-                     [&](auto cl, auto& a, auto& b, auto& o) { detail::append_max_f32_l0(ctx, cl, a, b, o); },
+                     [&](auto cl, auto& a, auto& b, auto& o) { l0::append_max_f32_l0(ctx, cl, a, b, o); },
                      [](double a, double b) { return std::max(a, b); });
 
     check_binary_bf16("min_bf16", -2.0f, 2.0f,
                       [&](auto& a, auto& b, auto& o) { min_bf16(ctx, a, b, o); },
-                      [&](auto cl, auto& a, auto& b, auto& o) { detail::append_min_bf16_l0(ctx, cl, a, b, o); },
+                      [&](auto cl, auto& a, auto& b, auto& o) { l0::append_min_bf16_l0(ctx, cl, a, b, o); },
                       [](double a, double b) { return std::min(a, b); });
     check_binary_f32("min_f32", -2.0f, 2.0f,
                      [&](auto& a, auto& b, auto& o) { min_f32(ctx, a, b, o); },
-                     [&](auto cl, auto& a, auto& b, auto& o) { detail::append_min_f32_l0(ctx, cl, a, b, o); },
+                     [&](auto cl, auto& a, auto& b, auto& o) { l0::append_min_f32_l0(ctx, cl, a, b, o); },
                      [](double a, double b) { return std::min(a, b); });
 
     std::printf("  [PASS] Test 4 (All Standalone Binary Ops Sub/Div/Max/Min BF16/F32, Same + 1D R/L Bcast: 0 errors)\n");

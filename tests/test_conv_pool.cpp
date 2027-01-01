@@ -419,7 +419,7 @@ void test_conv2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, true) == 0, "conv2d_bf16 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_conv2d_bf16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                return l0::append_conv2d_bf16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), true) == 0, "conv2d_bf16 L0 0 errors");
@@ -450,7 +450,7 @@ void test_conv2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "conv2d_f32 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_conv2d_f32_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                return l0::append_conv2d_f32_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "conv2d_f32 L0 0 errors");
@@ -481,7 +481,7 @@ void test_conv2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "conv2d_f16 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_conv2d_f16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                return l0::append_conv2d_f16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "conv2d_f16 L0 0 errors");
@@ -540,7 +540,7 @@ void test_conv1d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, true) == 0, "conv1d_bf16 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_conv1d_bf16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                return l0::append_conv1d_bf16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), true) == 0, "conv1d_bf16 L0 0 errors");
@@ -569,7 +569,7 @@ void test_conv1d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "conv1d_f32 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_conv1d_f32_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                return l0::append_conv1d_f32_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "conv1d_f32 L0 0 errors");
@@ -624,7 +624,7 @@ void test_conv_transpose(Context& ctx, DeviceArena& arena) {
                 check_true(compare_vecs(hout_e, ref, c.name, true) == 0, "deconv1d_bf16 eager 0 errors");
 
                 std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_conv_transpose1d_bf16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                    return l0::append_conv_transpose1d_bf16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
                 });
                 ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
                 check_true(compare_vecs(hout_l0, ref, path.c_str(), true) == 0, "deconv1d_bf16 L0 0 errors");
@@ -653,7 +653,7 @@ void test_conv_transpose(Context& ctx, DeviceArena& arena) {
                 check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "deconv1d_f32 eager 0 errors");
 
                 std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_conv_transpose1d_f32_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                    return l0::append_conv_transpose1d_f32_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
                 });
                 ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
                 check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "deconv1d_f32 L0 0 errors");
@@ -708,7 +708,7 @@ void test_conv_transpose(Context& ctx, DeviceArena& arena) {
                 check_true(compare_vecs(hout_e, ref, c.name, true) == 0, "deconv2d_bf16 eager 0 errors");
 
                 std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_conv_transpose2d_bf16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                    return l0::append_conv_transpose2d_bf16_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
                 });
                 ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
                 check_true(compare_vecs(hout_l0, ref, path.c_str(), true) == 0, "deconv2d_bf16 L0 0 errors");
@@ -738,7 +738,7 @@ void test_conv_transpose(Context& ctx, DeviceArena& arena) {
                 check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "deconv2d_f32 eager 0 errors");
 
                 std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_conv_transpose2d_f32_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
+                    return l0::append_conv_transpose2d_f32_l0(ctx, cl, din, dw, c.use_bias ? &db : nullptr, dout_l0, c.p);
                 });
                 ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
                 check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "deconv2d_f32 L0 0 errors");
@@ -788,7 +788,7 @@ void test_pool2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, true) == 0, "pool2d_bf16 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_pool2d_bf16_l0(ctx, cl, din, dout_l0, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
+                return l0::append_pool2d_bf16_l0(ctx, cl, din, dout_l0, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), true) == 0, "pool2d_bf16 L0 0 errors");
@@ -811,7 +811,7 @@ void test_pool2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "pool2d_f32 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_pool2d_f32_l0(ctx, cl, din, dout_l0, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
+                return l0::append_pool2d_f32_l0(ctx, cl, din, dout_l0, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "pool2d_f32 L0 0 errors");
@@ -834,7 +834,7 @@ void test_pool2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "pool2d_f16 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_pool2d_f16_l0(ctx, cl, din, dout_l0, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
+                return l0::append_pool2d_f16_l0(ctx, cl, din, dout_l0, c.kind, c.kh, c.kw, c.sh, c.sw, c.ph, c.pw);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "pool2d_f16 L0 0 errors");
@@ -882,7 +882,7 @@ void test_resample2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, true) == 0, "resample2d_bf16 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_resample2d_bf16_l0(ctx, cl, din, dout_l0, c.mode, c.align_corners);
+                return l0::append_resample2d_bf16_l0(ctx, cl, din, dout_l0, c.mode, c.align_corners);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), true) == 0, "resample2d_bf16 L0 0 errors");
@@ -905,7 +905,7 @@ void test_resample2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref, c.name, false) == 0, "resample2d_f32 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_resample2d_f32_l0(ctx, cl, din, dout_l0, c.mode, c.align_corners);
+                return l0::append_resample2d_f32_l0(ctx, cl, din, dout_l0, c.mode, c.align_corners);
             });
             ctx.copy_sync(hout_l0.data(), dout_l0.data, dout_l0.nbytes());
             check_true(compare_vecs(hout_l0, ref, path.c_str(), false) == 0, "resample2d_f32 L0 0 errors");
@@ -934,7 +934,7 @@ void test_resample2d(Context& ctx, DeviceArena& arena) {
             check_true(compare_vecs(hout_e, ref_f16, c.name, true) == 0, "resample2d_f16 eager 0 errors");
 
             std::string path = run_l0_single(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_resample2d_f16_l0(ctx, cl, din_f16, dout_f16_l0, c.mode, c.align_corners);
+                return l0::append_resample2d_f16_l0(ctx, cl, din_f16, dout_f16_l0, c.mode, c.align_corners);
             });
             check_true(path.find("_f16") != std::string::npos, "resample2d_f16 L0 key must use _f16 suffix");
             ctx.copy_sync(hout_l0.data(), dout_f16_l0.data, dout_f16_l0.nbytes());

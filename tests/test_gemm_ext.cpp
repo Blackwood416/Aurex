@@ -1,4 +1,5 @@
 #include "aurex/aurex.hpp"
+#include "test_common.hpp"
 #include "aurex/ops_gemm_ext.hpp"
 
 #include <algorithm>
@@ -130,9 +131,9 @@ void test_gemm_2d(Context& ctx, DeviceArena& arena, const std::string& name,
     L0CmdListGuard cmd(ctx);
     std::string kernel_tag;
     if (is_nt) {
-        kernel_tag = detail::append_gemm_bf16_nt_l0(ctx, cmd.list, dA, dB, dC_l0, epi, bias_ptr, res_ptr, alpha);
+        kernel_tag = l0::append_gemm_bf16_nt_l0(ctx, cmd.list, dA, dB, dC_l0, epi, bias_ptr, res_ptr, alpha);
     } else {
-        kernel_tag = detail::append_gemm_bf16_ext_l0(ctx, cmd.list, dA, dB, dC_l0, epi, bias_ptr, res_ptr, alpha, false);
+        kernel_tag = l0::append_gemm_bf16_ext_l0(ctx, cmd.list, dA, dB, dC_l0, epi, bias_ptr, res_ptr, alpha, false);
     }
     cmd.close_and_run(ctx);
 
@@ -245,7 +246,7 @@ void test_bmm(Context& ctx, DeviceArena& arena, const std::string& name,
     // 2. Native L0 Command List path
     L0CmdListGuard cmd(ctx);
     const std::string kernel_tag =
-        detail::append_bmm_bf16_l0(ctx, cmd.list, dA, dB, dC_l0, trans_b, alpha, broadcast_b);
+        l0::append_bmm_bf16_l0(ctx, cmd.list, dA, dB, dC_l0, trans_b, alpha, broadcast_b);
     cmd.close_and_run(ctx);
 
     std::vector<bf16> out_eager(nC), out_l0(nC);
@@ -368,6 +369,54 @@ int main() {
         test_bmm(ctx, arena, "BMM 3D BcastB NT [4,64,128]@[1,64,128]T",    3, 4, 1,  64,  64, 128, true,  0.5f,   true);
         test_bmm(ctx, arena, "BMM 4D BcastB [2,3,65,33]@[1,1,33,45]",      4, 2, 3,  65,  45,  33, false, 1.0f,   true);
         test_bmm(ctx, arena, "BMM 3D Bcast2D [4,128,64]@[256,64]T",        3, 4, 1, 128, 256,  64, true,  1.0f,   true, true);
+
+        // GraphBuilder lowering coverage for gemm_bf16_nt, gemm_bf16_ext, bmm_bf16 via RAII test_common.hpp
+        {
+            aurex::test::TestRunner runner("gemm_ext_graph_lowering");
+            runner.run_case("GraphBuilder::gemm_bf16_nt + gemm_bf16_ext + bmm_bf16", [&]() {
+                DeviceArena gb_arena(ctx, 16u << 20);
+                const int M = 64, N = 64, K = 64;
+                aurex::test::ScopedDeviceBuffer<bf16> dA(ctx, M * K);
+                aurex::test::ScopedDeviceBuffer<bf16> dB(ctx, N * K);
+                aurex::test::ScopedDeviceBuffer<bf16> dOutNt(ctx, M * N);
+                aurex::test::ScopedDeviceBuffer<bf16> dOutExt(ctx, M * N);
+                aurex::test::ScopedDeviceBuffer<bf16> dBmmA(ctx, 2 * M * K);
+                aurex::test::ScopedDeviceBuffer<bf16> dBmmB(ctx, 2 * K * N);
+                aurex::test::ScopedDeviceBuffer<bf16> dBmmOut(ctx, 2 * M * N);
+                dA.upload(std::vector<bf16>(M * K, bf16(0.5f)));
+                dB.upload(std::vector<bf16>(N * K, bf16(0.5f)));
+                dBmmA.upload(std::vector<bf16>(2 * M * K, bf16(0.25f)));
+                dBmmB.upload(std::vector<bf16>(2 * K * N, bf16(0.5f)));
+
+                GraphBuilder gb(ctx, gb_arena);
+                auto tidA = gb.bind_external(TensorView::make_2d(dA.data(), M, K, DType::BF16));
+                auto tidB = gb.bind_external(TensorView::make_2d(dB.data(), N, K, DType::BF16, BLayout::ColMajorNT));
+                auto tidOutNt = gb.bind_external(TensorView::make_2d(dOutNt.data(), M, N, DType::BF16));
+                auto tidOutExt = gb.bind_external(TensorView::make_2d(dOutExt.data(), M, N, DType::BF16));
+                auto tidBmmA = gb.bind_external(TensorView::make_3d(dBmmA.data(), 2, M, K, DType::BF16));
+                auto tidBmmB = gb.bind_external(TensorView::make_3d(dBmmB.data(), 2, K, N, DType::BF16));
+                auto tidBmmOut = gb.bind_external(TensorView::make_3d(dBmmOut.data(), 2, M, N, DType::BF16));
+
+                gb.gemm_bf16_nt(tidA, tidB, tidOutNt, EpilogueKind::None, {}, {}, 1.0f);
+                gb.gemm_bf16_ext(tidA, tidB, tidOutExt, EpilogueKind::None, {}, {}, 0.5f, true);
+                gb.bmm_bf16(tidBmmA, tidBmmB, tidBmmOut, false, 1.0f, false);
+
+                ExecutableGraph g = gb.compile(false, false);
+                g.replay(true);
+                auto hNt = dOutNt.download();
+                auto hExt = dOutExt.download();
+                auto hBmm = dBmmOut.download();
+                runner.check(std::abs(static_cast<float>(hNt[0]) - 16.0f) < 0.25f, "GraphBuilder::gemm_bf16_nt value");
+                runner.check(std::abs(static_cast<float>(hExt[0]) - 8.0f) < 0.25f, "GraphBuilder::gemm_bf16_ext value");
+                runner.check(std::abs(static_cast<float>(hBmm[0]) - 8.0f) < 0.25f, "GraphBuilder::bmm_bf16 batch 0 value");
+                runner.check(std::abs(static_cast<float>(hBmm[M * N]) - 8.0f) < 0.25f, "GraphBuilder::bmm_bf16 batch 1 value");
+            });
+            if (runner.summarize() == 0) {
+                ++g_pass;
+            } else {
+                ++g_fail;
+            }
+        }
 
         std::printf("\n==========================================================================================\n");
         std::printf("  SUMMARY: %d PASSED, %d FAILED (total=%d)\n", g_pass, g_fail, g_pass + g_fail);

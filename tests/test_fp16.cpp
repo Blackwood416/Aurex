@@ -177,7 +177,7 @@ void test_gemm_f16(Context& ctx) {
 
         if (c.use_l0) {
             L0CmdList cl(ctx);
-            detail::append_gemm_f16_l0(ctx, cl.handle, dA, dB, dC, c.epi,
+            l0::append_gemm_f16_l0(ctx, cl.handle, dA, dB, dC, c.epi,
                                        needs_bias ? &dBias : nullptr,
                                        needs_res ? &dRes : nullptr);
             cl.close_and_run();
@@ -264,7 +264,7 @@ void test_gemv_f16(Context& ctx) {
 
         if (c.use_l0) {
             L0CmdList cl(ctx);
-            detail::append_gemv_f16_l0(ctx, cl.handle, dW, dX, dY);
+            l0::append_gemv_f16_l0(ctx, cl.handle, dW, dX, dY);
             cl.close_and_run();
         } else {
             gemv_f16(ctx, dW, dX, dY);
@@ -317,7 +317,7 @@ void test_norms_and_softmax_f16(Context& ctx) {
         const float eps = 1e-6f;
         for (int mode = 0; mode < 2; ++mode) {
             if (mode == 0) { rmsnorm_f16(ctx, dx, dw, dout, eps); ctx.sync_compute(); }
-            else { L0CmdList cl(ctx); detail::append_rmsnorm_f16_l0(ctx, cl.handle, dx, dw, dout, eps); cl.close_and_run(); }
+            else { L0CmdList cl(ctx); l0::append_rmsnorm_f16_l0(ctx, cl.handle, dx, dw, dout, eps); cl.close_and_run(); }
             ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
             int errs = 0;
             for (int r = 0; r < rows; ++r) {
@@ -336,7 +336,7 @@ void test_norms_and_softmax_f16(Context& ctx) {
         // 3b. FusedAddRMSNorm (Eager + L0)
         for (int mode = 0; mode < 2; ++mode) {
             if (mode == 0) { fused_add_rmsnorm_f16(ctx, dx, dr, dw, dy, dout, eps); ctx.sync_compute(); }
-            else { L0CmdList cl(ctx); detail::append_fused_add_rmsnorm_f16_l0(ctx, cl.handle, dx, dr, dw, dy, dout, eps); cl.close_and_run(); }
+            else { L0CmdList cl(ctx); l0::append_fused_add_rmsnorm_f16_l0(ctx, cl.handle, dx, dr, dw, dy, dout, eps); cl.close_and_run(); }
             ctx.copy_sync(hy.data(), dy.data, dy.nbytes());
             ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
             int errs = 0;
@@ -370,7 +370,7 @@ void test_norms_and_softmax_f16(Context& ctx) {
                     ctx.sync_compute();
                 } else {
                     L0CmdList cl(ctx);
-                    detail::append_layernorm_f16_l0(ctx, cl.handle, dx, hw_flag ? &dw : nullptr, hb_flag ? &db : nullptr, dout, ln_eps);
+                    l0::append_layernorm_f16_l0(ctx, cl.handle, dx, hw_flag ? &dw : nullptr, hb_flag ? &db : nullptr, dout, ln_eps);
                     cl.close_and_run();
                 }
                 ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
@@ -399,7 +399,7 @@ void test_norms_and_softmax_f16(Context& ctx) {
         // 3d. Softmax (Eager + L0)
         for (int mode = 0; mode < 2; ++mode) {
             if (mode == 0) { softmax_f16(ctx, dx, dout); ctx.sync_compute(); }
-            else { L0CmdList cl(ctx); detail::append_softmax_f16_l0(ctx, cl.handle, dx, dout); cl.close_and_run(); }
+            else { L0CmdList cl(ctx); l0::append_softmax_f16_l0(ctx, cl.handle, dx, dout); cl.close_and_run(); }
             ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
             int errs = 0;
             for (int r = 0; r < rows; ++r) {
@@ -452,7 +452,7 @@ void test_rope_f16(Context& ctx) {
 
         if (rc.use_l0) {
             L0CmdList cl(ctx);
-            detail::append_rope_f16_l0(ctx, cl.handle, dq, rc.with_k ? &dk : nullptr,
+            l0::append_rope_f16_l0(ctx, cl.handle, dq, rc.with_k ? &dk : nullptr,
                                        rc.hq, rc.hkv, rc.dim, rc.rot, rc.start_pos, theta);
             cl.close_and_run();
         } else {
@@ -524,7 +524,7 @@ void test_sdpa_decode_f16(Context& ctx) {
 
         if (c.use_l0) {
             L0CmdList cl(ctx);
-            detail::append_sdpa_decode_f16_l0(ctx, cl.handle, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
+            l0::append_sdpa_decode_f16_l0(ctx, cl.handle, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
             cl.close_and_run();
         } else {
             sdpa_decode_f16(ctx, dQ, dK, dV, dO, c.Hq, c.Hkv, c.S, c.maxS, 0.0f);
@@ -600,23 +600,23 @@ void test_eltwise_f16(Context& ctx) {
 
     for (int mode = 0; mode < 2; ++mode) {
         if (mode == 0) { residual_add_f16(ctx, da, db, dout); ctx.sync_compute(); }
-        else { L0CmdList cl(ctx); detail::append_residual_add_f16_l0(ctx, cl.handle, da, db, dout); cl.close_and_run(); }
+        else { L0CmdList cl(ctx); l0::append_residual_add_f16_l0(ctx, cl.handle, da, db, dout); cl.close_and_run(); }
         verify("residual_add_f16", [&](size_t i) { return static_cast<float>(ha[i]) + static_cast<float>(hb[i]); });
 
         if (mode == 0) { mul_f16(ctx, da, db, dout); ctx.sync_compute(); }
-        else { L0CmdList cl(ctx); detail::append_mul_f16_l0(ctx, cl.handle, da, db, dout); cl.close_and_run(); }
+        else { L0CmdList cl(ctx); l0::append_mul_f16_l0(ctx, cl.handle, da, db, dout); cl.close_and_run(); }
         verify("mul_f16", [&](size_t i) { return static_cast<float>(ha[i]) * static_cast<float>(hb[i]); });
 
         if (mode == 0) { bias_add_f16(ctx, da, dbi, dout); ctx.sync_compute(); }
-        else { L0CmdList cl(ctx); detail::append_bias_add_f16_l0(ctx, cl.handle, da, dbi, dout); cl.close_and_run(); }
+        else { L0CmdList cl(ctx); l0::append_bias_add_f16_l0(ctx, cl.handle, da, dbi, dout); cl.close_and_run(); }
         verify("bias_add_f16", [&](size_t i) { return static_cast<float>(ha[i]) + static_cast<float>(hbi[i % cols]); });
 
         if (mode == 0) { silu_f16(ctx, da, dout); ctx.sync_compute(); }
-        else { L0CmdList cl(ctx); detail::append_silu_f16_l0(ctx, cl.handle, da, dout); cl.close_and_run(); }
+        else { L0CmdList cl(ctx); l0::append_silu_f16_l0(ctx, cl.handle, da, dout); cl.close_and_run(); }
         verify("silu_f16", [&](size_t i) { double v = static_cast<float>(ha[i]); return v / (1.0 + std::exp(-v)); });
 
         if (mode == 0) { gelu_f16(ctx, da, dout); ctx.sync_compute(); }
-        else { L0CmdList cl(ctx); detail::append_gelu_f16_l0(ctx, cl.handle, da, dout); cl.close_and_run(); }
+        else { L0CmdList cl(ctx); l0::append_gelu_f16_l0(ctx, cl.handle, da, dout); cl.close_and_run(); }
         verify("gelu_f16", [&](size_t i) {
             double v = static_cast<float>(ha[i]);
             return 0.5 * v * (1.0 + std::tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
@@ -774,17 +774,17 @@ int main() {
             ze_command_list_desc_t cld{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
             ze_command_list_handle_t cl = nullptr;
             ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cld, &cl), "cl fp16 guard");
-            expect_th([&]() { detail::append_rmsnorm_f16_l0(ctx, nullptr, f16_2d, f16_1d, f16_2d, 1e-5f); }, "append_rmsnorm_f16_l0 null cl");
-            expect_th([&]() { detail::append_rmsnorm_f16_l0(ctx, cl, f32_2d, f16_1d, f16_2d, 1e-5f); }, "append_rmsnorm_f16_l0 wrong dtype");
-            expect_th([&]() { detail::append_fused_add_rmsnorm_f16_l0(ctx, cl, f16_2d, f32_2d, f16_1d, f16_2d, f16_2d, 1e-5f); }, "append_fused_add_rmsnorm_f16_l0 wrong dtype");
-            expect_th([&]() { detail::append_layernorm_f16_l0(ctx, cl, bad_tv, &f16_1d, nullptr, f16_2d, 1e-5f); }, "append_layernorm_f16_l0 invalid x");
-            expect_th([&]() { detail::append_softmax_f16_l0(ctx, cl, f16_1d, f16_2d); }, "append_softmax_f16_l0 1D x");
-            expect_th([&]() { detail::append_rope_f16_l0(ctx, cl, f16_2d, nullptr, 2, 0, 8, 9, 0, 10000.0f); }, "append_rope_f16_l0 rotary>head_dim");
-            expect_th([&]() { detail::append_residual_add_f16_l0(ctx, cl, f16_2d, f16_1d, f16_2d); }, "append_residual_add_f16_l0 numel mismatch");
-            expect_th([&]() { detail::append_mul_f16_l0(ctx, cl, f16_2d, f32_2d, f16_2d); }, "append_mul_f16_l0 dtype mismatch");
-            expect_th([&]() { detail::append_bias_add_f16_l0(ctx, cl, f16_2d, bad_tv, f16_2d); }, "append_bias_add_f16_l0 invalid bias");
-            expect_th([&]() { detail::append_silu_f16_l0(ctx, cl, f16_2d, f16_1d); }, "append_silu_f16_l0 shape mismatch");
-            expect_th([&]() { detail::append_gelu_f16_l0(ctx, cl, f32_2d, f16_2d); }, "append_gelu_f16_l0 dtype mismatch");
+            expect_th([&]() { l0::append_rmsnorm_f16_l0(ctx, nullptr, f16_2d, f16_1d, f16_2d, 1e-5f); }, "append_rmsnorm_f16_l0 null cl");
+            expect_th([&]() { l0::append_rmsnorm_f16_l0(ctx, cl, f32_2d, f16_1d, f16_2d, 1e-5f); }, "append_rmsnorm_f16_l0 wrong dtype");
+            expect_th([&]() { l0::append_fused_add_rmsnorm_f16_l0(ctx, cl, f16_2d, f32_2d, f16_1d, f16_2d, f16_2d, 1e-5f); }, "append_fused_add_rmsnorm_f16_l0 wrong dtype");
+            expect_th([&]() { l0::append_layernorm_f16_l0(ctx, cl, bad_tv, &f16_1d, nullptr, f16_2d, 1e-5f); }, "append_layernorm_f16_l0 invalid x");
+            expect_th([&]() { l0::append_softmax_f16_l0(ctx, cl, f16_1d, f16_2d); }, "append_softmax_f16_l0 1D x");
+            expect_th([&]() { l0::append_rope_f16_l0(ctx, cl, f16_2d, nullptr, 2, 0, 8, 9, 0, 10000.0f); }, "append_rope_f16_l0 rotary>head_dim");
+            expect_th([&]() { l0::append_residual_add_f16_l0(ctx, cl, f16_2d, f16_1d, f16_2d); }, "append_residual_add_f16_l0 numel mismatch");
+            expect_th([&]() { l0::append_mul_f16_l0(ctx, cl, f16_2d, f32_2d, f16_2d); }, "append_mul_f16_l0 dtype mismatch");
+            expect_th([&]() { l0::append_bias_add_f16_l0(ctx, cl, f16_2d, bad_tv, f16_2d); }, "append_bias_add_f16_l0 invalid bias");
+            expect_th([&]() { l0::append_silu_f16_l0(ctx, cl, f16_2d, f16_1d); }, "append_silu_f16_l0 shape mismatch");
+            expect_th([&]() { l0::append_gelu_f16_l0(ctx, cl, f32_2d, f16_2d); }, "append_gelu_f16_l0 dtype mismatch");
             zeCommandListDestroy(cl);
             std::printf("  [PASS] Test 9 (FP16 L0 wrapper validation guards: 0 errors)\n");
         }

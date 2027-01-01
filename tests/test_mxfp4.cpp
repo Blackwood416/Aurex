@@ -701,13 +701,13 @@ void test_l0_appenders(Context& ctx) {
     ze_command_list_handle_t cl = nullptr;
     ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "zeCommandListCreate");
 
-    detail::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, TensorView::make_1d(d_yv_l0, N, DType::BF16));
-    detail::append_gemm_mxfp4_bf16_l0(ctx, cl, va, vw, vs, TensorView::make_2d(d_cg_l0, M, N, DType::BF16));
-    detail::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl, d_slots, d_sel, d_tok, static_cast<const bf16*>(d_a), d_h_l0, 2, L, Eh, 16.0f);
-    detail::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, cl, d_slots, d_map, d_rid, static_cast<const bf16*>(d_a), d_hr_l0, 1, top_k, L, Eh, 16.0f);
+    l0::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, TensorView::make_1d(d_yv_l0, N, DType::BF16));
+    l0::append_gemm_mxfp4_bf16_l0(ctx, cl, va, vw, vs, TensorView::make_2d(d_cg_l0, M, N, DType::BF16));
+    l0::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl, d_slots, d_sel, d_tok, static_cast<const bf16*>(d_a), d_h_l0, 2, L, Eh, 16.0f);
+    l0::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, cl, d_slots, d_map, d_rid, static_cast<const bf16*>(d_a), d_hr_l0, 1, top_k, L, Eh, 16.0f);
     ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "zeCommandListAppendBarrier");
-    detail::append_moe_mxfp4_w2_to_rank_f32_l0(ctx, cl, d_slots, d_sel, d_rk, d_tok, d_h_l0, d_o_l0, 2, top_k, Eh, L);
-    detail::append_moe_mxfp4_w2_to_rank_routed_f32_l0(ctx, cl, d_slots, d_map, d_rid, d_hr_l0, d_or_l0, 1, top_k, Eh, L);
+    l0::append_moe_mxfp4_w2_to_rank_f32_l0(ctx, cl, d_slots, d_sel, d_rk, d_tok, d_h_l0, d_o_l0, 2, top_k, Eh, L);
+    l0::append_moe_mxfp4_w2_to_rank_routed_f32_l0(ctx, cl, d_slots, d_map, d_rid, d_hr_l0, d_or_l0, 1, top_k, Eh, L);
     ze_check(zeCommandListClose(cl), "zeCommandListClose");
     ctx.execute_command_list(cl, true);
     zeCommandListDestroy(cl);
@@ -775,8 +775,8 @@ void test_l0_appenders(Context& ctx) {
 
         ze_command_list_handle_t cl768 = nullptr;
         ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl768), "zeCommandListCreate(768)");
-        detail::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl768, d_s768, d_sel, d_tok, static_cast<const bf16*>(d_a), d_h768_l0, 2, L768, Eh256, 16.0f);
-        detail::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, cl768, d_s768, d_map, d_rid, static_cast<const bf16*>(d_a), d_hr768_l0, 1, top_k, L768, Eh256, 16.0f);
+        l0::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl768, d_s768, d_sel, d_tok, static_cast<const bf16*>(d_a), d_h768_l0, 2, L768, Eh256, 16.0f);
+        l0::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, cl768, d_s768, d_map, d_rid, static_cast<const bf16*>(d_a), d_hr768_l0, 1, top_k, L768, Eh256, 16.0f);
         ze_check(zeCommandListClose(cl768), "zeCommandListClose(768)");
         ctx.execute_command_list(cl768, true);
         zeCommandListDestroy(cl768);
@@ -1245,10 +1245,10 @@ void run_benchmarks(Context& ctx, const char* filter) {
             std::snprintf(n1, sizeof(n1), "l0dev_moe_w1_d%d", nd);
             std::snprintf(n2, sizeof(n2), "l0dev_moe_w2_d%d", nd);
             bench_l0(n1, moe_bytes_w1(nd), [&](ze_command_list_handle_t cl) {
-                detail::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl, d_slots, d_sel, d_tok, d_x, d_h, nd, L, Eh, 16.0f);
+                l0::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, cl, d_slots, d_sel, d_tok, d_x, d_h, nd, L, Eh, 16.0f);
             });
             bench_l0(n2, moe_bytes_w2(nd), [&](ze_command_list_handle_t cl) {
-                detail::append_moe_mxfp4_w2_to_rank_f32_l0(ctx, cl, d_slots, d_sel, d_rk, d_tok, d_h, d_acc, nd, kTopK, Eh, L);
+                l0::append_moe_mxfp4_w2_to_rank_f32_l0(ctx, cl, d_slots, d_sel, d_rk, d_tok, d_h, d_acc, nd, kTopK, Eh, L);
             });
         }
         // Dense GEMV 4096x4096 & 768x4096
@@ -1264,13 +1264,13 @@ void run_benchmarks(Context& ctx, const char* filter) {
             auto vy = TensorView::make_1d(dy, 4096, DType::BF16);
             const double b4 = 4096.0 * 4096 * 0.5 + 4096.0 * 128 + 4096.0 * 4;
             bench_l0("l0dev_gemv_r1_4096x4096", b4, [&](ze_command_list_handle_t cl) {
-                detail::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, vy);
+                l0::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, vy);
             });
             // Also M=512 GEMM
             bf16* da = alloc_bf16(512ULL * 4096);
             bf16* dc = static_cast<bf16*>(arena.allocate(512ULL * 4096 * 2, 64));
             bench_l0_tflops("l0dev_gemm_m512_4096x4096", 2.0 * 512 * 4096 * 4096, [&](ze_command_list_handle_t cl) {
-                detail::append_gemm_mxfp4_bf16_l0(ctx, cl,
+                l0::append_gemm_mxfp4_bf16_l0(ctx, cl,
                     TensorView::make_2d(da, 512, 4096, DType::BF16), vw, vs,
                     TensorView::make_2d(dc, 512, 4096, DType::BF16));
             });
@@ -1545,8 +1545,8 @@ int main(int argc, char** argv) {
             expect_th([&]() { grouped_mxfp4_w1_clamped_relu2_bf16(ctx, d_x + 1, d_slots, d_i, d_h, 1, 1, 64, 64, 16.0f); }, "grouped_w1 rejects unaligned A");
             expect_th([&]() { grouped_mxfp4_w2_f32(ctx, d_x + 1, d_slots, d_i, d_f, 1, 1, 64, 64); }, "grouped_w2 rejects unaligned A");
             expect_th([&]() { grouped_mxfp4_w2_col_f32(ctx, d_x + 1, d_slots, d_i, d_f, 1, 1, 64, 64); }, "grouped_w2_col rejects unaligned A");
-            expect_th([&]() { detail::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, nullptr, d_slots, d_i, d_i, d_x, d_h, 1, 256, 64, 16.0f); }, "l0 moe_w1 rejects null cmd_list");
-            expect_th([&]() { detail::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, nullptr, d_slots, d_i, d_i, d_x, d_h, 1, 1, 256, 64, pinf); }, "l0 moe_w1_routed rejects +inf/null");
+            expect_th([&]() { l0::append_moe_mxfp4_w1_clamped_relu2_bf16_l0(ctx, nullptr, d_slots, d_i, d_i, d_x, d_h, 1, 256, 64, 16.0f); }, "l0 moe_w1 rejects null cmd_list");
+            expect_th([&]() { l0::append_moe_mxfp4_w1_clamped_relu2_routed_bf16_l0(ctx, nullptr, d_slots, d_i, d_i, d_x, d_h, 1, 1, 256, 64, pinf); }, "l0 moe_w1_routed rejects +inf/null");
 
             // 3. append_gemv_mxfp4_bf16_l0 supports rows > 4 via GemvMxfp4FallbackKernel
             const int rows = 5, N = 64, K = 256;
@@ -1573,7 +1573,7 @@ int main(int argc, char** argv) {
             ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
             ze_command_list_handle_t cl = nullptr;
             ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create mxfp4 r5");
-            detail::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, vyl);
+            l0::append_gemv_mxfp4_bf16_l0(ctx, cl, vw, vs, vx, vyl);
             ze_check(zeCommandListClose(cl), "cl close mxfp4 r5");
             ctx.execute_command_list(cl, true);
             zeCommandListDestroy(cl);

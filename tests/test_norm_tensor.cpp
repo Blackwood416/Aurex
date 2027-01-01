@@ -127,7 +127,7 @@ void test_layernorm(Context& ctx, DeviceArena& arena) {
             const TensorView* pb = c.has_b ? &db : nullptr;
             if (c.use_l0) {
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_layernorm_bf16_l0(ctx, cl, dx, pw, pb, do_tv, eps);
+                    return l0::append_layernorm_bf16_l0(ctx, cl, dx, pw, pb, do_tv, eps);
                 });
             } else {
                 layernorm_bf16(ctx, dx, pw, pb, do_tv, eps);
@@ -175,7 +175,7 @@ void test_layernorm(Context& ctx, DeviceArena& arena) {
             const TensorView* pb = c.has_b ? &db : nullptr;
             if (c.use_l0) {
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_layernorm_f32_l0(ctx, cl, dx, pw, pb, do_tv, eps);
+                    return l0::append_layernorm_f32_l0(ctx, cl, dx, pw, pb, do_tv, eps);
                 });
             } else {
                 layernorm_f32(ctx, dx, pw, pb, do_tv, eps);
@@ -268,7 +268,7 @@ void test_groupnorm(Context& ctx, DeviceArena& arena) {
             const TensorView* pb = c.has_b ? &db : nullptr;
             if (c.use_l0) {
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_groupnorm_bf16_l0(ctx, cl, dx, c.G, pw, pb, do_tv, eps);
+                    return l0::append_groupnorm_bf16_l0(ctx, cl, dx, c.G, pw, pb, do_tv, eps);
                 });
             } else {
                 groupnorm_bf16(ctx, dx, c.G, pw, pb, do_tv, eps);
@@ -322,7 +322,7 @@ void test_groupnorm(Context& ctx, DeviceArena& arena) {
             const TensorView* pb = c.has_b ? &db : nullptr;
             if (c.use_l0) {
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_groupnorm_f32_l0(ctx, cl, dx, c.G, pw, pb, do_tv, eps);
+                    return l0::append_groupnorm_f32_l0(ctx, cl, dx, c.G, pw, pb, do_tv, eps);
                 });
             } else {
                 groupnorm_f32(ctx, dx, c.G, pw, pb, do_tv, eps);
@@ -395,7 +395,7 @@ void test_softmax_bf16(Context& ctx, DeviceArena& arena) {
 
         if (c.use_l0) {
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_softmax_bf16_l0(ctx, cl, dx, do_tv);
+                return l0::append_softmax_bf16_l0(ctx, cl, dx, do_tv);
             });
         } else {
             softmax_bf16(ctx, dx, do_tv);
@@ -476,7 +476,7 @@ void test_reduce(Context& ctx, DeviceArena& arena) {
             ctx.copy_sync(din.data, hx.data(), din.nbytes());
             if (c.use_l0) {
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_reduce_bf16_l0(ctx, cl, din, dout, c.axis, c.op);
+                    return l0::append_reduce_bf16_l0(ctx, cl, din, dout, c.axis, c.op);
                 });
             } else {
                 reduce_bf16(ctx, din, dout, c.axis, c.op);
@@ -510,7 +510,7 @@ void test_reduce(Context& ctx, DeviceArena& arena) {
             ctx.copy_sync(din.data, hx_f.data(), din.nbytes());
             if (c.use_l0) {
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_reduce_f32_l0(ctx, cl, din, dout, c.axis, c.op);
+                    return l0::append_reduce_f32_l0(ctx, cl, din, dout, c.axis, c.op);
                 });
             } else {
                 reduce_f32(ctx, din, dout, c.axis, c.op);
@@ -565,7 +565,7 @@ void test_transpose_permute(Context& ctx, DeviceArena& arena) {
             ctx.copy_sync(din.data, hin.data(), hin.size());
             if (odd) {
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_transpose_2d_l0(ctx, cl, din, dout);
+                    return l0::append_transpose_2d_l0(ctx, cl, din, dout);
                 });
             } else {
                 transpose_2d(ctx, din, dout);
@@ -634,7 +634,7 @@ void test_transpose_permute(Context& ctx, DeviceArena& arena) {
         ctx.copy_sync(din.data, hin.data(), hin.size());
         if (c.use_l0) {
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_permute_l0(ctx, cl, din, dout, c.perm);
+                return l0::append_permute_l0(ctx, cl, din, dout, c.perm);
             });
         } else {
             permute(ctx, din, dout, c.perm);
@@ -711,7 +711,7 @@ void test_cast_tensor(Context& ctx, DeviceArena& arena) {
             const bool use_l0 = (combo_idx & 1) != 0;
             if (use_l0) {
                 run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                    return detail::append_cast_tensor_l0(ctx, cl, din, dout);
+                    return l0::append_cast_tensor_l0(ctx, cl, din, dout);
                 });
             } else {
                 cast_tensor(ctx, din, dout);
@@ -813,7 +813,7 @@ void test_concat(Context& ctx, DeviceArena& arena) {
 
         if (c.use_l0) {
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                return detail::append_concat_l0(ctx, cl, ins, dout, c.axis);
+                return l0::append_concat_l0(ctx, cl, ins, dout, c.axis);
             });
         } else {
             concat(ctx, ins, dout, c.axis);
@@ -873,9 +873,9 @@ void test_rms_unit_and_fused_3in1(Context& ctx, DeviceArena& arena) {
         const float peps = 1e-8f, neps = 1e-5f;
         if (use_l0) {
             run_l0_once(ctx, [&](ze_command_list_handle_t cl) {
-                detail::append_rms_norm_unit_offset_bf16_l0(ctx, cl, vp, &vpw, vr, peps, true);
+                l0::append_rms_norm_unit_offset_bf16_l0(ctx, cl, vp, &vpw, vr, peps, true);
                 zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
-                return detail::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
+                return l0::append_post_norm_add_pre_norm_unit_offset_bf16_l0(
                     ctx, cl, vp, &vpw, vh, &vnw, &vn, peps, neps, true, unit_next);
             });
         } else {

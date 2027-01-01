@@ -126,7 +126,8 @@ def is_compute_intensive(c) -> bool:
 
 
 def parse_suite(suite_tag: str, path: str):
-    lines = open(path, encoding="utf-8", errors="ignore").read().splitlines()
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        lines = f.read().splitlines()
     suite_header = None
     cur_sec = None
     rows = []

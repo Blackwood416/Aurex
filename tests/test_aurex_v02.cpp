@@ -416,8 +416,8 @@ void test_a2b_sdpa_gqa_splitk(Context& ctx) {
         auto dK = TensorView::make_3d(arena.allocate(hK.size() * 2, 256), Hkv, kv_stride, D, DType::BF16);
         auto dV = TensorView::make_3d(arena.allocate(hV.size() * 2, 256), Hkv, kv_stride, D, DType::BF16);
         auto dO = TensorView::make_2d(arena.allocate(hO.size() * 2, 256), seq_q, Hq * D, DType::BF16);
-        const int num_splits = detail::sdpa_gqa_splitk_num_splits(seq_q, 0);
-        const size_t scratch_bytes = detail::sdpa_gqa_splitk_scratch_bytes(Hq, seq_q, num_splits);
+        const int num_splits = l0::sdpa_gqa_splitk_num_splits(seq_q, 0);
+        const size_t scratch_bytes = l0::sdpa_gqa_splitk_scratch_bytes(Hq, seq_q, num_splits);
         void* dScratch = arena.allocate(scratch_bytes, 256);
         int32_t* d_pos = static_cast<int32_t*>(arena.allocate(sizeof(int32_t), 256));
 
@@ -435,7 +435,7 @@ void test_a2b_sdpa_gqa_splitk(Context& ctx) {
         auto tO = gb.bind_external(dO);
         gb.custom_l0_node({tQ, tK, tV, tG}, {tO},
                           [&](ze_command_list_handle_t cl, const std::vector<void*>&, const std::vector<void*>&) {
-                              (void)detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(
+                              (void)l0::append_sdpa_gqa_splitk_bf16_ctrl_l0(
                                   ctx, cl, dQ, dK, dV, dO, d_pos, Hq, Hkv, seq_q, kv_stride,
                                   0.0f, 0, &dG, dScratch);
                           },
@@ -2972,7 +2972,7 @@ void test_f6_batch2_safety_regressions(Context& ctx) {
             ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
             ze_command_list_handle_t cl = nullptr;
             ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create f6");
-            (void)detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(ctx, cl, dWp, dSc, dX, dY_l0, group_size, nullptr);
+            (void)l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(ctx, cl, dWp, dSc, dX, dY_l0, group_size, nullptr);
             ze_check(zeCommandListClose(cl), "cl close f6");
             ctx.execute_command_list(cl, true);
             zeCommandListDestroy(cl);
@@ -3007,9 +3007,9 @@ void test_f6_batch2_safety_regressions(Context& ctx) {
                       "F6-1: gemv_nf4_bf16 must reject quant_map < 16");
         expect_throws([&]() { gemv_nf4_gate_up_swiglu_bf16(ctx, dWpOdd, dScOdd, dX, dYgu, 64, nullptr); },
                       "F6-1: gemv_nf4_gate_up_swiglu_bf16 must reject odd W rows");
-        expect_throws([&]() { detail::append_gemv_nf4_bf16_l0(ctx, nullptr, dWp, dSc, dX, dY, 64, nullptr); },
+        expect_throws([&]() { l0::append_gemv_nf4_bf16_l0(ctx, nullptr, dWp, dSc, dX, dY, 64, nullptr); },
                       "F6-1: append_gemv_nf4_bf16_l0 must reject null cmd_list");
-        expect_throws([&]() { detail::append_gemv_nf4_gate_up_swiglu_bf16_l0(ctx, nullptr, dWp, dSc, dX, dYgu, 64, nullptr); },
+        expect_throws([&]() { l0::append_gemv_nf4_gate_up_swiglu_bf16_l0(ctx, nullptr, dWp, dSc, dX, dYgu, 64, nullptr); },
                       "F6-1: append_gemv_nf4_gate_up_swiglu_bf16_l0 must reject null cmd_list");
         expect_throws([&]() { detail::append_gemm_int4_bf16_l0(ctx, nullptr, dX, dWp, dSc, dY, 64); },
                       "F6-1: append_gemm_int4_bf16_l0 must reject null cmd_list");
@@ -3062,7 +3062,7 @@ void test_f6_batch2_safety_regressions(Context& ctx) {
                       "F6-2: gemm_bf16_ext must reject Btile192");
         expect_throws([&]() { gemm_bf16_ext(ctx, dA, dB, dC, static_cast<EpilogueKind>(99), nullptr, nullptr, 1.0f, false); },
                       "F6-2: gemm_bf16_ext must reject invalid EpilogueKind");
-        expect_throws([&]() { detail::append_gemm_bf16_ext_l0(ctx, nullptr, dA, dB, dC, EpilogueKind::GELU, nullptr, nullptr, 1.0f, false); },
+        expect_throws([&]() { l0::append_gemm_bf16_ext_l0(ctx, nullptr, dA, dB, dC, EpilogueKind::GELU, nullptr, nullptr, 1.0f, false); },
                       "F6-2: append_gemm_bf16_ext_l0 must reject null cmd_list");
 
         // gemm_f16: invalid EpilogueKind & null L0 cmd_list
@@ -3071,7 +3071,7 @@ void test_f6_batch2_safety_regressions(Context& ctx) {
         auto dCf16 = TensorView::make_2d(arena.allocate(128 * 256 * 2), 128, 256, DType::F16);
         expect_throws([&]() { gemm_f16(ctx, dAf16, dBf16, dCf16, static_cast<EpilogueKind>(99)); },
                       "F6-2: gemm_f16 must reject invalid EpilogueKind");
-        expect_throws([&]() { detail::append_gemm_f16_l0(ctx, nullptr, dAf16, dBf16, dCf16); },
+        expect_throws([&]() { l0::append_gemm_f16_l0(ctx, nullptr, dAf16, dBf16, dCf16); },
                       "F6-2: append_gemm_f16_l0 must reject null cmd_list");
     }
 
@@ -3115,10 +3115,10 @@ void test_f7_p2_safety_regressions(Context& ctx) {
                       "F7-1: splitk must reject multi-token sliding wrap aliasing");
         auto* d_sp_tmp = static_cast<int32_t*>(arena.allocate(64, 64));
         expect_throws([&]() {
-            detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl, dQ, dK, dV, dO, d_sp_tmp, Hq, Hkv, seq_q, kv_stride, 0.0f, kv_stride);
+            l0::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl, dQ, dK, dV, dO, d_sp_tmp, Hq, Hkv, seq_q, kv_stride, 0.0f, kv_stride);
         }, "F7-1: splitk ctrl L0 must reject kv_stride < sliding_window + seq_len_q - 1");
         expect_throws([&]() {
-            detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl, dQ, dK, dV, dO, nullptr, Hq, Hkv, seq_q, kv_stride);
+            l0::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl, dQ, dK, dV, dO, nullptr, Hq, Hkv, seq_q, kv_stride);
         }, "F7-1: splitk ctrl L0 must reject null d_start_pos");
         expect_throws([&]() { sdpa_prefill_bf16(ctx, dQ1d, dK, dV, dO, Hq, Hkv, seq_q, seq_q); },
                       "F7-1: sdpa_prefill_bf16 must reject non-2D Q");
@@ -3139,7 +3139,7 @@ void test_f7_p2_safety_regressions(Context& ctx) {
         ctx.copy_sync(d_sp, &oob_sp, sizeof(oob_sp));
         ze_command_list_handle_t cl_oob = nullptr;
         ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl_oob), "cl oob");
-        detail::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl_oob, dQ, dK, dV, dO, d_sp, Hq, Hkv, seq_q, kv_stride);
+        l0::append_sdpa_gqa_splitk_bf16_ctrl_l0(ctx, cl_oob, dQ, dK, dV, dO, d_sp, Hq, Hkv, seq_q, kv_stride);
         ze_check(zeCommandListClose(cl_oob), "cl oob close");
         ctx.execute_command_list(cl_oob, true);
         zeCommandListDestroy(cl_oob);
@@ -3201,30 +3201,30 @@ void test_f7_p2_safety_regressions(Context& ctx) {
         auto* d_bf = static_cast<bf16*>(arena.allocate(256 * 2, 64));
         auto* d_f = static_cast<float*>(arena.allocate(256 * 4, 64));
         expect_throws([&]() {
-            detail::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
+            l0::append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
                 ctx, cl, d_slots, d_i, d_i, nullptr, d_bf, d_bf, 0, 2, 256, 32);
         }, "F7-3: routed NF4 GU L0 rejects num_tokens=0");
         expect_throws([&]() {
-            detail::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
+            l0::append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
                 ctx, cl, nullptr, d_i, d_i, nullptr, d_bf, d_f, 1, 2, 128, 128);
         }, "F7-3: routed NF4 Down L0 rejects null slots");
         expect_throws([&]() {
-            detail::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
+            l0::append_moe_nf4_nested256_gate_up_swiglu_bf16_l0(
                 ctx, cl, d_slots, d_i, d_i, nullptr, d_bf, d_bf, 1, 128, 32);
         }, "F7-3: NF4 GU L0 rejects hidden%256!=0");
 
         auto* d_ctrl = static_cast<GraphControl*>(arena.allocate(sizeof(GraphControl), 64));
         expect_throws([&]() {
-            detail::append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
+            l0::append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
                 ctx, cl, b2d, b1d, b1d, b3d, b3d, b2d, b2d, d_ctrl, 2, 1, 16, 0, 10000.0f, 1e-5f);
         }, "F7-3: partial bf16 ctrl L0 rejects rotary_dim=0");
         expect_throws([&]() {
-            detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+            l0::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
                 ctx, cl, d_bf, d_bf, d_bf, d_bf, d_bf, d_bf, d_bf, DType::BF16,
                 nullptr, nullptr, nullptr, d_ctrl, 1, 0, 1, 64, 32, 16, 10000.0f, 1e-5f);
         }, "F7-3: partial ext ctrl L0 rejects num_heads_q=0");
         expect_throws([&]() {
-            detail::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
+            l0::append_decode_prepare_qgkv_partial_ext_ctrl_l0(
                 ctx, cl, d_bf, d_bf, d_bf, d_bf, d_bf, d_bf, d_bf, DType::BF16,
                 nullptr, nullptr, nullptr, d_ctrl, 1, 2, 1, 64, 128, 16, 10000.0f, 1e-5f);
         }, "F7-3: partial ext ctrl L0 rejects rotary_dim>head_dim");

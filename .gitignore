@@ -28,3 +28,11 @@ ops/out/
 .pi-subagents/
 .claude/
 .codex/
+
+# Generated benchmark charts (re-render via bench/viz/render_benchmark.py)
+bench/viz/*.png
+bench/viz/*.svg
+
+# Python & test caches
+.pytest_cache/
+*.tmp
