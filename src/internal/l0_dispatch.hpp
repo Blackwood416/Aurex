@@ -2,7 +2,7 @@
 
 #include "aurex/context.hpp"
 #include "aurex/types.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
 
 #include <level_zero/ze_api.h>
 

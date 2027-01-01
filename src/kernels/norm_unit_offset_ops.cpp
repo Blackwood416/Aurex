@@ -1,5 +1,6 @@
 #include "aurex/ops_norm_tensor.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -346,12 +347,7 @@ std::string append_rms_norm_unit_offset_bf16_l0(
     bf16* op = out.ptr<bf16>();
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<RmsNormUnitOffsetBf16Kernel>(ctx, "rms_norm_unit_bf16", 6).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "rms_u arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "rms_u arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "rms_u arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cols), &cols), "rms_u arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(eps), &eps), "rms_u arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(flags), &flags), "rms_u arg5");
+    aurex::internal::set_ze_args(zk, "rms_u arg0", xp, wp, op, cols, eps, flags);
     ze_check(zeKernelSetGroupSize(zk, 128u, 1, 1), "setGroupSize(rms_u)");
     ze_group_count_t d{static_cast<uint32_t>(rows), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(rms_u)");
@@ -394,15 +390,7 @@ std::string append_post_norm_add_pre_norm_unit_offset_bf16_l0(
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<PostNormAddPreNormBf16Kernel>(
             ctx, "post_add_pre_rms_bf16", 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(pp), &pp), "p3n arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(pw), &pw), "p3n arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(hp), &hp), "p3n arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(nw), &nw), "p3n arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(no), &no), "p3n arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(cols), &cols), "p3n arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(post_eps), &post_eps), "p3n arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(next_eps), &next_eps), "p3n arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(flags), &flags), "p3n arg8");
+    aurex::internal::set_ze_args(zk, "p3n arg0", pp, pw, hp, nw, no, cols, post_eps, next_eps, flags);
     ze_check(zeKernelSetGroupSize(zk, 128u, 1, 1), "setGroupSize(p3n)");
     ze_group_count_t d{static_cast<uint32_t>(rows), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(p3n)");

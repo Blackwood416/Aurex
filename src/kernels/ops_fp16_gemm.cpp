@@ -1,5 +1,6 @@
 #include "aurex/ops_fp16.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_tile_ops.hpp"
 #include "internal/esimd_sync.hpp"
 
@@ -2295,23 +2296,10 @@ std::string append_cab4_epi_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     ze_kernel_handle_t zk = nullptr;
 
     auto set_ptr7 = [&](ze_kernel_handle_t k) {
-        ze_check(zeKernelSetArgumentValue(k, 0, sizeof(ap), &ap), "c4e a0");
-        ze_check(zeKernelSetArgumentValue(k, 1, sizeof(bp), &bp), "c4e a1");
-        ze_check(zeKernelSetArgumentValue(k, 2, sizeof(cp), &cp), "c4e a2");
-        ze_check(zeKernelSetArgumentValue(k, 3, sizeof(N), &N), "c4e a3");
-        ze_check(zeKernelSetArgumentValue(k, 4, sizeof(K), &K), "c4e a4");
-        ze_check(zeKernelSetArgumentValue(k, 5, sizeof(grid_n), &grid_n), "c4e a5");
-        ze_check(zeKernelSetArgumentValue(k, 6, sizeof(swz), &swz), "c4e a6");
+        aurex::internal::set_ze_args(k, "c4e a0", ap, bp, cp, N, K, grid_n, swz);
     };
     auto set_ptr8 = [&](ze_kernel_handle_t k, const OutT* extra_p) {
-        ze_check(zeKernelSetArgumentValue(k, 0, sizeof(ap), &ap), "c4e a0");
-        ze_check(zeKernelSetArgumentValue(k, 1, sizeof(bp), &bp), "c4e a1");
-        ze_check(zeKernelSetArgumentValue(k, 2, sizeof(cp), &cp), "c4e a2");
-        ze_check(zeKernelSetArgumentValue(k, 3, sizeof(extra_p), &extra_p), "c4e a3");
-        ze_check(zeKernelSetArgumentValue(k, 4, sizeof(N), &N), "c4e a4");
-        ze_check(zeKernelSetArgumentValue(k, 5, sizeof(K), &K), "c4e a5");
-        ze_check(zeKernelSetArgumentValue(k, 6, sizeof(grid_n), &grid_n), "c4e a6");
-        ze_check(zeKernelSetArgumentValue(k, 7, sizeof(swz), &swz), "c4e a7");
+        aurex::internal::set_ze_args(k, "c4e a0", ap, bp, cp, extra_p, N, K, grid_n, swz);
     };
 
     switch (epi) {
@@ -2341,15 +2329,7 @@ std::string append_cab4_epi_l0(Context& ctx, ze_command_list_handle_t cmd_list,
             set_ptr8(zk, res_p); break;
         case EpilogueKind::BiasResidualAdd:
             zk = ctx.kernel_registry().get_or_load<F16Gemm128x256Cab4BiasRes<IsNT, OutT, StreamB, L1StreamB>>(ctx, key, 9).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "c4e a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "c4e a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "c4e a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_p), &bias_p), "c4e a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_p), &res_p), "c4e a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "c4e a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "c4e a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "c4e a7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "c4e a8");
+            aurex::internal::set_ze_args(zk, "c4e a0", ap, bp, cp, bias_p, res_p, N, K, grid_n, swz);
             break;
         default:
             throw AurexException("append_gemm_f16_l0 cab4 unsupported epilogue");
@@ -2511,25 +2491,10 @@ std::string append_gemm_f16_l0_typed(Context& ctx, ze_command_list_handle_t cmd_
     const std::string dt_tag = std::is_same_v<OutT, f16> ? "f16" : "f32";
 
     auto set_7 = [&](ze_kernel_handle_t zk, int grid_n, int swz) {
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "f16g a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "f16g a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "f16g a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "f16g a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "f16g a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "f16g a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "f16g a6");
+        aurex::internal::set_ze_args(zk, "f16g a0", ap, bp, cp, N, K, grid_n, swz);
     };
     auto set_10_epi = [&](ze_kernel_handle_t zk, int grid_n, int swz) {
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "f16ge a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "f16ge a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "f16ge a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_p), &bias_p), "f16ge a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_p), &res_p), "f16ge a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "f16ge a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "f16ge a6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "f16ge a7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "f16ge a8");
-        ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(epi_i), &epi_i), "f16ge a9");
+        aurex::internal::set_ze_args(zk, "f16ge a0", ap, bp, cp, bias_p, res_p, N, K, grid_n, swz, epi_i);
     };
     auto launch = [&](ze_kernel_handle_t zk, uint32_t wgs) {
         ze_check(zeKernelSetGroupSize(zk, kWG_, 1, 1), "setGroupSize(gemm_f16)");
@@ -2568,15 +2533,7 @@ std::string append_gemm_f16_l0_typed(Context& ctx, ze_command_list_handle_t cmd_
         const std::string key = "f16_gemm_tail_nt_" + dt_tag;
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<F16GemmEsimdTiledTailKernel<true, OutT>>(ctx, key, 9).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "f16t a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "f16t a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "f16t a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_p), &bias_p), "f16t a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_p), &res_p), "f16t a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "f16t a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "f16t a6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "f16t a7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(epi_i), &epi_i), "f16t a8");
+        aurex::internal::set_ze_args(zk, "f16t a0", ap, bp, cp, bias_p, res_p, M, N, K, epi_i);
         launch(zk, static_cast<uint32_t>(grid_m * grid_n));
         return key + "[" + epilogue_name(epi) + "]";
     }
@@ -2588,27 +2545,14 @@ std::string append_gemm_f16_l0_typed(Context& ctx, ze_command_list_handle_t cmd_
             const std::string key = "f16_gemm_64x64_nn_" + dt_tag;
             ze_kernel_handle_t zk =
                 ctx.kernel_registry().get_or_load<F16Gemm64x64NNNoExtra<OutT>>(ctx, key, 6).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "n64 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "n64 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "n64 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "n64 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "n64 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "n64 a5");
+            aurex::internal::set_ze_args(zk, "n64 a0", ap, bp, cp, N, K, grid_n);
             launch(zk, static_cast<uint32_t>(grid_m * grid_n));
             return key;
         }
         const std::string key = "f16_gemm_64x64_nn_epi_" + dt_tag;
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<F16Gemm64x64NNEpi<OutT>>(ctx, key, 9).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "n64e a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "n64e a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "n64e a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_p), &bias_p), "n64e a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_p), &res_p), "n64e a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "n64e a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "n64e a6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "n64e a7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(epi_i), &epi_i), "n64e a8");
+        aurex::internal::set_ze_args(zk, "n64e a0", ap, bp, cp, bias_p, res_p, N, K, grid_n, epi_i);
         launch(zk, static_cast<uint32_t>(grid_m * grid_n));
         return key + "[" + epilogue_name(epi) + "]";
     }
@@ -2685,31 +2629,14 @@ std::string append_gemm_f16_l0_typed(Context& ctx, ze_command_list_handle_t cmd_
             const std::string key = "f16_gemm_sb16k_nn_128x128_" + dt_tag;
             ze_kernel_handle_t zk =
                 ctx.kernel_registry().get_or_load<F16Gemm128x128NNNoExtra<OutT>>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "b128 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "b128 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "b128 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(M), &M), "b128 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "b128 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "b128 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "b128 a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "b128 a7");
+            aurex::internal::set_ze_args(zk, "b128 a0", ap, bp, cp, M, N, K, grid_n, swz);
             launch(zk, static_cast<uint32_t>(grid_m * grid_n));
             return key;
         }
         const std::string key = "f16_gemm_sb16k_nn_128x128_epi_" + dt_tag;
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<F16Gemm128x128NNEpi<OutT>>(ctx, key, 11).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "b128e a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "b128e a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "b128e a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_p), &bias_p), "b128e a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_p), &res_p), "b128e a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "b128e a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "b128e a6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "b128e a7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(grid_n), &grid_n), "b128e a8");
-        ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(swz), &swz), "b128e a9");
-        ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(epi_i), &epi_i), "b128e a10");
+        aurex::internal::set_ze_args(zk, "b128e a0", ap, bp, cp, bias_p, res_p, M, N, K, grid_n, swz, epi_i);
         launch(zk, static_cast<uint32_t>(grid_m * grid_n));
         return key + "[" + epilogue_name(epi) + "]";
     }
@@ -2719,15 +2646,7 @@ std::string append_gemm_f16_l0_typed(Context& ctx, ze_command_list_handle_t cmd_
     const std::string key = "f16_gemm_tail_nn_" + dt_tag;
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<F16GemmEsimdTiledTailKernel<false, OutT>>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "f16tn a0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "f16tn a1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cp), &cp), "f16tn a2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_p), &bias_p), "f16tn a3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_p), &res_p), "f16tn a4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "f16tn a5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "f16tn a6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "f16tn a7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(epi_i), &epi_i), "f16tn a8");
+    aurex::internal::set_ze_args(zk, "f16tn a0", ap, bp, cp, bias_p, res_p, M, N, K, epi_i);
     launch(zk, static_cast<uint32_t>(grid_m * grid_n));
     return key + "[" + epilogue_name(epi) + "]";
 }

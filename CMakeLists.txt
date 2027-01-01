@@ -84,7 +84,9 @@ add_library(aurex STATIC
     src/runtime/context.cpp
     src/runtime/memory.cpp
     src/runtime/tier3_fusion.cpp
-    src/runtime/graph.cpp
+    src/runtime/graph_builder.cpp
+    src/runtime/graph_compile.cpp
+    src/runtime/graph_lower.cpp
     src/kernels/gemm_bf16.cpp
     src/kernels/gemm_bf16_grf256.cpp
     src/kernels/gemm_ext_bf16.cpp

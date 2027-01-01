@@ -1,5 +1,6 @@
 #include "aurex/ops_mxfp4.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -2184,12 +2185,7 @@ std::string append_gemv_fast_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         "_ks" + std::to_string(KSplit) + "_r" + std::to_string(StaticRows) +
         (OutF32 ? "_f32" : "_bf16");
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KTy>(ctx, key, 6).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "mxfp4_gemv arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "mxfp4_gemv arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(xp), &xp), "mxfp4_gemv arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(yp), &yp), "mxfp4_gemv arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "mxfp4_gemv arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "mxfp4_gemv arg5");
+    aurex::internal::set_ze_args(zk, "mxfp4_gemv arg0", wp, sp, xp, yp, N, K);
     ze_check(zeKernelSetGroupSize(zk, KTy::kWg, 1, 1), "setGroupSize(mxfp4_gemv)");
     ze_group_count_t d{static_cast<uint32_t>((N + RowsPerWG - 1) / RowsPerWG), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2237,15 +2233,7 @@ std::string append_gemm_xmx_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     const int grid_m = (M + BM - 1) / BM;
     const int grid_n = (N + BN - 1) / BN;
     const int swizzle = mx_choose_swizzle(grid_m, grid_n);
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mxfp4_gemm arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mxfp4_gemm arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mxfp4_gemm arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "mxfp4_gemm arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "mxfp4_gemm arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "mxfp4_gemm arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "mxfp4_gemm arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "mxfp4_gemm arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swizzle), &swizzle), "mxfp4_gemm arg8");
+    aurex::internal::set_ze_args(zk, "mxfp4_gemm arg0", ap, wp, sp, cp, M, N, K, grid_n, swizzle);
     ze_check(zeKernelSetGroupSize(zk, KTy::kWg, 1, 1), "setGroupSize(mxfp4_gemm)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2295,15 +2283,7 @@ std::string append_moe_w1_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         using KTy = EsimdMoeMxfp4W1ExplicitKernel<KSplit>;
         const std::string key = "esimd_moe_mxfp4_w1_ks" + std::to_string(KSplit);
         ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KTy>(ctx, key, 9).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(slots), &slots), "moe_mxfp4_w1 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(idx_a), &idx_a), "moe_mxfp4_w1 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(idx_b), &idx_b), "moe_mxfp4_w1 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(x), &x), "moe_mxfp4_w1 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(h), &h), "moe_mxfp4_w1 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_items), &num_items), "moe_mxfp4_w1 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(L), &L), "moe_mxfp4_w1 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(Eh), &Eh), "moe_mxfp4_w1 arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(clamp_scale), &clamp_scale), "moe_mxfp4_w1 arg8");
+        aurex::internal::set_ze_args(zk, "moe_mxfp4_w1 arg0", slots, idx_a, idx_b, x, h, num_items, L, Eh, clamp_scale);
         ze_check(zeKernelSetGroupSize(zk, KTy::kWg, 1, 1), "setGroupSize(moe_mxfp4_w1)");
         const size_t pair_div = (KSplit == 1 && L == 768 && (Eh & 3) == 0) ? 4u : 1u;
         const uint32_t wgs = static_cast<uint32_t>(
@@ -2316,16 +2296,7 @@ std::string append_moe_w1_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         using KTy = EsimdMoeMxfp4W1RoutedKernel<KSplit>;
         const std::string key = "esimd_moe_mxfp4_w1_routed_ks" + std::to_string(KSplit);
         ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KTy>(ctx, key, 10).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(slots), &slots), "moe_mxfp4_w1r arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(idx_a), &idx_a), "moe_mxfp4_w1r arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(idx_b), &idx_b), "moe_mxfp4_w1r arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(x), &x), "moe_mxfp4_w1r arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(h), &h), "moe_mxfp4_w1r arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_items), &num_items), "moe_mxfp4_w1r arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(aux_k), &aux_k), "moe_mxfp4_w1r arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(L), &L), "moe_mxfp4_w1r arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(Eh), &Eh), "moe_mxfp4_w1r arg8");
-        ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(clamp_scale), &clamp_scale), "moe_mxfp4_w1r arg9");
+        aurex::internal::set_ze_args(zk, "moe_mxfp4_w1r arg0", slots, idx_a, idx_b, x, h, num_items, aux_k, L, Eh, clamp_scale);
         ze_check(zeKernelSetGroupSize(zk, KTy::kWg, 1, 1), "setGroupSize(moe_mxfp4_w1r)");
         const size_t pair_div = (KSplit == 1 && L == 768 && (Eh & 3) == 0) ? 4u : 1u;
         const uint32_t wgs = static_cast<uint32_t>(
@@ -2378,16 +2349,7 @@ std::string append_moe_w2_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         using KTy = EsimdMoeMxfp4W2ExplicitKernel<KSplit>;
         const std::string key = "esimd_moe_mxfp4_w2_ks" + std::to_string(KSplit);
         ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KTy>(ctx, key, 10).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(slots), &slots), "moe_mxfp4_w2 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(idx_a), &idx_a), "moe_mxfp4_w2 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(idx_b), &idx_b), "moe_mxfp4_w2 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(idx_c), &idx_c), "moe_mxfp4_w2 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(h), &h), "moe_mxfp4_w2 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(out_acc), &out_acc), "moe_mxfp4_w2 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(num_items), &num_items), "moe_mxfp4_w2 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(top_k), &top_k), "moe_mxfp4_w2 arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(Eh), &Eh), "moe_mxfp4_w2 arg8");
-        ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(L), &L), "moe_mxfp4_w2 arg9");
+        aurex::internal::set_ze_args(zk, "moe_mxfp4_w2 arg0", slots, idx_a, idx_b, idx_c, h, out_acc, num_items, top_k, Eh, L);
         ze_check(zeKernelSetGroupSize(zk, KTy::kWg, 1, 1), "setGroupSize(moe_mxfp4_w2)");
         const uint32_t wgs = static_cast<uint32_t>(
             (static_cast<size_t>(num_items) * static_cast<size_t>(L) + KTy::kRowsPerWg - 1) / KTy::kRowsPerWg);
@@ -2399,15 +2361,7 @@ std::string append_moe_w2_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         using KTy = EsimdMoeMxfp4W2RoutedKernel<KSplit>;
         const std::string key = "esimd_moe_mxfp4_w2_routed_ks" + std::to_string(KSplit);
         ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KTy>(ctx, key, 9).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(slots), &slots), "moe_mxfp4_w2r arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(idx_a), &idx_a), "moe_mxfp4_w2r arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(idx_b), &idx_b), "moe_mxfp4_w2r arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(h), &h), "moe_mxfp4_w2r arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(out_acc), &out_acc), "moe_mxfp4_w2r arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_items), &num_items), "moe_mxfp4_w2r arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(top_k), &top_k), "moe_mxfp4_w2r arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(Eh), &Eh), "moe_mxfp4_w2r arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(L), &L), "moe_mxfp4_w2r arg8");
+        aurex::internal::set_ze_args(zk, "moe_mxfp4_w2r arg0", slots, idx_a, idx_b, h, out_acc, num_items, top_k, Eh, L);
         ze_check(zeKernelSetGroupSize(zk, KTy::kWg, 1, 1), "setGroupSize(moe_mxfp4_w2r)");
         const uint32_t wgs = static_cast<uint32_t>(
             (static_cast<size_t>(num_items * top_k) * static_cast<size_t>(L) + KTy::kRowsPerWg - 1) / KTy::kRowsPerWg);
@@ -2909,13 +2863,7 @@ std::string append_gemv_mxfp4_bf16_l0(
         const std::string key = std::string("gemv_mxfp4_fb_") + (OF ? "f32" : "bf16");
         ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KTy>(ctx, key, 7).ze_kernel;
         void* yp = y.data;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "mxfp4_gemv_fb arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "mxfp4_gemv_fb arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(xp), &xp), "mxfp4_gemv_fb arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(yp), &yp), "mxfp4_gemv_fb arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "mxfp4_gemv_fb arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "mxfp4_gemv_fb arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(rows), &rows), "mxfp4_gemv_fb arg6");
+        aurex::internal::set_ze_args(zk, "mxfp4_gemv_fb arg0", wp, sp, xp, yp, N, K, rows);
         ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(mxfp4_gemv_fb)");
         ze_group_count_t d{static_cast<uint32_t>((N + 15) / 16), 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2970,13 +2918,7 @@ std::string append_gemm_mxfp4_bf16_l0(
         const std::string key = std::string("gemm_mxfp4_fb_") + (OF ? "f32" : "bf16");
         ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KTy>(ctx, key, 7).ze_kernel;
         void* cp = C.data;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mxfp4_gemm_fb arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mxfp4_gemm_fb arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mxfp4_gemm_fb arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "mxfp4_gemm_fb arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "mxfp4_gemm_fb arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "mxfp4_gemm_fb arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "mxfp4_gemm_fb arg6");
+        aurex::internal::set_ze_args(zk, "mxfp4_gemm_fb arg0", ap, wp, sp, cp, M, N, K);
         ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(mxfp4_gemm_fb)");
         const uint32_t wgs = static_cast<uint32_t>((static_cast<size_t>(M) * N + 15) / 16);
         ze_group_count_t d{wgs, 1, 1};

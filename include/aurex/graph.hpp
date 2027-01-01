@@ -26,6 +26,17 @@ using CustomL0Callback = std::function<void(
     const std::vector<void*>& in_ptrs,
     const std::vector<void*>& out_ptrs)>;
 
+// Rich callback context for custom_l0_node_ex(), providing Context& and full TensorView
+// metadata (shape, dtype, layout, resolved device USM pointer) without raw pointer captures.
+struct CustomL0Context {
+    Context& ctx;
+    ze_command_list_handle_t cmd_list;
+    const std::vector<TensorView>& inputs;
+    const std::vector<TensorView>& outputs;
+};
+
+using CustomL0CallbackEx = std::function<void(const CustomL0Context&)>;
+
 // Virtual tensor handle produced inside a GraphBuilder.
 struct TensorId {
     int32_t id = -1;
@@ -394,6 +405,13 @@ public:
                         CustomL0Callback callback,
                         std::string label = "custom_l0");
 
+    // Metadata-aware variant of custom_l0_node(): Pass 4 invokes callback(CustomL0Context{...})
+    // with Context& and full resolved TensorView descriptors for inputs and outputs.
+    void custom_l0_node_ex(const std::vector<TensorId>& inputs,
+                           const std::vector<TensorId>& outputs,
+                           CustomL0CallbackEx callback,
+                           std::string label = "custom_l0");
+
     // Compiles, fuses, assigns arena memory, and closes the native L0 Regular Command List.
     // Optional `dev_ts_pair` (2x uint64_t USM pointers) brackets lowered kernels with L0 global timestamps.
     ExecutableGraph compile(bool enable_fusion = true, bool enable_tier3_jit = true,
@@ -547,6 +565,7 @@ private:
         std::vector<TensorId> output_tids;
         std::string label;
         CustomL0Callback callback;
+        CustomL0CallbackEx callback_ex;
     };
 
     struct OpNode {
@@ -587,6 +606,10 @@ private:
     TensorId ensure_out_3d(TensorId out, int64_t d0, int64_t d1, int64_t d2, DType dt);
     TensorId ensure_out_4d(TensorId out, int64_t d0, int64_t d1, int64_t d2, int64_t d3, DType dt);
     TensorId ensure_out_like(TensorId out, const TensorView& like, DType dt);
+    void run_fusion_passes(bool enable_tier3_jit, GraphStats& stats);
+    void run_liveness_and_arena(std::vector<size_t>& alive_indices, GraphStats& stats);
+    std::string lower_op_node(const OpNode& op, ze_command_list_handle_t cmd_list,
+                              const GraphControl* d_ctrl, void* reduce_scratch_ptr);
 
     Context& ctx_;
     DeviceArena& arena_;

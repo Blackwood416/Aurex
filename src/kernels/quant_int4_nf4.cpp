@@ -1,5 +1,6 @@
 #include "aurex/ops.hpp"
 #include "internal/kernel_registry.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_quant_nf4.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -679,14 +680,7 @@ std::string append_gemv_4bit_impl(Context& ctx, ze_command_list_handle_t cmd_lis
                             std::to_string(StaticRows);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<Gemv4BitKernel<Kind, StaticRows>>(ctx, key, 8).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "qgemv arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "qgemv arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(xp), &xp), "qgemv arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(yp), &yp), "qgemv arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "qgemv arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "qgemv arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(group_size), &group_size), "qgemv arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(rows), &rows), "qgemv arg7");
+    aurex::internal::set_ze_args(zk, "qgemv arg0", wp, sp, xp, yp, N, K, group_size, rows);
     const uint32_t wgs = static_cast<uint32_t>((N + 15) / 16);
     ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(qgemv)");
     ze_group_count_t d{wgs, 1, 1};
@@ -719,15 +713,7 @@ std::string append_gemm_4bit_impl(Context& ctx, ze_command_list_handle_t cmd_lis
         ctx.kernel_registry()
             .get_or_load<Gemm4BitEsimdDpaswKernel<Kind, CustomMap>>(ctx, key, 9)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "qgemm arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "qgemm arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "qgemm arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(qp), &qp), "qgemm arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "qgemm arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "qgemm arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "qgemm arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "qgemm arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(group_size), &group_size), "qgemm arg8");
+    aurex::internal::set_ze_args(zk, "qgemm arg0", ap, wp, sp, qp, cp, M, N, K, group_size);
     const uint32_t grid_m = static_cast<uint32_t>((M + kQBM - 1) / kQBM);
     const uint32_t grid_n = static_cast<uint32_t>((N + kQBN - 1) / kQBN);
     ze_check(zeKernelSetGroupSize(zk, kQWG, 1, 1), "setGroupSize(qgemm)");
@@ -962,13 +948,7 @@ std::string append_gemm_4bit_nomap_impl(Context& ctx, ze_command_list_handle_t c
             ctx.kernel_registry()
                 .get_or_load<Gemm4BitFastEsimdKernel<Kind>>(ctx, key, 7)
                 .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "qgemmf arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "qgemmf arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "qgemmf arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "qgemmf arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "qgemmf arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "qgemmf arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "qgemmf arg6");
+        aurex::internal::set_ze_args(zk, "qgemmf arg0", ap, wp, sp, cp, N, K, grid_n);
         ze_check(zeKernelSetGroupSize(zk, kQFWG, 1, 1), "setGroupSize(qgemmf)");
         ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -982,14 +962,7 @@ std::string append_gemm_4bit_nomap_impl(Context& ctx, ze_command_list_handle_t c
         ctx.kernel_registry()
             .get_or_load<Gemm4BitEsimdDpaswNoMapKernel<Kind>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "qgemm8 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "qgemm8 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "qgemm8 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "qgemm8 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "qgemm8 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "qgemm8 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "qgemm8 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "qgemm8 arg7");
+    aurex::internal::set_ze_args(zk, "qgemm8 arg0", ap, wp, sp, cp, M, N, K, group_size);
     const uint32_t grid_m = static_cast<uint32_t>((M + kQBM - 1) / kQBM);
     const uint32_t grid_n = static_cast<uint32_t>((N + kQBN - 1) / kQBN);
     ze_check(zeKernelSetGroupSize(zk, kQWG, 1, 1), "setGroupSize(qgemm8)");
@@ -2314,15 +2287,7 @@ static std::string append_gemv_nf4_cmap_impl(Context& ctx, ze_command_list_handl
         ctx.kernel_registry()
             .get_or_load<GemvNf4CustomMapKernel<StaticRows>>(ctx, key, 9)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4c arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4c arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4c arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4c arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4c arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "nf4c arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4c arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4c arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(rows), &rows), "nf4c arg8");
+    aurex::internal::set_ze_args(zk, "nf4c arg0", wp, sp, qp, xp, yp, N, K, group_size, rows);
     const uint32_t wgs = static_cast<uint32_t>((N + 15) / 16);
     ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4c)");
     ze_group_count_t d{wgs, 1, 1};
@@ -2341,14 +2306,7 @@ static std::string append_gemv_nf4_gate_up_fallback_l0(
         ctx.kernel_registry()
             .get_or_load<GemvNf4GateUpSwiGLUKernel<ReuseRows>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "nf4_gu arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "nf4_gu arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(qp), &qp), "nf4_gu arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "nf4_gu arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "nf4_gu arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(ff_dim), &ff_dim), "nf4_gu arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4_gu arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "nf4_gu arg7");
+    aurex::internal::set_ze_args(zk, "nf4_gu arg0", wp, sp, qp, xp, yp, ff_dim, K, group_size);
     const uint32_t wgs = static_cast<uint32_t>((ff_dim + 15) / 16);
     ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(nf4_gu)");
     ze_group_count_t d{wgs, 1, 1};

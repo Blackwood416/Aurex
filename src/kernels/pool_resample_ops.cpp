@@ -1,5 +1,5 @@
 #include "aurex/ops_conv_pool.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
 #include "internal/l0_dispatch.hpp"
 #include "internal/esimd_lsc_io.hpp"
 

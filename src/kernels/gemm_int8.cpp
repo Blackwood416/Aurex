@@ -1,5 +1,6 @@
 #include "aurex/ops.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -998,13 +999,7 @@ void dispatch_fast_l0(Context& ctx, ze_command_list_handle_t cmd_list,
             zk = ctx.kernel_registry()
                      .get_or_load<Int8GemmFastNone<Prepack>>(ctx, key, 7)
                      .ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8 arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8 arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8 arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "i8 arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "i8 arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "i8 arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "i8 arg6");
+            aurex::internal::set_ze_args(zk, "i8 arg0", a_ptr, b_ptr, c_ptr, N, K, grid_n, swz);
             break;
         }
         case EpilogueKind::Bias: {
@@ -1012,14 +1007,7 @@ void dispatch_fast_l0(Context& ctx, ze_command_list_handle_t cmd_list,
             zk = ctx.kernel_registry()
                      .get_or_load<Int8GemmFastBias<Prepack>>(ctx, key, 8)
                      .ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8 arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8 arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8 arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "i8 arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "i8 arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "i8 arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "i8 arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "i8 arg7");
+            aurex::internal::set_ze_args(zk, "i8 arg0", a_ptr, b_ptr, c_ptr, bias_ptr, N, K, grid_n, swz);
             break;
         }
         case EpilogueKind::ResidualAdd: {
@@ -1027,14 +1015,7 @@ void dispatch_fast_l0(Context& ctx, ze_command_list_handle_t cmd_list,
             zk = ctx.kernel_registry()
                      .get_or_load<Int8GemmFastRes<Prepack>>(ctx, key, 8)
                      .ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8 arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8 arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8 arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(res_ptr), &res_ptr), "i8 arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "i8 arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "i8 arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "i8 arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "i8 arg7");
+            aurex::internal::set_ze_args(zk, "i8 arg0", a_ptr, b_ptr, c_ptr, res_ptr, N, K, grid_n, swz);
             break;
         }
         case EpilogueKind::BiasResidualAdd: {
@@ -1043,15 +1024,7 @@ void dispatch_fast_l0(Context& ctx, ze_command_list_handle_t cmd_list,
             zk = ctx.kernel_registry()
                      .get_or_load<Int8GemmFastBiasRes<Prepack>>(ctx, key, 9)
                      .ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8 arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8 arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8 arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "i8 arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_ptr), &res_ptr), "i8 arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "i8 arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "i8 arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "i8 arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "i8 arg8");
+            aurex::internal::set_ze_args(zk, "i8 arg0", a_ptr, b_ptr, c_ptr, bias_ptr, res_ptr, N, K, grid_n, swz);
             break;
         }
         default:
@@ -1185,13 +1158,7 @@ std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         int32_t* c_ptr = C.ptr<int32_t>();
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<Int8GemmGrf256None>(ctx, "int8_gemm_grf256_none", 7).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8g2 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8g2 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8g2 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(n_i), &n_i), "i8g2 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(k_i), &k_i), "i8g2 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "i8g2 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "i8g2 arg6");
+        aurex::internal::set_ze_args(zk, "i8g2 arg0", a_ptr, b_ptr, c_ptr, n_i, k_i, grid_n, swz);
         ze_check(zeKernelSetGroupSize(zk, kI8G2WG, 1, 1), "setGroupSize(i8_grf256)");
         ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -1215,12 +1182,7 @@ std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         int32_t* c_ptr = C.ptr<int32_t>();
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<Int8Gemm64x64FastNone>(ctx, "int8_gemm_64x64_fast_none", 6).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8f64 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8f64 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8f64 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(n_i), &n_i), "i8f64 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(k_i), &k_i), "i8f64 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "i8f64 arg5");
+        aurex::internal::set_ze_args(zk, "i8f64 arg0", a_ptr, b_ptr, c_ptr, n_i, k_i, grid_n);
         ze_check(zeKernelSetGroupSize(zk, kI8TWG, 1, 1), "setGroupSize(i8_64x64)");
         ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -1242,15 +1204,7 @@ std::string append_gemm_int8_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         ctx.kernel_registry()
             .get_or_load<Int8GemmEsimdTiledTailKernel>(ctx, "int8_gemm_esimd_tiled_tail", 9)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "i8_tail arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "i8_tail arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "i8_tail arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "i8_tail arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_ptr), &res_ptr), "i8_tail arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(m_i), &m_i), "i8_tail arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(n_i), &n_i), "i8_tail arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(k_i), &k_i), "i8_tail arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(epi_i), &epi_i), "i8_tail arg8");
+    aurex::internal::set_ze_args(zk, "i8_tail arg0", a_ptr, b_ptr, c_ptr, bias_ptr, res_ptr, m_i, n_i, k_i, epi_i);
 
     const uint32_t grid_m = static_cast<uint32_t>((M + kI8TBM - 1) / kI8TBM);
     const uint32_t grid_n = static_cast<uint32_t>((N + kI8TBN - 1) / kI8TBN);

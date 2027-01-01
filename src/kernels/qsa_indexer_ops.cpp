@@ -1,5 +1,6 @@
 #include "aurex/ops_hc_moe.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -790,16 +791,7 @@ std::string append_qsa_prepare_q_compress_k_ctrl_l0(
         if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K::kWg, K::kWg), K{nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,0,0.0f,0});
         const std::string key = "esimd_qsa_prepare_q_compress_k";
         ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 10).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(indexer_qk_or_k), &indexer_qk_or_k), "qsa_pc a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(q_norm_w), &q_norm_w), "qsa_pc a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(k_norm_w), &k_norm_w), "qsa_pc a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(indexer_k), &indexer_k), "qsa_pc a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(compressed_k), &compressed_k), "qsa_pc a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(q_out), &q_out), "qsa_pc a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "qsa_pc a6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(rows), &rows), "qsa_pc a7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(theta), &theta), "qsa_pc a8");
-        ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(tail_i), &tail_i), "qsa_pc a9");
+        aurex::internal::set_ze_args(zk, "qsa_pc a0", indexer_qk_or_k, q_norm_w, k_norm_w, indexer_k, compressed_k, q_out, d_ctrl, rows, theta, tail_i);
         ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(qsa_pc)");
         ze_group_count_t gc{1, 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &gc, nullptr, 0, nullptr), "append(qsa_pc)");
@@ -809,14 +801,7 @@ std::string append_qsa_prepare_q_compress_k_ctrl_l0(
     if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K::kWg, K::kWg), K{nullptr,nullptr,nullptr,nullptr,nullptr,0,0.0f,0});
     const std::string key = "esimd_qsa_cache_compress_k_only";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 8).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(indexer_qk_or_k), &indexer_qk_or_k), "qsa_kc a0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(k_norm_w), &k_norm_w), "qsa_kc a1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(indexer_k), &indexer_k), "qsa_kc a2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(compressed_k), &compressed_k), "qsa_kc a3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(d_ctrl), &d_ctrl), "qsa_kc a4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(rows), &rows), "qsa_kc a5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(theta), &theta), "qsa_kc a6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(tail_i), &tail_i), "qsa_kc a7");
+    aurex::internal::set_ze_args(zk, "qsa_kc a0", indexer_qk_or_k, k_norm_w, indexer_k, compressed_k, d_ctrl, rows, theta, tail_i);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(qsa_kc)");
     ze_group_count_t gc{1, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &gc, nullptr, 0, nullptr), "append(qsa_kc)");
@@ -844,15 +829,7 @@ std::string append_qsa_score_and_select_blocks_ctrl_l0(
         sycl::nd_range<1>(K1::kWg, K1::kWg),
         K1{nullptr, nullptr, nullptr, nullptr, nullptr, 1, 0, 0, 1});
     ze_kernel_handle_t zk1 = ctx.kernel_registry().get_or_load<K1>(ctx, "esimd_qsa_score_hist256_compressed_k", 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk1, 0, sizeof(indexer_q), &indexer_q), "qsa_sc a0");
-    ze_check(zeKernelSetArgumentValue(zk1, 1, sizeof(compressed_k), &compressed_k), "qsa_sc a1");
-    ze_check(zeKernelSetArgumentValue(zk1, 2, sizeof(scores_buf), &scores_buf), "qsa_sc a2");
-    ze_check(zeKernelSetArgumentValue(zk1, 3, sizeof(wg_hist), &wg_hist), "qsa_sc a3");
-    ze_check(zeKernelSetArgumentValue(zk1, 4, sizeof(d_ctrl), &d_ctrl), "qsa_sc a4");
-    ze_check(zeKernelSetArgumentValue(zk1, 5, sizeof(rows), &rows), "qsa_sc a5");
-    ze_check(zeKernelSetArgumentValue(zk1, 6, sizeof(score_stride), &score_stride), "qsa_sc a6");
-    ze_check(zeKernelSetArgumentValue(zk1, 7, sizeof(block_topk), &block_topk), "qsa_sc a7");
-    ze_check(zeKernelSetArgumentValue(zk1, 8, sizeof(total_wgs), &total_wgs), "qsa_sc a8");
+    aurex::internal::set_ze_args(zk1, "qsa_sc a0", indexer_q, compressed_k, scores_buf, wg_hist, d_ctrl, rows, score_stride, block_topk, total_wgs);
     ze_check(zeKernelSetGroupSize(zk1, K1::kWg, 1, 1), "setGroupSize(qsa_sc)");
     ze_group_count_t gc1{static_cast<uint32_t>(total_wgs), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk1, &gc1, nullptr, 0, nullptr), "append(qsa_sc)");
@@ -863,13 +840,7 @@ std::string append_qsa_score_and_select_blocks_ctrl_l0(
         sycl::nd_range<1>(K2::kWg, K2::kWg),
         K2{nullptr, nullptr, nullptr, nullptr, 0, 0, 1});
     ze_kernel_handle_t zk2 = ctx.kernel_registry().get_or_load<K2>(ctx, "esimd_qsa_select_topk256_blocks", 7).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk2, 0, sizeof(scores_buf), &scores_buf), "qsa_sel a0");
-    ze_check(zeKernelSetArgumentValue(zk2, 1, sizeof(wg_hist), &wg_hist), "qsa_sel a1");
-    ze_check(zeKernelSetArgumentValue(zk2, 2, sizeof(active_blocks_out), &active_blocks_out), "qsa_sel a2");
-    ze_check(zeKernelSetArgumentValue(zk2, 3, sizeof(d_ctrl), &d_ctrl), "qsa_sel a3");
-    ze_check(zeKernelSetArgumentValue(zk2, 4, sizeof(score_stride), &score_stride), "qsa_sel a4");
-    ze_check(zeKernelSetArgumentValue(zk2, 5, sizeof(block_topk), &block_topk), "qsa_sel a5");
-    ze_check(zeKernelSetArgumentValue(zk2, 6, sizeof(total_wgs), &total_wgs), "qsa_sel a6");
+    aurex::internal::set_ze_args(zk2, "qsa_sel a0", scores_buf, wg_hist, active_blocks_out, d_ctrl, score_stride, block_topk, total_wgs);
     ze_check(zeKernelSetGroupSize(zk2, K2::kWg, 1, 1), "setGroupSize(qsa_sel)");
     ze_group_count_t gc2{static_cast<uint32_t>(rows), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk2, &gc2, nullptr, 0, nullptr), "append(qsa_sel)");

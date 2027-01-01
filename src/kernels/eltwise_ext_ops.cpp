@@ -1,5 +1,6 @@
 #include "aurex/ops_eltwise_ext.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -573,9 +574,7 @@ std::string append_unary_bf16_l0_impl(Context& ctx, ze_command_list_handle_t cmd
     const int total = static_cast<int>(x.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<UnaryBf16Kernel<Op>>(ctx, key, 3).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "unary_bf16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "unary_bf16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "unary_bf16 arg2");
+    aurex::internal::set_ze_args(zk, "unary_bf16 arg0", xp, op, total);
     const uint32_t wgs = calc_wgs(total, 8);
     ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(unary_bf16)");
     ze_group_count_t d{wgs, 1, 1};
@@ -594,9 +593,7 @@ std::string append_unary_f32_l0_impl(Context& ctx, ze_command_list_handle_t cmd_
     const int total = static_cast<int>(x.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<UnaryF32Kernel<Op>>(ctx, key, 3).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "unary_f32 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "unary_f32 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "unary_f32 arg2");
+    aurex::internal::set_ze_args(zk, "unary_f32 arg0", xp, op, total);
     const uint32_t wgs = calc_wgs(total, 4);
     ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(unary_f32)");
     ze_group_count_t d{wgs, 1, 1};
@@ -615,11 +612,7 @@ std::string append_unary_p2_bf16_l0_impl(Context& ctx, ze_command_list_handle_t 
     const int total = static_cast<int>(x.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<UnaryParam2Bf16Kernel<Op>>(ctx, key, 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "unary_p2_bf16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "unary_p2_bf16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "unary_p2_bf16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(p0), &p0), "unary_p2_bf16 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(p1), &p1), "unary_p2_bf16 arg4");
+    aurex::internal::set_ze_args(zk, "unary_p2_bf16 arg0", xp, op, total, p0, p1);
     const uint32_t wgs = calc_wgs(total, 8);
     ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(unary_p2_bf16)");
     ze_group_count_t d{wgs, 1, 1};
@@ -638,11 +631,7 @@ std::string append_unary_p2_f32_l0_impl(Context& ctx, ze_command_list_handle_t c
     const int total = static_cast<int>(x.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<UnaryParam2F32Kernel<Op>>(ctx, key, 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "unary_p2_f32 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "unary_p2_f32 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "unary_p2_f32 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(p0), &p0), "unary_p2_f32 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(p1), &p1), "unary_p2_f32 arg4");
+    aurex::internal::set_ze_args(zk, "unary_p2_f32 arg0", xp, op, total, p0, p1);
     const uint32_t wgs = calc_wgs(total, 4);
     ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(unary_p2_f32)");
     ze_group_count_t d{wgs, 1, 1};
@@ -667,10 +656,7 @@ std::string append_binary_bf16_l0_impl(Context& ctx, ze_command_list_handle_t cm
         const std::string key = base_key;
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<BinaryElemBf16Kernel<Op>>(ctx, key, 4).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "bin_bf16 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "bin_bf16 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "bin_bf16 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "bin_bf16 arg3");
+        aurex::internal::set_ze_args(zk, "bin_bf16 arg0", ap, bp, op, total);
         ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(bin_bf16)");
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
                  "append(bin_bf16)");
@@ -680,11 +666,7 @@ std::string append_binary_bf16_l0_impl(Context& ctx, ze_command_list_handle_t cm
         const std::string key = std::string(base_key) + "_bcast_r";
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<BinaryBcastRightBf16Kernel<Op>>(ctx, key, 5).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "bin_br_bf16 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "bin_br_bf16 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "bin_br_bf16 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "bin_br_bf16 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cols), &cols), "bin_br_bf16 arg4");
+        aurex::internal::set_ze_args(zk, "bin_br_bf16 arg0", ap, bp, op, total, cols);
         ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(bin_br_bf16)");
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
                  "append(bin_br_bf16)");
@@ -693,11 +675,7 @@ std::string append_binary_bf16_l0_impl(Context& ctx, ze_command_list_handle_t cm
     const std::string key = std::string(base_key) + "_bcast_l";
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<BinaryBcastLeftBf16Kernel<Op>>(ctx, key, 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "bin_bl_bf16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "bin_bl_bf16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "bin_bl_bf16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "bin_bl_bf16 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cols), &cols), "bin_bl_bf16 arg4");
+    aurex::internal::set_ze_args(zk, "bin_bl_bf16 arg0", ap, bp, op, total, cols);
     ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(bin_bl_bf16)");
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
              "append(bin_bl_bf16)");
@@ -720,10 +698,7 @@ std::string append_binary_f32_l0_impl(Context& ctx, ze_command_list_handle_t cmd
         const std::string key = base_key;
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<BinaryElemF32Kernel<Op>>(ctx, key, 4).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "bin_f32 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "bin_f32 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "bin_f32 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "bin_f32 arg3");
+        aurex::internal::set_ze_args(zk, "bin_f32 arg0", ap, bp, op, total);
         ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(bin_f32)");
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
                  "append(bin_f32)");
@@ -733,11 +708,7 @@ std::string append_binary_f32_l0_impl(Context& ctx, ze_command_list_handle_t cmd
         const std::string key = std::string(base_key) + "_bcast_r";
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<BinaryBcastRightF32Kernel<Op>>(ctx, key, 5).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "bin_br_f32 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "bin_br_f32 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "bin_br_f32 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "bin_br_f32 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cols), &cols), "bin_br_f32 arg4");
+        aurex::internal::set_ze_args(zk, "bin_br_f32 arg0", ap, bp, op, total, cols);
         ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(bin_br_f32)");
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
                  "append(bin_br_f32)");
@@ -746,11 +717,7 @@ std::string append_binary_f32_l0_impl(Context& ctx, ze_command_list_handle_t cmd
     const std::string key = std::string(base_key) + "_bcast_l";
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<BinaryBcastLeftF32Kernel<Op>>(ctx, key, 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "bin_bl_f32 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "bin_bl_f32 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "bin_bl_f32 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "bin_bl_f32 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cols), &cols), "bin_bl_f32 arg4");
+    aurex::internal::set_ze_args(zk, "bin_bl_f32 arg0", ap, bp, op, total, cols);
     ze_check(zeKernelSetGroupSize(zk, kEltwiseWgU32, 1, 1), "setGroupSize(bin_bl_f32)");
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
              "append(bin_bl_f32)");

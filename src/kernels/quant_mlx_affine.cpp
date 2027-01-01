@@ -1,5 +1,6 @@
 #include "aurex/ops_mlx_quant.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -4443,14 +4444,7 @@ std::string launch_esimd_mlx_16x64_ks_l0(Context& ctx, ze_command_list_handle_t 
         ctx.kernel_registry()
             .get_or_load<EsimdMlxGemm16x64KSplitDpaswKernel<Bits, ParamFmt, KSplit>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_16x64 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_16x64 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_16x64 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_16x64 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_16x64 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_16x64 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "mlx_16x64 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_16x64 arg7");
+    aurex::internal::set_ze_args(zk, "mlx_16x64 arg0", ap, wp, sp, bp, cp, M, N, K);
     const uint32_t wgs = static_cast<uint32_t>((N + 63) / 64);
     ze_check(zeKernelSetGroupSize(zk, static_cast<uint32_t>(16 * KSplit), 1, 1), "setGroupSize(mlx_16x64)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4482,14 +4476,7 @@ std::string launch_esimd_mlx4_16x128_burst_l0(Context& ctx, ze_command_list_hand
         ctx.kernel_registry()
             .get_or_load<EsimdMlx4Gemm16x128BurstKernel<ParamBf16, KSplit, GroupSize>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_16x128b arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_16x128b arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_16x128b arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_16x128b arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_16x128b arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_16x128b arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "mlx_16x128b arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_16x128b arg7");
+    aurex::internal::set_ze_args(zk, "mlx_16x128b arg0", ap, wp, sp, bp, cp, M, N, K);
     const uint32_t wgs = static_cast<uint32_t>((N + 127) / 128);
     ze_check(zeKernelSetGroupSize(zk, static_cast<uint32_t>(16 * KSplit), 1, 1), "setGroupSize(mlx_16x128b)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4587,14 +4574,7 @@ std::string launch_esimd_mlx_smallm16_l0(Context& ctx, ze_command_list_handle_t 
         ctx.kernel_registry()
             .get_or_load<EsimdMlxSmallM16DpasKernel<Bits, ParamFmt>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_sm16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_sm16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_sm16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_sm16 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_sm16 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_sm16 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "mlx_sm16 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_sm16 arg7");
+    aurex::internal::set_ze_args(zk, "mlx_sm16 arg0", ap, wp, sp, bp, cp, M, N, K);
     constexpr int kColsPerWG = 32 * 8;
     const uint32_t wgs = static_cast<uint32_t>((N + kColsPerWG - 1) / kColsPerWG);
     ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(mlx_sm16)");
@@ -4641,14 +4621,7 @@ std::string dispatch_esimd_mlx_smallm16_l0(Context& ctx, ze_command_list_handle_
             ctx.kernel_registry()
                 .get_or_load<EsimdMlxGemm16x128DpaswKernel<Bits, ParamFmt>>(ctx, key, 8)
                 .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_16x128 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_16x128 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_16x128 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_16x128 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_16x128 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_16x128 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "mlx_16x128 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_16x128 arg7");
+        aurex::internal::set_ze_args(zk, "mlx_16x128 arg0", ap, wp, sp, bp, cp, M, N, K);
         const uint32_t wgs = static_cast<uint32_t>((N + 127) / 128);
         ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(mlx_16x128)");
         ze_group_count_t d{wgs, 1, 1};
@@ -4702,14 +4675,7 @@ std::string launch_esimd_mlx_smallm16_gu_l0(Context& ctx, ze_command_list_handle
                 ctx.kernel_registry()
                     .get_or_load<EsimdMlx4Gemm16x128BurstGuKernel<ParamBf16>>(ctx, key, 8)
                     .ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_16x128b_gu arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_16x128b_gu arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_16x128b_gu arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_16x128b_gu arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_16x128b_gu arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_16x128b_gu arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(ff_dim), &ff_dim), "mlx_16x128b_gu arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_16x128b_gu arg7");
+            aurex::internal::set_ze_args(zk, "mlx_16x128b_gu arg0", ap, wp, sp, bp, cp, M, ff_dim, K);
             const uint32_t wgs = static_cast<uint32_t>((ff_dim + 63) / 64);
             ze_check(zeKernelSetGroupSize(zk, 16, 1, 1), "setGroupSize(mlx_16x128b_gu)");
             ze_group_count_t d{wgs, 1, 1};
@@ -4725,14 +4691,7 @@ std::string launch_esimd_mlx_smallm16_gu_l0(Context& ctx, ze_command_list_handle
             ctx.kernel_registry()
                 .get_or_load<EsimdMlxGemm16x128GateUpSwigluDpaswKernel<Bits, ParamBf16>>(ctx, key, 8)
                 .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_16x128_gu arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_16x128_gu arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_16x128_gu arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_16x128_gu arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_16x128_gu arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_16x128_gu arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(ff_dim), &ff_dim), "mlx_16x128_gu arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_16x128_gu arg7");
+        aurex::internal::set_ze_args(zk, "mlx_16x128_gu arg0", ap, wp, sp, bp, cp, M, ff_dim, K);
         const uint32_t wgs = static_cast<uint32_t>((ff_dim + 127) / 128);
         ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(mlx_16x128_gu)");
         ze_group_count_t d{wgs, 1, 1};
@@ -4746,14 +4705,7 @@ std::string launch_esimd_mlx_smallm16_gu_l0(Context& ctx, ze_command_list_handle
         ctx.kernel_registry()
             .get_or_load<EsimdMlxSmallM16GateUpSwigluKernel<Bits, ParamBf16>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_sm16_gu arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_sm16_gu arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_sm16_gu arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_sm16_gu arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_sm16_gu arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_sm16_gu arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(ff_dim), &ff_dim), "mlx_sm16_gu arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_sm16_gu arg7");
+    aurex::internal::set_ze_args(zk, "mlx_sm16_gu arg0", ap, wp, sp, bp, cp, M, ff_dim, K);
     const uint32_t wgs = static_cast<uint32_t>((ff_dim + 255) / 256);
     ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(mlx_sm16_gu)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4783,14 +4735,7 @@ std::string launch_esimd_mlx4_g256_smallm16_gu_l0(Context& ctx, ze_command_list_
         ctx.kernel_registry()
             .get_or_load<EsimdMlx4Gemm16x128BurstGuKernel<ParamBf16, 256>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_16x128b_gu256 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_16x128b_gu256 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_16x128b_gu256 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_16x128b_gu256 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_16x128b_gu256 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_16x128b_gu256 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(ff_dim), &ff_dim), "mlx_16x128b_gu256 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_16x128b_gu256 arg7");
+    aurex::internal::set_ze_args(zk, "mlx_16x128b_gu256 arg0", ap, wp, sp, bp, cp, M, ff_dim, K);
     const uint32_t wgs = static_cast<uint32_t>((ff_dim + 63) / 64);
     ze_check(zeKernelSetGroupSize(zk, 16, 1, 1), "setGroupSize(mlx_16x128b_gu256)");
     ze_group_count_t d{wgs, 1, 1};
@@ -5044,13 +4989,7 @@ std::string append_esimd_mlx_7arg_l0(Context& ctx, ze_command_list_handle_t cmd_
                                      const bf16* xp, bf16* yp, int N, int K) {
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 7).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "esimd_mlx arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "esimd_mlx arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(bp), &bp), "esimd_mlx arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "esimd_mlx arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "esimd_mlx arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "esimd_mlx arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "esimd_mlx arg6");
+    aurex::internal::set_ze_args(zk, "esimd_mlx arg0", wp, sp, bp, xp, yp, N, K);
     constexpr uint32_t wg_threads = static_cast<uint32_t>(RowsPerWG * KSplit);
     const uint32_t wgs = static_cast<uint32_t>((N + RowsPerWG - 1) / RowsPerWG);
     ze_check(zeKernelSetGroupSize(zk, wg_threads, 1, 1), "setGroupSize(esimd_mlx)");
@@ -5279,15 +5218,7 @@ std::string append_gemv_mlx_fallback_l0(Context& ctx, ze_command_list_handle_t c
     const std::string key = "gemv_mlx" + std::to_string(Bits) + "_fb" + mlx_param_suffix(ParamFmt);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<GemvMlxAffineFallbackKernel<Bits, ParamFmt>>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "mlx_fb arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "mlx_fb arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(bp), &bp), "mlx_fb arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "mlx_fb arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "mlx_fb arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "mlx_fb arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "mlx_fb arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "mlx_fb arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(rows), &rows), "mlx_fb arg8");
+    aurex::internal::set_ze_args(zk, "mlx_fb arg0", wp, sp, bp, xp, yp, N, K, group_size, rows);
     const uint32_t wgs = static_cast<uint32_t>((N + 15) / 16);
     ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(mlx_fb)");
     ze_group_count_t d{wgs, 1, 1};
@@ -5304,15 +5235,7 @@ std::string append_gate_up_mlx_fallback_l0(Context& ctx, ze_command_list_handle_
     const std::string key = "gemv_mlx" + std::to_string(Bits) + "_gu_fb" + (ParamBf16 ? "_bf16" : "_f32");
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<GemvMlxAffineGateUpFallbackKernel<Bits, ParamBf16>>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "mlx_gufb arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "mlx_gufb arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(bp), &bp), "mlx_gufb arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "mlx_gufb arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "mlx_gufb arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(ff_dim), &ff_dim), "mlx_gufb arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "mlx_gufb arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "mlx_gufb arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(rows), &rows), "mlx_gufb arg8");
+    aurex::internal::set_ze_args(zk, "mlx_gufb arg0", wp, sp, bp, xp, yp, ff_dim, K, group_size, rows);
     const uint32_t wgs = static_cast<uint32_t>((ff_dim + 15) / 16);
     ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(mlx_gufb)");
     ze_group_count_t d{wgs, 1, 1};
@@ -5338,29 +5261,12 @@ std::string append_esimd_mlx_gemm_128x128_l0(Context& ctx, ze_command_list_handl
         zk = ctx.kernel_registry()
                  .get_or_load<EsimdMlxGemm128x128GuardedKernel<Bits, ParamFmt, GroupSize>>(ctx, key, 10)
                  .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_gemm128g arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_gemm128g arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_gemm128g arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_gemm128g arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_gemm128g arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_gemm128g arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "mlx_gemm128g arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_gemm128g arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(grid_n), &grid_n), "mlx_gemm128g arg8");
-        ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(swizzle), &swizzle), "mlx_gemm128g arg9");
+        aurex::internal::set_ze_args(zk, "mlx_gemm128g arg0", ap, wp, sp, bp, cp, M, N, K, grid_n, swizzle);
     } else {
         zk = ctx.kernel_registry()
                  .get_or_load<EsimdMlxGemm128x128UnguardedKernel<Bits, ParamFmt, GroupSize>>(ctx, key, 9)
                  .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_gemm128u arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_gemm128u arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_gemm128u arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_gemm128u arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_gemm128u arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "mlx_gemm128u arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "mlx_gemm128u arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "mlx_gemm128u arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swizzle), &swizzle), "mlx_gemm128u arg8");
+        aurex::internal::set_ze_args(zk, "mlx_gemm128u arg0", ap, wp, sp, bp, cp, N, K, grid_n, swizzle);
     }
     ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(mlx_gemm128)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
@@ -5378,14 +5284,7 @@ std::string append_esimd_mlx_gemm_l0(Context& ctx, ze_command_list_handle_t cmd_
                             mlx_param_suffix(ParamFmt);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<EsimdMlxGemmDpaswKernel<Bits, ParamFmt>>(ctx, key, 8).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mlx_gemm arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "mlx_gemm arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "mlx_gemm arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "mlx_gemm arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "mlx_gemm arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "mlx_gemm arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "mlx_gemm arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "mlx_gemm arg7");
+    aurex::internal::set_ze_args(zk, "mlx_gemm arg0", ap, wp, sp, bp, cp, M, N, K);
     const uint32_t grid_m = static_cast<uint32_t>((M + kMlxBM - 1) / kMlxBM);
     const uint32_t grid_n = static_cast<uint32_t>((N + kMlxBN - 1) / kMlxBN);
     ze_check(zeKernelSetGroupSize(zk, kMlxWG, 1, 1), "setGroupSize(mlx_gemm)");
@@ -6021,15 +5920,7 @@ std::string append_embedding_lookup_mlx_affine_bf16_l0(
                 ctx.kernel_registry()
                     .get_or_load<EmbeddingLookupMlxAffineKernel<bits_c.value, bf16_c.value>>(ctx, key, 9)
                     .ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "embed_mlx arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "embed_mlx arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(bp), &bp), "embed_mlx arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(ids), &ids), "embed_mlx arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(op), &op), "embed_mlx arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(vocab), &vocab), "embed_mlx arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "embed_mlx arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "embed_mlx arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(count), &count), "embed_mlx arg8");
+            aurex::internal::set_ze_args(zk, "embed_mlx arg0", wp, sp, bp, ids, op, vocab, K, group_size, count);
             ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(embed_mlx)");
             ze_group_count_t d{static_cast<uint32_t>(count), 1, 1};
             ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),

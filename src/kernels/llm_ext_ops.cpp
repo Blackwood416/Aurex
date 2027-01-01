@@ -1,6 +1,6 @@
 #include "aurex/ops_llm_ext.hpp"
 #include "aurex/ops.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 

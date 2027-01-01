@@ -1,6 +1,7 @@
 #include "aurex/ops.hpp"
 #include "aurex/ops_gemm_ext.hpp"
 #include "internal/kernel_registry.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -1759,48 +1760,20 @@ void append_btile192_grf256_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     ze_kernel_handle_t zk = nullptr;
     if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
         zk = ctx.kernel_registry().get_or_load<Bf16Btile192Grf256NoExtra<Epi>>(ctx, key, 7).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bp a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bp a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bp a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "bp a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "bp a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "bp a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "bp a6");
+        aurex::internal::set_ze_args(zk, "bp a0", a_ptr, b_ptr, c_ptr, N, K, grid_n, swz);
     } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
         const bf16* bp = bias->ptr<bf16>();
         zk = ctx.kernel_registry().get_or_load<Bf16Btile192Grf256Bias<Epi>>(ctx, key, 8).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bp a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bp a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bp a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "bp a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "bp a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "bp a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "bp a6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "bp a7");
+        aurex::internal::set_ze_args(zk, "bp a0", a_ptr, b_ptr, c_ptr, bp, N, K, grid_n, swz);
     } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
         const bf16* rp = residual->ptr<bf16>();
         zk = ctx.kernel_registry().get_or_load<Bf16Btile192Grf256Res>(ctx, key, 8).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bp a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bp a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bp a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "bp a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "bp a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "bp a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "bp a6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "bp a7");
+        aurex::internal::set_ze_args(zk, "bp a0", a_ptr, b_ptr, c_ptr, rp, N, K, grid_n, swz);
     } else {
         const bf16* bp = bias->ptr<bf16>();
         const bf16* rp = residual->ptr<bf16>();
         zk = ctx.kernel_registry().get_or_load<Bf16Btile192Grf256BiasRes>(ctx, key, 9).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bp a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bp a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bp a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "bp a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "bp a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "bp a5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "bp a6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "bp a7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "bp a8");
+        aurex::internal::set_ze_args(zk, "bp a0", a_ptr, b_ptr, c_ptr, bp, rp, N, K, grid_n, swz);
     }
     ze_check(zeKernelSetGroupSize(zk, kPWG, 1, 1), "setGroupSize(btile192_grf256)");
     ze_group_count_t d{wgs, 1, 1};
@@ -1976,51 +1949,23 @@ void append_fast_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
         using KT = Bf16GemmFastNoExtra<Prepack, Epi>;
         zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 7).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bf16 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bf16 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bf16 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "bf16 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "bf16 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "bf16 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "bf16 arg6");
+        aurex::internal::set_ze_args(zk, "bf16 arg0", a_ptr, b_ptr, c_ptr, N, K, grid_n, swz);
     } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
         using KT = Bf16GemmFastBias<Prepack, Epi>;
         const bf16* bias_ptr = bias->ptr<bf16>();
         zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 8).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bf16 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bf16 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bf16 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "bf16 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "bf16 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "bf16 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "bf16 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "bf16 arg7");
+        aurex::internal::set_ze_args(zk, "bf16 arg0", a_ptr, b_ptr, c_ptr, bias_ptr, N, K, grid_n, swz);
     } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
         using KT = Bf16GemmFastRes<Prepack>;
         const bf16* res_ptr = residual->ptr<bf16>();
         zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 8).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bf16 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bf16 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bf16 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(res_ptr), &res_ptr), "bf16 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "bf16 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "bf16 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "bf16 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "bf16 arg7");
+        aurex::internal::set_ze_args(zk, "bf16 arg0", a_ptr, b_ptr, c_ptr, res_ptr, N, K, grid_n, swz);
     } else {
         using KT = Bf16GemmFastBiasRes<Prepack>;
         const bf16* bias_ptr = bias->ptr<bf16>();
         const bf16* res_ptr = residual->ptr<bf16>();
         zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 9).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bf16 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bf16 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bf16 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "bf16 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_ptr), &res_ptr), "bf16 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "bf16 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "bf16 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "bf16 arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "bf16 arg8");
+        aurex::internal::set_ze_args(zk, "bf16 arg0", a_ptr, b_ptr, c_ptr, bias_ptr, res_ptr, N, K, grid_n, swz);
     }
 
     ze_check(zeKernelSetGroupSize(zk, kWG, 1, 1), "zeKernelSetGroupSize(bf16_gemm)");
@@ -2356,15 +2301,7 @@ std::string append_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         ctx.kernel_registry()
             .get_or_load<Bf16GemmEsimdTiledTailKernel>(ctx, "bf16_gemm_esimd_tiled_tail", 9)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "tail arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "tail arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "tail arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bias_ptr), &bias_ptr), "tail arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(res_ptr), &res_ptr), "tail arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(m_i), &m_i), "tail arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(n_i), &n_i), "tail arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(k_i), &k_i), "tail arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(epi_i), &epi_i), "tail arg8");
+    aurex::internal::set_ze_args(zk, "tail arg0", a_ptr, b_ptr, c_ptr, bias_ptr, res_ptr, m_i, n_i, k_i, epi_i);
 
     const uint32_t grid_m = static_cast<uint32_t>((M + kTBM - 1) / kTBM);
     const uint32_t grid_n = static_cast<uint32_t>((N + kTBN - 1) / kTBN);
@@ -2390,16 +2327,7 @@ static std::string append_swiglu_gemm_bf16_l0_impl(Context& ctx, ze_command_list
         if (has_bias) {
             ze_kernel_handle_t zk =
                 ctx.kernel_registry().get_or_load<SwiGLUGemm256x128Bias>(ctx, "swiglu_gemm_256x128_bias", 10).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "swiglu2 arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wg_ptr), &wg_ptr), "swiglu2 arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wu_ptr), &wu_ptr), "swiglu2 arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(o_ptr), &o_ptr), "swiglu2 arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(bg_ptr), &bg_ptr), "swiglu2 arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(bu_ptr), &bu_ptr), "swiglu2 arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "swiglu2 arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "swiglu2 arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(stride_b), &stride_b), "swiglu2 arg8");
-            ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(grid_n), &grid_n), "swiglu2 arg9");
+            aurex::internal::set_ze_args(zk, "swiglu2 arg0", a_ptr, wg_ptr, wu_ptr, o_ptr, bg_ptr, bu_ptr, N, K, stride_b, grid_n);
             ze_check(zeKernelSetGroupSize(zk, kSWG, 1, 1), "setGroupSize(swiglu2_bias)");
             ze_group_count_t d{wgs, 1, 1};
             ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2408,14 +2336,7 @@ static std::string append_swiglu_gemm_bf16_l0_impl(Context& ctx, ze_command_list
         }
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<SwiGLUGemm256x128NoBias>(ctx, "swiglu_gemm_256x128_nobias", 8).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "swiglu2 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wg_ptr), &wg_ptr), "swiglu2 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wu_ptr), &wu_ptr), "swiglu2 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(o_ptr), &o_ptr), "swiglu2 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "swiglu2 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "swiglu2 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(stride_b), &stride_b), "swiglu2 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "swiglu2 arg7");
+        aurex::internal::set_ze_args(zk, "swiglu2 arg0", a_ptr, wg_ptr, wu_ptr, o_ptr, N, K, stride_b, grid_n);
         ze_check(zeKernelSetGroupSize(zk, kSWG, 1, 1), "setGroupSize(swiglu2)");
         ze_group_count_t d{wgs, 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2432,16 +2353,7 @@ static std::string append_swiglu_gemm_bf16_l0_impl(Context& ctx, ze_command_list
         if (has_bias) {
             ze_kernel_handle_t zk =
                 ctx.kernel_registry().get_or_load<SwiGLUGemmFastBias>(ctx, "swiglu_gemm_fast_bias", 10).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "swiglu arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wg_ptr), &wg_ptr), "swiglu arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wu_ptr), &wu_ptr), "swiglu arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(o_ptr), &o_ptr), "swiglu arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(bg_ptr), &bg_ptr), "swiglu arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(bu_ptr), &bu_ptr), "swiglu arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "swiglu arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "swiglu arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(stride_b), &stride_b), "swiglu arg8");
-            ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(grid_n), &grid_n), "swiglu arg9");
+            aurex::internal::set_ze_args(zk, "swiglu arg0", a_ptr, wg_ptr, wu_ptr, o_ptr, bg_ptr, bu_ptr, N, K, stride_b, grid_n);
             ze_check(zeKernelSetGroupSize(zk, kSWG, 1, 1), "setGroupSize(swiglu_bias)");
             ze_group_count_t d{wgs, 1, 1};
             ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2450,14 +2362,7 @@ static std::string append_swiglu_gemm_bf16_l0_impl(Context& ctx, ze_command_list
         }
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<SwiGLUGemmFastNoBias>(ctx, "swiglu_gemm_fast_nobias", 8).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "swiglu arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wg_ptr), &wg_ptr), "swiglu arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wu_ptr), &wu_ptr), "swiglu arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(o_ptr), &o_ptr), "swiglu arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "swiglu arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "swiglu arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(stride_b), &stride_b), "swiglu arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "swiglu arg7");
+        aurex::internal::set_ze_args(zk, "swiglu arg0", a_ptr, wg_ptr, wu_ptr, o_ptr, N, K, stride_b, grid_n);
         ze_check(zeKernelSetGroupSize(zk, kSWG, 1, 1), "setGroupSize(swiglu)");
         ze_group_count_t d{wgs, 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2468,17 +2373,7 @@ static std::string append_swiglu_gemm_bf16_l0_impl(Context& ctx, ze_command_list
     const int has_bias_i = has_bias ? 1 : 0;
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<SwiGLUGemmTailKernel>(ctx, "swiglu_gemm_esimd_tail", 11).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "swiglu_t arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wg_ptr), &wg_ptr), "swiglu_t arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wu_ptr), &wu_ptr), "swiglu_t arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(o_ptr), &o_ptr), "swiglu_t arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(bg_ptr), &bg_ptr), "swiglu_t arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(bu_ptr), &bu_ptr), "swiglu_t arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(M), &M), "swiglu_t arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(N), &N), "swiglu_t arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(K), &K), "swiglu_t arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(stride_b), &stride_b), "swiglu_t arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(has_bias_i), &has_bias_i), "swiglu_t arg10");
+    aurex::internal::set_ze_args(zk, "swiglu_t arg0", a_ptr, wg_ptr, wu_ptr, o_ptr, bg_ptr, bu_ptr, M, N, K, stride_b, has_bias_i);
     const uint32_t grid_m = static_cast<uint32_t>((M + kSTBM - 1) / kSTBM);
     const uint32_t grid_n = static_cast<uint32_t>((N + kSTBN - 1) / kSTBN);
     ze_check(zeKernelSetGroupSize(zk, kSTWG, 1, 1), "setGroupSize(swiglu_tail)");

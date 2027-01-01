@@ -1,6 +1,7 @@
 #include "aurex/ops_hc_moe.hpp"
 #include "aurex/graph.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_quant_nf4.hpp"
 
 #include <sycl/sycl.hpp>
@@ -4451,14 +4452,7 @@ std::string append_moe_front_cfg_impl(
     const std::string key = "esimd_moe_front_fused_r" + std::to_string(StaticRows) +
                             "_w" + std::to_string(RowsPerWG) + "k" + std::to_string(KSplit);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 8).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(router_w), &router_w), "moe_front arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(shared_gate_w), &shared_gate_w), "moe_front arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(x), &x), "moe_front arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(router_scores), &router_scores), "moe_front arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(shared_gate), &shared_gate), "moe_front arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(optional_x_host), &optional_x_host), "moe_front arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(hidden), &hidden), "moe_front arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(experts), &experts), "moe_front arg7");
+    aurex::internal::set_ze_args(zk, "moe_front arg0", router_w, shared_gate_w, x, router_scores, shared_gate, optional_x_host, hidden, experts);
     const uint32_t wgs = static_cast<uint32_t>((experts + 1 + K::kRowsPerWg - 1) / K::kRowsPerWg);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_front)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4498,15 +4492,7 @@ std::string append_hc_down_w8a16_impl(
     const std::string key = std::string("esimd_hc_down_inject_w8a16_") +
         (Bf16Scale ? "bf16s_r" : "f32s_r") + std::to_string(StaticRows);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(N), &N), "hc_down_w8 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w_down_q), &w_down_q), "hc_down_w8 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(s_down), &s_down), "hc_down_w8 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(w_inject), &w_inject), "hc_down_w8 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(act), &act), "hc_down_w8 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(inj), &inj), "hc_down_w8 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(lowrank), &lowrank), "hc_down_w8 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_dim), &group_dim), "hc_down_w8 arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(groups), &groups), "hc_down_w8 arg8");
+    aurex::internal::set_ze_args(zk, "hc_down_w8 arg0", N, w_down_q, s_down, w_inject, act, inj, lowrank, group_dim, groups);
     const int total_rows = lowrank + (w_inject != nullptr ? groups : 0);
     const uint32_t wgs = static_cast<uint32_t>((total_rows + K::kRowsPerWg - 1) / K::kRowsPerWg);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_down_w8)");
@@ -4529,12 +4515,7 @@ std::string append_hc_up_w8a16_impl(
     const std::string key = std::string("esimd_hc_up_mix_w8a16_k") + std::to_string(Lowrank) +
         (Bf16Scale ? "_bf16s_r" : "_f32s_r") + std::to_string(StaticRows);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 6).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(act), &act), "hc_up_w8 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w_up_q), &w_up_q), "hc_up_w8 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(s_up), &s_up), "hc_up_w8 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "hc_up_w8 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(x), &x), "hc_up_w8 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(group_dim), &group_dim), "hc_up_w8 arg5");
+    aurex::internal::set_ze_args(zk, "hc_up_w8 arg0", act, w_up_q, s_up, N, x, group_dim);
     const uint32_t wgs = static_cast<uint32_t>((group_dim + K::kDimsPerWg - 1) / K::kDimsPerWg);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_up_w8)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4555,14 +4536,7 @@ std::string append_hc_down_impl(
     }
     const std::string key = "esimd_hc_down_inject_r" + std::to_string(StaticRows);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 8).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(N), &N), "hc_down arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w_down), &w_down), "hc_down arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(w_inject), &w_inject), "hc_down arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(act), &act), "hc_down arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(inj), &inj), "hc_down arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(lowrank), &lowrank), "hc_down arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(group_dim), &group_dim), "hc_down arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(groups), &groups), "hc_down arg7");
+    aurex::internal::set_ze_args(zk, "hc_down arg0", N, w_down, w_inject, act, inj, lowrank, group_dim, groups);
     const int total_rows = lowrank + (w_inject != nullptr ? groups : 0);
     const uint32_t wgs = static_cast<uint32_t>((total_rows + K::kRowsPerWg - 1) / K::kRowsPerWg);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_down)");
@@ -4583,11 +4557,7 @@ std::string append_hc_up_impl(
     }
     const std::string key = "esimd_hc_up_mix_k" + std::to_string(Lowrank) + "_r" + std::to_string(StaticRows);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(act), &act), "hc_up arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w_up), &w_up), "hc_up arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(N), &N), "hc_up arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(x), &x), "hc_up arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(group_dim), &group_dim), "hc_up arg4");
+    aurex::internal::set_ze_args(zk, "hc_up arg0", act, w_up, N, x, group_dim);
     const uint32_t wgs = static_cast<uint32_t>((group_dim + K::kDimsPerWg - 1) / K::kDimsPerWg);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_up)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4609,15 +4579,7 @@ std::string append_moe_gu_impl(
     }
     const std::string key = "esimd_moe_n256_gu_r" + std::to_string(RowsPerWG) + "_k" + std::to_string(KSplit);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(slots), &slots), "moe_gu arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(selected), &selected), "moe_gu arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(token_ids), &token_ids), "moe_gu arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(nested_qmap), &nested_qmap), "moe_gu arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(x), &x), "moe_gu arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(h), &h), "moe_gu arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(num_experts), &num_experts), "moe_gu arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(hidden), &hidden), "moe_gu arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(intermediate), &intermediate), "moe_gu arg8");
+    aurex::internal::set_ze_args(zk, "moe_gu arg0", slots, selected, token_ids, nested_qmap, x, h, num_experts, hidden, intermediate);
     const int total_rows = num_experts * intermediate;
     const uint32_t wgs = static_cast<uint32_t>((total_rows + RowsPerWG - 1) / RowsPerWG);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_gu)");
@@ -4648,21 +4610,7 @@ std::string append_gdn_esimd_impl(
     const std::string key = SigmoidGate ? "esimd_gdn_decode_bf16_sigmoid" : "esimd_gdn_decode_bf16_silu";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 15).ze_kernel;
     const float* cs_const = conv_state;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(linear_all), &linear_all), "gdn arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(conv_w), &conv_w), "gdn arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(norm_w), &norm_w), "gdn arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(a_log), &a_log), "gdn arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(dt_bias), &dt_bias), "gdn arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(state), &state), "gdn arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(cs_const), &cs_const), "gdn arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(out), &out), "gdn arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(conv_head), &conv_head), "gdn arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(conv_head_dev), &conv_head_dev), "gdn arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(q_heads), &q_heads), "gdn arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(v_heads), &v_heads), "gdn arg11");
-    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "gdn arg12");
-    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(eff_scale), &eff_scale), "gdn arg13");
-    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(state_in), &state_in), "gdn arg14");
+    aurex::internal::set_ze_args(zk, "gdn arg0", linear_all, conv_w, norm_w, a_log, dt_bias, state, cs_const, out, conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale, state_in);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(gdn)");
     ze_group_count_t d{static_cast<uint32_t>(v_heads), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gdn)");
@@ -4673,11 +4621,7 @@ std::string append_gdn_esimd_impl(
         ze_kernel_handle_t zk_c =
             ctx.kernel_registry().get_or_load<EsimdGdnCommitConvHistoryKernel>(
                 ctx, "esimd_gdn_commit_conv_history", 5).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdn_c arg0");
-        ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdn_c arg1");
-        ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdn_c arg2");
-        ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdn_c arg3");
-        ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdn_c arg4");
+        aurex::internal::set_ze_args(zk_c, "gdn_c arg0", linear_all, conv_state, conv_head, conv_head_dev, qkv_dim);
         const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
         const uint32_t c_wgs = (total_threads + EsimdGdnCommitConvHistoryKernel::kWg - 1)
                              / EsimdGdnCommitConvHistoryKernel::kWg;
@@ -4710,21 +4654,7 @@ std::string append_gdn_2step_esimd_impl(
     const std::string key = SigmoidGate ? "esimd_gdn_decode_2step_bf16_sigmoid" : "esimd_gdn_decode_2step_bf16_silu";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 15).ze_kernel;
     const float* cs_const = conv_state;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(linear_all), &linear_all), "gdn2 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(conv_w), &conv_w), "gdn2 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(norm_w), &norm_w), "gdn2 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(a_log), &a_log), "gdn2 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(dt_bias), &dt_bias), "gdn2 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(state), &state), "gdn2 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(cs_const), &cs_const), "gdn2 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(out), &out), "gdn2 arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(conv_head), &conv_head), "gdn2 arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(conv_head_dev), &conv_head_dev), "gdn2 arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(q_heads), &q_heads), "gdn2 arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(v_heads), &v_heads), "gdn2 arg11");
-    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "gdn2 arg12");
-    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(eff_scale), &eff_scale), "gdn2 arg13");
-    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(state_in), &state_in), "gdn2 arg14");
+    aurex::internal::set_ze_args(zk, "gdn2 arg0", linear_all, conv_w, norm_w, a_log, dt_bias, state, cs_const, out, conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale, state_in);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(gdn2)");
     ze_group_count_t d{static_cast<uint32_t>(v_heads), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gdn2)");
@@ -4737,12 +4667,7 @@ std::string append_gdn_2step_esimd_impl(
         ze_kernel_handle_t zk_c =
             ctx.kernel_registry().get_or_load<EsimdGdnCommitConvHistory2StepKernel>(
                 ctx, "esimd_gdn_commit_conv_history_2step", 6).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdn2_c arg0");
-        ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdn2_c arg1");
-        ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdn2_c arg2");
-        ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdn2_c arg3");
-        ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdn2_c arg4");
-        ze_check(zeKernelSetArgumentValue(zk_c, 5, sizeof(linear_stride), &linear_stride), "gdn2_c arg5");
+        aurex::internal::set_ze_args(zk_c, "gdn2_c arg0", linear_all, conv_state, conv_head, conv_head_dev, qkv_dim, linear_stride);
         const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
         const uint32_t c_wgs = (total_threads + EsimdGdnCommitConvHistory2StepKernel::kWg - 1)
                              / EsimdGdnCommitConvHistory2StepKernel::kWg;
@@ -4777,21 +4702,7 @@ std::string append_gdn_kstep_esimd_impl(
                             (SigmoidGate ? "step_bf16_sigmoid" : "step_bf16_silu");
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 15).ze_kernel;
     const float* cs_const = conv_state;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(linear_all), &linear_all), "gdnk arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(conv_w), &conv_w), "gdnk arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(norm_w), &norm_w), "gdnk arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(a_log), &a_log), "gdnk arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(dt_bias), &dt_bias), "gdnk arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(state), &state), "gdnk arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(cs_const), &cs_const), "gdnk arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(out), &out), "gdnk arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(conv_head), &conv_head), "gdnk arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(conv_head_dev), &conv_head_dev), "gdnk arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(q_heads), &q_heads), "gdnk arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(v_heads), &v_heads), "gdnk arg11");
-    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(eps), &eps), "gdnk arg12");
-    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(eff_scale), &eff_scale), "gdnk arg13");
-    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(state_in), &state_in), "gdnk arg14");
+    aurex::internal::set_ze_args(zk, "gdnk arg0", linear_all, conv_w, norm_w, a_log, dt_bias, state, cs_const, out, conv_head, conv_head_dev, q_heads, v_heads, eps, eff_scale, state_in);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(gdnk)");
     ze_group_count_t d{static_cast<uint32_t>(v_heads), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gdnk)");
@@ -4803,12 +4714,7 @@ std::string append_gdn_kstep_esimd_impl(
         const int linear_stride = qkv_dim + v_dim + 2 * v_heads;
         const std::string ckey = std::string("esimd_gdn_commit_conv_history_") + std::to_string(Steps) + "step";
         ze_kernel_handle_t zk_c = ctx.kernel_registry().get_or_load<KC>(ctx, ckey, 6).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdnk_c arg0");
-        ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdnk_c arg1");
-        ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdnk_c arg2");
-        ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdnk_c arg3");
-        ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdnk_c arg4");
-        ze_check(zeKernelSetArgumentValue(zk_c, 5, sizeof(linear_stride), &linear_stride), "gdnk_c arg5");
+        aurex::internal::set_ze_args(zk_c, "gdnk_c arg0", linear_all, conv_state, conv_head, conv_head_dev, qkv_dim, linear_stride);
         const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
         const uint32_t c_wgs = (total_threads + KC::kWg - 1) / KC::kWg;
         ze_check(zeKernelSetGroupSize(zk_c, KC::kWg, 1, 1), "setGroupSize(gdnk_c)");
@@ -5637,15 +5543,7 @@ std::string append_hc_inject_add_grouped_rms_norm_bf16_l0(
     const std::string key = "esimd_hc_inject_grouped_rmsnorm";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 9).ze_kernel;
     const int p1 = plus_one ? 1 : 0;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(H), &H), "hc_norm arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(y), &y), "hc_norm arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(inj), &inj), "hc_norm arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(norm_w), &norm_w), "hc_norm arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(out_N), &out_N), "hc_norm arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(eps), &eps), "hc_norm arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(groups), &groups), "hc_norm arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_dim), &group_dim), "hc_norm arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(p1), &p1), "hc_norm arg8");
+    aurex::internal::set_ze_args(zk, "hc_norm arg0", H, y, inj, norm_w, out_N, eps, groups, group_dim, p1);
     const uint32_t wgs = static_cast<uint32_t>(rows * groups);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_norm)");
     ze_group_count_t d{wgs, 1, 1};
@@ -5706,12 +5604,7 @@ std::string append_hc_inject_add_bf16_l0(
         if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K::kWg, K::kWg), K{nullptr, nullptr, nullptr, 0, 0, 0});
         const std::string key = "esimd_hc_inject_add_1d_bf16";
         ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 6).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(H), &H), "hc_inj a0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(y), &y), "hc_inj a1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(inj), &inj), "hc_inj a2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rows), &rows), "hc_inj a3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(group_dim), &group_dim), "hc_inj a4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(groups), &groups), "hc_inj a5");
+        aurex::internal::set_ze_args(zk, "hc_inj a0", H, y, inj, rows, group_dim, groups);
         const uint32_t wgs = (total_threads + K::kWg - 1) / K::kWg;
         ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_inj)");
         ze_group_count_t d{wgs, 1, 1};
@@ -5722,12 +5615,7 @@ std::string append_hc_inject_add_bf16_l0(
     if (false) ctx.sycl_queue().parallel_for(sycl::nd_range<1>(K::kWg, K::kWg), K{nullptr, nullptr, nullptr, 0, 0, 0});
     const std::string key = "esimd_hc_inject_add_1d_f32";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 6).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(H), &H), "hc_inj a0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(y), &y), "hc_inj a1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(inj), &inj), "hc_inj a2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rows), &rows), "hc_inj a3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(group_dim), &group_dim), "hc_inj a4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(groups), &groups), "hc_inj a5");
+    aurex::internal::set_ze_args(zk, "hc_inj a0", H, y, inj, rows, group_dim, groups);
     const uint32_t wgs = (total_threads + K::kWg - 1) / K::kWg;
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_inj)");
     ze_group_count_t d{wgs, 1, 1};
@@ -5825,13 +5713,7 @@ std::string append_ple_gate_value_bf16_l0(
     }
     const std::string key = "esimd_ple_gate_value_bf16";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<Ker>(ctx, key, 7).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(K), &K), "ple_gv a0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(Q), &Q), "ple_gv a1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(V), &V), "ple_gv a2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(GV), &GV), "ple_gv a3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rows), &rows), "ple_gv a4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(hc_count), &hc_count), "ple_gv a5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(hidden_size), &hidden_size), "ple_gv a6");
+    aurex::internal::set_ze_args(zk, "ple_gv a0", K, Q, V, GV, rows, hc_count, hidden_size);
     ze_check(zeKernelSetGroupSize(zk, Ker::kWg, 1, 1), "setGroupSize(ple_gv)");
     ze_group_count_t d{static_cast<uint32_t>(rows * hc_count), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(ple_gv)");
@@ -5854,16 +5736,7 @@ std::string append_ple_dilated_conv_silu_add_bf16_l0(
     }
     const std::string key = "esimd_ple_dilated_conv_silu_add_bf16";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<Ker>(ctx, key, 10).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(gv_normed), &gv_normed), "ple_conv a0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(gv), &gv), "ple_conv a1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(conv_state), &conv_state), "ple_conv a2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(conv_head), &conv_head), "ple_conv a3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(conv_head_dev), &conv_head_dev), "ple_conv a4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(conv_w), &conv_w), "ple_conv a5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(out), &out), "ple_conv a6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(residual), &residual), "ple_conv a7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(rows), &rows), "ple_conv a8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(channels), &channels), "ple_conv a9");
+    aurex::internal::set_ze_args(zk, "ple_conv a0", gv_normed, gv, conv_state, conv_head, conv_head_dev, conv_w, out, residual, rows, channels);
     const uint32_t threads = static_cast<uint32_t>((channels + 31) / 32);
     const uint32_t wgs = (threads + Ker::kWg - 1) / Ker::kWg;
     ze_check(zeKernelSetGroupSize(zk, Ker::kWg, 1, 1), "setGroupSize(ple_conv)");
@@ -5886,10 +5759,7 @@ std::string append_broadcast_add_rows_bf16_l0(
     }
     const std::string key = "esimd_broadcast_add_rows_bf16";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<Ker>(ctx, key, 4).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(dst), &dst), "bcast_add a0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(src), &src), "bcast_add a1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(groups), &groups), "bcast_add a2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(dim), &dim), "bcast_add a3");
+    aurex::internal::set_ze_args(zk, "bcast_add a0", dst, src, groups, dim);
     const uint32_t chunks = static_cast<uint32_t>((dim + 31) / 32);
     const uint32_t total_threads = static_cast<uint32_t>(groups) * chunks;
     const uint32_t wgs = (total_threads + Ker::kWg - 1) / Ker::kWg;
@@ -5935,17 +5805,7 @@ std::string append_moe_nf4_nested256_down_to_rank_f32_l0(
     }
     const std::string key = "esimd_moe_n256_down_f32";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 11).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(slots), &slots), "moe_dn arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(selected), &selected), "moe_dn arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(ranks), &ranks), "moe_dn arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(token_ids), &token_ids), "moe_dn arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(nested_qmap), &nested_qmap), "moe_dn arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(h), &h), "moe_dn arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(down_acc), &down_acc), "moe_dn arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(num_experts), &num_experts), "moe_dn arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(top_k), &top_k), "moe_dn arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(intermediate), &intermediate), "moe_dn arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(hidden), &hidden), "moe_dn arg10");
+    aurex::internal::set_ze_args(zk, "moe_dn arg0", slots, selected, ranks, token_ids, nested_qmap, h, down_acc, num_experts, top_k, intermediate, hidden);
     const uint32_t total_quads = static_cast<uint32_t>(num_experts * (hidden >> 2));
     const uint32_t wgs = (total_quads + K::kWg - 1) / K::kWg;
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_dn)");
@@ -6040,12 +5900,7 @@ std::string append_gdn_commit_conv_history_esimd_l0(
             }
             const std::string ckey = std::string("esimd_gdn_commit_conv_history_") + std::to_string(KSteps) + "step";
             ze_kernel_handle_t zk_c = ctx.kernel_registry().get_or_load<KC>(ctx, ckey, 6).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdnk_c arg0");
-            ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdnk_c arg1");
-            ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdnk_c arg2");
-            ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdnk_c arg3");
-            ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdnk_c arg4");
-            ze_check(zeKernelSetArgumentValue(zk_c, 5, sizeof(linear_stride), &linear_stride), "gdnk_c arg5");
+            aurex::internal::set_ze_args(zk_c, "gdnk_c arg0", linear_all, conv_state, conv_head, conv_head_dev, qkv_dim, linear_stride);
             const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
             const uint32_t c_wgs = (total_threads + KC::kWg - 1) / KC::kWg;
             ze_check(zeKernelSetGroupSize(zk_c, KC::kWg, 1, 1), "setGroupSize(gdnk_c)");
@@ -6066,12 +5921,7 @@ std::string append_gdn_commit_conv_history_esimd_l0(
         ze_kernel_handle_t zk_c =
             ctx.kernel_registry().get_or_load<EsimdGdnCommitConvHistory2StepKernel>(
                 ctx, "esimd_gdn_commit_conv_history_2step", 6).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdn2_c arg0");
-        ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdn2_c arg1");
-        ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdn2_c arg2");
-        ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdn2_c arg3");
-        ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdn2_c arg4");
-        ze_check(zeKernelSetArgumentValue(zk_c, 5, sizeof(linear_stride), &linear_stride), "gdn2_c arg5");
+        aurex::internal::set_ze_args(zk_c, "gdn2_c arg0", linear_all, conv_state, conv_head, conv_head_dev, qkv_dim, linear_stride);
         const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
         const uint32_t c_wgs = (total_threads + EsimdGdnCommitConvHistory2StepKernel::kWg - 1)
                              / EsimdGdnCommitConvHistory2StepKernel::kWg;
@@ -6088,11 +5938,7 @@ std::string append_gdn_commit_conv_history_esimd_l0(
     ze_kernel_handle_t zk_c =
         ctx.kernel_registry().get_or_load<EsimdGdnCommitConvHistoryKernel>(
             ctx, "esimd_gdn_commit_conv_history", 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk_c, 0, sizeof(linear_all), &linear_all), "gdn_c arg0");
-    ze_check(zeKernelSetArgumentValue(zk_c, 1, sizeof(conv_state), &conv_state), "gdn_c arg1");
-    ze_check(zeKernelSetArgumentValue(zk_c, 2, sizeof(conv_head), &conv_head), "gdn_c arg2");
-    ze_check(zeKernelSetArgumentValue(zk_c, 3, sizeof(conv_head_dev), &conv_head_dev), "gdn_c arg3");
-    ze_check(zeKernelSetArgumentValue(zk_c, 4, sizeof(qkv_dim), &qkv_dim), "gdn_c arg4");
+    aurex::internal::set_ze_args(zk_c, "gdn_c arg0", linear_all, conv_state, conv_head, conv_head_dev, qkv_dim);
     const uint32_t total_threads = static_cast<uint32_t>((qkv_dim + 31) / 32);
     const uint32_t c_wgs = (total_threads + EsimdGdnCommitConvHistoryKernel::kWg - 1)
                          / EsimdGdnCommitConvHistoryKernel::kWg;
@@ -6129,11 +5975,7 @@ std::string append_router_softmax_topk512_bf16_l0(
     const std::string key = "esimd_router_softmax_topk512";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 5).ze_kernel;
     const int norm_i = norm_topk_prob ? 1 : 0;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(router_scores), &router_scores), "topk arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(expert_ids), &expert_ids), "topk arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(expert_weights), &expert_weights), "topk arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(top_k), &top_k), "topk arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(norm_i), &norm_i), "topk arg4");
+    aurex::internal::set_ze_args(zk, "topk arg0", router_scores, expert_ids, expert_weights, top_k, norm_i);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(topk)");
     ze_group_count_t d{static_cast<uint32_t>(tokens), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(topk)");
@@ -6153,12 +5995,7 @@ std::string append_router_softmax_topk256_bf16_l0(
     const std::string key = "esimd_router_softmax_topk256";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 6).ze_kernel;
     const int norm_i = norm_topk_prob ? 1 : 0;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(router_scores), &router_scores), "topk256 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(expert_ids), &expert_ids), "topk256 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(expert_weights), &expert_weights), "topk256 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(top_k), &top_k), "topk256 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(norm_i), &norm_i), "topk256 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(device_ids), &device_ids), "topk256 arg5");
+    aurex::internal::set_ze_args(zk, "topk256 arg0", router_scores, expert_ids, expert_weights, top_k, norm_i, device_ids);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(topk256)");
     ze_group_count_t d{static_cast<uint32_t>(tokens), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(topk256)");
@@ -6178,15 +6015,7 @@ std::string append_moe_ordered_accumulate_bf16_l0(
     }
     const std::string key = "esimd_moe_ordered_accumulate";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(down_acc), &down_acc), "moe_acc arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(cpu_values), &cpu_values), "moe_acc arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(rank_to_row), &rank_to_row), "moe_acc arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(weights), &weights), "moe_acc arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(shared_out), &shared_out), "moe_acc arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(shared_gate), &shared_gate), "moe_acc arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(y), &y), "moe_acc arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(top_k), &top_k), "moe_acc arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(hidden), &hidden), "moe_acc arg8");
+    aurex::internal::set_ze_args(zk, "moe_acc arg0", down_acc, cpu_values, rank_to_row, weights, shared_out, shared_gate, y, top_k, hidden);
     const uint32_t total_threads = static_cast<uint32_t>(hidden / 16);
     const uint32_t wgs = (total_threads + K::kWg - 1) / K::kWg;
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_acc)");
@@ -6234,11 +6063,7 @@ std::string append_copy_row_by_ctrl_bf16_l0(
     }
     const std::string key = "esimd_copy_row_by_ctrl_bf16";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(src), &src), "copy_ctrl arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(dst_base), &dst_base), "copy_ctrl arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(d_ctrl), &d_ctrl), "copy_ctrl arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(row_elems), &row_elems), "copy_ctrl arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(step_offset), &step_offset), "copy_ctrl arg4");
+    aurex::internal::set_ze_args(zk, "copy_ctrl arg0", src, dst_base, d_ctrl, row_elems, step_offset);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(copy_ctrl)");
     ze_group_count_t d{static_cast<uint32_t>(rows), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(copy_ctrl)");
@@ -6300,16 +6125,7 @@ std::string append_moe_nf4_nested256_gate_up_swiglu_routed_bf16_l0(
     ze_kernel_handle_t zk = select_routed_kernel<EsimdMoeNested256GateUpSwigluRoutedKernel>(
         ctx, mode, key, "esimd_moe_n256_gu_routed", "esimd_moe_n256_gu_pair",
         "esimd_moe_n256_gu_gc2_77");
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_gur arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_gur arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_gur arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(nested_qmap), &nested_qmap), "moe_gur arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(x), &x), "moe_gur arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(h), &h), "moe_gur arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(num_tokens), &num_tokens), "moe_gur arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(top_k), &top_k), "moe_gur arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(hidden), &hidden), "moe_gur arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(intermediate), &intermediate), "moe_gur arg9");
+    aurex::internal::set_ze_args(zk, "moe_gur arg0", resident_slots, layer_slot_map, router_ids, nested_qmap, x, h, num_tokens, top_k, hidden, intermediate);
     const uint32_t total_rows = static_cast<uint32_t>(num_tokens * top_k * intermediate);
     const uint32_t wgs = (total_rows + K::kWg - 1) / K::kWg;
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_gur)");
@@ -6335,16 +6151,7 @@ std::string append_moe_nf4_nested256_down_to_rank_routed_f32_l0(
     ze_kernel_handle_t zk = select_routed_kernel<EsimdMoeNested256DownToRankRoutedF32Kernel>(
         ctx, mode, key, "esimd_moe_n256_down_routed_f32", "esimd_moe_n256_down_pair",
         "esimd_moe_n256_down_gc2_77");
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_dnr arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_dnr arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_dnr arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(nested_qmap), &nested_qmap), "moe_dnr arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(h), &h), "moe_dnr arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(down_acc), &down_acc), "moe_dnr arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(num_tokens), &num_tokens), "moe_dnr arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(top_k), &top_k), "moe_dnr arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(intermediate), &intermediate), "moe_dnr arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(hidden), &hidden), "moe_dnr arg9");
+    aurex::internal::set_ze_args(zk, "moe_dnr arg0", resident_slots, layer_slot_map, router_ids, nested_qmap, h, down_acc, num_tokens, top_k, intermediate, hidden);
     const uint32_t total_quads = static_cast<uint32_t>(num_tokens * top_k * (hidden >> 2));
     const uint32_t wgs = (total_quads + K::kWg - 1) / K::kWg;
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_dnr)");

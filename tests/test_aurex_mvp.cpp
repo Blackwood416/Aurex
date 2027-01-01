@@ -757,6 +757,40 @@ void test_8_external_queue_wrapper(Context& primary_ctx) {
     }
     check_true(state.allocs == state.frees,
                "External scratch alloc/free counts must remain balanced after detach + dtor");
+        // Verify custom_l0_node_ex delivers Context& and TensorView metadata during compile/replay.
+    {
+        DeviceArena ex_arena(primary_ctx, 1u << 20);
+        void* d_in = sycl::malloc_device(64 * sizeof(bf16), primary_ctx.sycl_queue());
+        void* d_out = sycl::malloc_device(64 * sizeof(bf16), primary_ctx.sycl_queue());
+        primary_ctx.sycl_queue().fill<bf16>(static_cast<bf16*>(d_in), bf16(2.5f), 64).wait_and_throw();
+        GraphBuilder gb(primary_ctx, ex_arena);
+        TensorId tid_in = gb.bind_external(TensorView::make_1d(d_in, 64, DType::BF16));
+        TensorId tid_out = gb.bind_external(TensorView::make_1d(d_out, 64, DType::BF16));
+        bool saw_meta = false;
+        gb.custom_l0_node_ex(
+            {tid_in}, {tid_out},
+            [&](const CustomL0Context& lctx) {
+                saw_meta = (&lctx.ctx == &primary_ctx) &&
+                           lctx.inputs.size() == 1 && lctx.outputs.size() == 1 &&
+                           lctx.inputs[0].dtype == DType::BF16 && lctx.inputs[0].numel() == 64 &&
+                           lctx.outputs[0].dtype == DType::BF16 && lctx.outputs[0].numel() == 64;
+                ze_check(zeCommandListAppendMemoryCopy(
+                             lctx.cmd_list, lctx.outputs[0].data, lctx.inputs[0].data,
+                             lctx.inputs[0].nbytes(), nullptr, 0, nullptr),
+                         "custom_l0_node_ex memcpy");
+            },
+            "test_custom_l0_ex");
+        ExecutableGraph g = gb.compile(false, false);
+        check_true(saw_meta, "custom_l0_node_ex must pass Context& and resolved TensorView metadata");
+        g.replay(true);
+        std::vector<bf16> h_out(64);
+        primary_ctx.sycl_queue().memcpy(h_out.data(), d_out, 64 * sizeof(bf16)).wait_and_throw();
+        check_true(std::abs(static_cast<float>(h_out[0]) - 2.5f) < 1e-3f &&
+                       std::abs(static_cast<float>(h_out[63]) - 2.5f) < 1e-3f,
+                   "custom_l0_node_ex replay output mismatch");
+        sycl::free(d_in, primary_ctx.sycl_queue());
+        sycl::free(d_out, primary_ctx.sycl_queue());
+    }
     std::printf("  [PASS] Test 8 (shared ze_context, 256B external scratch, detach_external_scratch, ABI/l0)\n");
 }
 

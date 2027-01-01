@@ -1,5 +1,6 @@
 #include "aurex/ops.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_quant_nf4.hpp"
 #include "internal/esimd_sync.hpp"
 
@@ -1065,15 +1066,7 @@ std::string append_gemm_9arg_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const bf16* a, const uint8_t* w, const void* s, bf16* c,
                                 int M, int N, int K, int grid_n, int swz, uint32_t wgs) {
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a), &a), "nf4gemm9 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w), &w), "nf4gemm9 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(s), &s), "nf4gemm9 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(c), &c), "nf4gemm9 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "nf4gemm9 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "nf4gemm9 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4gemm9 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "nf4gemm9 arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "nf4gemm9 arg8");
+    aurex::internal::set_ze_args(zk, "nf4gemm9 arg0", a, w, s, c, M, N, K, grid_n, swz);
     ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(nf4gemm9)");
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -1087,14 +1080,7 @@ std::string append_gemm_8arg_swz_l0(Context& ctx, ze_command_list_handle_t cmd_l
                                     const bf16* a, const uint8_t* w, const void* s, bf16* c,
                                     int N, int K, int grid_n, int swz, uint32_t wgs) {
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 8).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a), &a), "nf4gemm8s arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w), &w), "nf4gemm8s arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(s), &s), "nf4gemm8s arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(c), &c), "nf4gemm8s arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "nf4gemm8s arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "nf4gemm8s arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "nf4gemm8s arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "nf4gemm8s arg7");
+    aurex::internal::set_ze_args(zk, "nf4gemm8s arg0", a, w, s, c, N, K, grid_n, swz);
     ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(nf4gemm8s)");
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -1108,14 +1094,7 @@ std::string append_gemm_8arg_m_l0(Context& ctx, ze_command_list_handle_t cmd_lis
                                   const bf16* a, const uint8_t* w, const void* s, bf16* c,
                                   int M, int N, int K, int grid_n, uint32_t wgs) {
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 8).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a), &a), "nf4gemm8m arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w), &w), "nf4gemm8m arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(s), &s), "nf4gemm8m arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(c), &c), "nf4gemm8m arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "nf4gemm8m arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "nf4gemm8m arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "nf4gemm8m arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "nf4gemm8m arg7");
+    aurex::internal::set_ze_args(zk, "nf4gemm8m arg0", a, w, s, c, M, N, K, grid_n);
     ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(nf4gemm8m)");
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -1129,13 +1108,7 @@ std::string append_gemm_7arg_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 const bf16* a, const uint8_t* w, const void* s, bf16* c,
                                 int N, int K, int grid_n, uint32_t wgs) {
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 7).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a), &a), "nf4gemm7 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w), &w), "nf4gemm7 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(s), &s), "nf4gemm7 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(c), &c), "nf4gemm7 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "nf4gemm7 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "nf4gemm7 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "nf4gemm7 arg6");
+    aurex::internal::set_ze_args(zk, "nf4gemm7 arg0", a, w, s, c, N, K, grid_n);
     ze_check(zeKernelSetGroupSize(zk, 32, 1, 1), "setGroupSize(nf4gemm7)");
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),

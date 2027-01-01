@@ -1,5 +1,6 @@
 #include "aurex/ops.hpp"
 #include "internal/kernel_registry.hpp"
+#include "internal/l0_dispatch.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -826,20 +827,7 @@ void append_splitk_pass1_full_l0(Context& ctx, ze_command_list_handle_t cl,
     }
     const std::string key = "esimd_sdpa_splitk_p1_full_qg" + std::to_string(QGroups);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 14).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(Q), &Q), "sk_p1f arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(K), &K), "sk_p1f arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(V), &V), "sk_p1f arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(part_o), &part_o), "sk_p1f arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(part_m), &part_m), "sk_p1f arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(part_l), &part_l), "sk_p1f arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_start_pos), &d_start_pos), "sk_p1f arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(start_pos_imm), &start_pos_imm), "sk_p1f arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads), &num_heads), "sk_p1f arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_kv_heads), &num_kv_heads), "sk_p1f arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(seq_len_q), &seq_len_q), "sk_p1f arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(kv_stride), &kv_stride), "sk_p1f arg11");
-    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_splits), &num_splits), "sk_p1f arg12");
-    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(scale), &scale), "sk_p1f arg13");
+    aurex::internal::set_ze_args(zk, "sk_p1f arg0", Q, K, V, part_o, part_m, part_l, d_start_pos, start_pos_imm, num_heads, num_kv_heads, seq_len_q, kv_stride, num_splits, scale);
     ze_check(zeKernelSetGroupSize(zk, KT::kWg, 1, 1), "setGroupSize(sk_p1f)");
     ze_group_count_t d{num_wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(sk_p1f)");
@@ -862,21 +850,7 @@ void append_splitk_pass1_sw_l0(Context& ctx, ze_command_list_handle_t cl,
     }
     const std::string key = "esimd_sdpa_splitk_p1_sw_qg" + std::to_string(QGroups);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 15).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(Q), &Q), "sk_p1s arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(K), &K), "sk_p1s arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(V), &V), "sk_p1s arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(part_o), &part_o), "sk_p1s arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(part_m), &part_m), "sk_p1s arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(part_l), &part_l), "sk_p1s arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_start_pos), &d_start_pos), "sk_p1s arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(start_pos_imm), &start_pos_imm), "sk_p1s arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(num_heads), &num_heads), "sk_p1s arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(num_kv_heads), &num_kv_heads), "sk_p1s arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(seq_len_q), &seq_len_q), "sk_p1s arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(kv_stride), &kv_stride), "sk_p1s arg11");
-    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(num_splits), &num_splits), "sk_p1s arg12");
-    ze_check(zeKernelSetArgumentValue(zk, 13, sizeof(sliding_window), &sliding_window), "sk_p1s arg13");
-    ze_check(zeKernelSetArgumentValue(zk, 14, sizeof(scale), &scale), "sk_p1s arg14");
+    aurex::internal::set_ze_args(zk, "sk_p1s arg0", Q, K, V, part_o, part_m, part_l, d_start_pos, start_pos_imm, num_heads, num_kv_heads, seq_len_q, kv_stride, num_splits, sliding_window, scale);
     ze_check(zeKernelSetGroupSize(zk, KT::kWg, 1, 1), "setGroupSize(sk_p1s)");
     ze_group_count_t d{num_wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cl, zk, &d, nullptr, 0, nullptr), "append(sk_p1s)");
@@ -1656,15 +1630,7 @@ std::string append_decode_order1_l0(Context& ctx, ze_command_list_handle_t cmd_l
     const bf16* vp = V.ptr<bf16>();
     bf16* op = Out.ptr<bf16>();
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(seq_len), &seq_len), "sdpa arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(kv_stride), &kv_stride), "sdpa arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(scale), &scale), "sdpa arg8");
+    aurex::internal::set_ze_args(zk, "sdpa arg0", qp, kp, vp, op, num_heads, num_kv_heads, seq_len, kv_stride, scale);
     ze_check(zeKernelSetGroupSize(zk, KT::kWG, 1, 1), "setGroupSize(sdpa_decode)");
     ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -1686,18 +1652,7 @@ std::string append_prefill_flash_l0(Context& ctx, ze_command_list_handle_t cmd_l
     const bf16* vp = V.ptr<bf16>();
     bf16* op = Out.ptr<bf16>();
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 12).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "prefill arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "prefill arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "prefill arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "prefill arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "prefill arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "prefill arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(seq_len_q), &seq_len_q), "prefill arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(seq_len_kv), &seq_len_kv), "prefill arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(kv_stride), &kv_stride), "prefill arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(causal), &causal), "prefill arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(start_pos), &start_pos), "prefill arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(scale), &scale), "prefill arg11");
+    aurex::internal::set_ze_args(zk, "prefill arg0", qp, kp, vp, op, num_heads, num_kv_heads, seq_len_q, seq_len_kv, kv_stride, causal, start_pos, scale);
     const uint32_t wgs = static_cast<uint32_t>(
         (seq_len_q * num_heads + KT::kRowsPerWG - 1) / KT::kRowsPerWG);
     ze_check(zeKernelSetGroupSize(zk, KT::kWG, 1, 1), "setGroupSize(sdpa_prefill)");
@@ -2059,16 +2014,7 @@ std::string append_sdpa_decode_bf16_l0(Context& ctx, ze_command_list_handle_t cm
         ctx.kernel_registry()
             .get_or_load<SdpaDecodeGenericKernel>(ctx, "sdpa_decode_generic", 10)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_g arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_g arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_g arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_g arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_g arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_g arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(meta.head_dim), &meta.head_dim), "sdpa_g arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(seq_len), &seq_len), "sdpa_g arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(meta.kv_stride), &meta.kv_stride), "sdpa_g arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(meta.scale), &meta.scale), "sdpa_g arg9");
+    aurex::internal::set_ze_args(zk, "sdpa_g arg0", qp, kp, vp, op, num_heads, num_kv_heads, meta.head_dim, seq_len, meta.kv_stride, meta.scale);
     ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(sdpa_generic)");
     ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2114,15 +2060,7 @@ std::string append_decode_order1_ctrl_l0(Context& ctx, ze_command_list_handle_t 
     const bf16* vp = V.ptr<bf16>();
     bf16* op = Out.ptr<bf16>();
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_ctrl arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_ctrl arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_ctrl arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_ctrl arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_ctrl arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_ctrl arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(d_ctrl), &d_ctrl), "sdpa_ctrl arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(kv_stride), &kv_stride), "sdpa_ctrl arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(scale), &scale), "sdpa_ctrl arg8");
+    aurex::internal::set_ze_args(zk, "sdpa_ctrl arg0", qp, kp, vp, op, num_heads, num_kv_heads, d_ctrl, kv_stride, scale);
     ze_check(zeKernelSetGroupSize(zk, KT::kWG, 1, 1), "setGroupSize(sdpa_ctrl)");
     ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
@@ -2184,19 +2122,7 @@ std::string append_sdpa_prefill_bf16_l0(Context& ctx, ze_command_list_handle_t c
         ctx.kernel_registry()
             .get_or_load<SdpaPrefillGenericKernel>(ctx, "sdpa_prefill_generic", 13)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "prefill_g arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "prefill_g arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "prefill_g arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "prefill_g arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "prefill_g arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "prefill_g arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(head_dim), &head_dim), "prefill_g arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(seq_len_q), &seq_len_q), "prefill_g arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(seq_len_kv), &seq_len_kv), "prefill_g arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(stride), &stride), "prefill_g arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(causal_i), &causal_i), "prefill_g arg10");
-    ze_check(zeKernelSetArgumentValue(zk, 11, sizeof(start_pos), &start_pos), "prefill_g arg11");
-    ze_check(zeKernelSetArgumentValue(zk, 12, sizeof(sc), &sc), "prefill_g arg12");
+    aurex::internal::set_ze_args(zk, "prefill_g arg0", qp, kp, vp, op, num_heads, num_kv_heads, head_dim, seq_len_q, seq_len_kv, stride, causal_i, start_pos, sc);
     const uint32_t wgs = static_cast<uint32_t>((seq_len_q * num_heads + 7) / 8);
     ze_check(zeKernelSetGroupSize(zk, 128, 1, 1), "setGroupSize(sdpa_prefill_g)");
     ze_group_count_t d{wgs, 1, 1};
@@ -2313,13 +2239,7 @@ std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
         const bf16* gp = gate->ptr<bf16>();
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<RK>(ctx, "esimd_sdpa_splitk_p2_gated", 7).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(part_o), &part_o), "sk_p2g arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(part_m), &part_m), "sk_p2g arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(part_l), &part_l), "sk_p2g arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(gp), &gp), "sk_p2g arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(op), &op), "sk_p2g arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(total_qh), &total_qh), "sk_p2g arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(num_splits), &num_splits), "sk_p2g arg6");
+        aurex::internal::set_ze_args(zk, "sk_p2g arg0", part_o, part_m, part_l, gp, op, total_qh, num_splits);
         ze_check(zeKernelSetGroupSize(zk, RK::kWg, 1, 1), "setGroupSize(sk_p2g)");
         ze_group_count_t d{red_wgs, 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(sk_p2g)");
@@ -2332,12 +2252,7 @@ std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
         }
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<RK>(ctx, "esimd_sdpa_splitk_p2", 6).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(part_o), &part_o), "sk_p2 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(part_m), &part_m), "sk_p2 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(part_l), &part_l), "sk_p2 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sk_p2 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(total_qh), &total_qh), "sk_p2 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_splits), &num_splits), "sk_p2 arg5");
+        aurex::internal::set_ze_args(zk, "sk_p2 arg0", part_o, part_m, part_l, op, total_qh, num_splits);
         ze_check(zeKernelSetGroupSize(zk, RK::kWg, 1, 1), "setGroupSize(sk_p2)");
         ze_group_count_t d{red_wgs, 1, 1};
         ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(sk_p2)");
@@ -2383,16 +2298,7 @@ std::string append_sdpa_decode_bf16_ctrl_l0(Context& ctx, ze_command_list_handle
     bf16* op = Out.ptr<bf16>();
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<SdpaDecodeGenericCtrlKernel>(ctx, "sdpa_decode_generic_ctrl", 10).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_gc arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_gc arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_gc arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_gc arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_gc arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_gc arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(meta.head_dim), &meta.head_dim), "sdpa_gc arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(d_ctrl), &d_ctrl), "sdpa_gc arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(meta.kv_stride), &meta.kv_stride), "sdpa_gc arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(meta.scale), &meta.scale), "sdpa_gc arg9");
+    aurex::internal::set_ze_args(zk, "sdpa_gc arg0", qp, kp, vp, op, num_heads, num_kv_heads, meta.head_dim, d_ctrl, meta.kv_stride, meta.scale);
     ze_check(zeKernelSetGroupSize(zk, 256, 1, 1), "setGroupSize(sdpa_generic_ctrl)");
     ze_group_count_t d{static_cast<uint32_t>(bh_total), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),

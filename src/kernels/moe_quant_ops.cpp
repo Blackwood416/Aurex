@@ -1,7 +1,8 @@
 #include "aurex/ops_moe_quant.hpp"
 #include "aurex/ops_hc_moe.hpp"
 #include "aurex/ops.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_tile_ops.hpp"
 #include "internal/esimd_sync.hpp"
 
@@ -4593,27 +4594,12 @@ std::string append_grouped_gemm_impl(Context& ctx, ze_command_list_handle_t cmd_
         zk = ctx.kernel_registry()
                  .get_or_load<GroupedGemmBf16BiasKernel<LargeTile, TransB, OutF32>>(ctx, tag, 9)
                  .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gg arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gg arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "gg arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "gg arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(bp), &bp), "gg arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_experts), &num_experts), "gg arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(total_tokens), &total_tokens), "gg arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(N), &N), "gg arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(K), &K), "gg arg8");
+        aurex::internal::set_ze_args(zk, "gg arg0", ap, wp, op, cp, bp, num_experts, total_tokens, N, K);
     } else {
         zk = ctx.kernel_registry()
                  .get_or_load<GroupedGemmBf16NoBiasKernel<LargeTile, TransB, OutF32>>(ctx, tag, 8)
                  .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gg arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gg arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "gg arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "gg arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_experts), &num_experts), "gg arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(total_tokens), &total_tokens), "gg arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "gg arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "gg arg7");
+        aurex::internal::set_ze_args(zk, "gg arg0", ap, wp, op, cp, num_experts, total_tokens, N, K);
     }
     ze_check(zeKernelSetGroupSize(zk, kGgWG, 1, 1), "setGroupSize(gg)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4636,13 +4622,7 @@ std::string append_gemv_w8a16_fast_nozp(Context& ctx, ze_command_list_handle_t c
         ctx.kernel_registry()
             .get_or_load<GemvW8A16FastNoZpKernel<IsU8, ScaleBf16, StaticRows>>(ctx, key, 7)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "gq8v arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "gq8v arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(xp), &xp), "gq8v arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(yp), &yp), "gq8v arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "gq8v arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "gq8v arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(group_size), &group_size), "gq8v arg6");
+    aurex::internal::set_ze_args(zk, "gq8v arg0", wp, sp, xp, yp, N, K, group_size);
     const uint32_t wgs = static_cast<uint32_t>((N + kGemvQ8FastWG - 1) / kGemvQ8FastWG);
     ze_check(zeKernelSetGroupSize(zk, kGemvQ8FastWG, 1, 1), "setGroupSize(gq8v)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4666,14 +4646,7 @@ std::string append_gemv_w8a16_fast_zpu8(Context& ctx, ze_command_list_handle_t c
         ctx.kernel_registry()
             .get_or_load<GemvW8A16FastZpU8Kernel<ScaleBf16, StaticRows>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "gq8vz arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "gq8vz arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(zpp), &zpp), "gq8vz arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "gq8vz arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "gq8vz arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "gq8vz arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "gq8vz arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(group_size), &group_size), "gq8vz arg7");
+    aurex::internal::set_ze_args(zk, "gq8vz arg0", wp, sp, zpp, xp, yp, N, K, group_size);
     const uint32_t wgs = static_cast<uint32_t>((N + kGemvQ8FastWG - 1) / kGemvQ8FastWG);
     ze_check(zeKernelSetGroupSize(zk, kGemvQ8FastWG, 1, 1), "setGroupSize(gq8vz)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4696,17 +4669,7 @@ std::string append_gemv_w8a16_gen(Context& ctx, ze_command_list_handle_t cmd_lis
     const std::string key = "gemv_w8a16_gen_r" + std::to_string(StaticRows);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<GemvW8A16GeneralKernel<StaticRows>>(ctx, key, 11).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "gq8vg arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(sp), &sp), "gq8vg arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(zpp), &zpp), "gq8vg arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(xp), &xp), "gq8vg arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(yp), &yp), "gq8vg arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(bp), &bp), "gq8vg arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "gq8vg arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "gq8vg arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(group_size), &group_size), "gq8vg arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(rows), &rows), "gq8vg arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(flags), &flags), "gq8vg arg10");
+    aurex::internal::set_ze_args(zk, "gq8vg arg0", wp, sp, zpp, xp, yp, bp, N, K, group_size, rows, flags);
     const uint32_t wgs = static_cast<uint32_t>((N + 7) / 8);
     ze_check(zeKernelSetGroupSize(zk, kGemvQ8GenWG, 1, 1), "setGroupSize(gq8vg)");
     ze_group_count_t d{wgs, 1, 1};
@@ -4734,14 +4697,7 @@ std::string append_gemm_w8a16_fast_nozp(Context& ctx, ze_command_list_handle_t c
         ctx.kernel_registry()
             .get_or_load<GemmW8A16FastNoZpKernel<IsU8, ScaleBf16, GsShift, L2CachedW>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gq8m arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gq8m arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "gq8m arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "gq8m arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "gq8m arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "gq8m arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "gq8m arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "gq8m arg7");
+    aurex::internal::set_ze_args(zk, "gq8m arg0", ap, wp, sp, cp, N, K, grid_n, swz);
     ze_check(zeKernelSetGroupSize(zk, kW816FWG, 1, 1), "setGroupSize(gq8m)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gq8m)");
@@ -4769,15 +4725,7 @@ std::string append_gemm_w8a16_fast_zpu8(Context& ctx, ze_command_list_handle_t c
         ctx.kernel_registry()
             .get_or_load<GemmW8A16FastZpU8Kernel<ScaleBf16, GsShift, L2CachedW>>(ctx, key, 9)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gq8mz arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gq8mz arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "gq8mz arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(zpp), &zpp), "gq8mz arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "gq8mz arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "gq8mz arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "gq8mz arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "gq8mz arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "gq8mz arg8");
+    aurex::internal::set_ze_args(zk, "gq8mz arg0", ap, wp, sp, zpp, cp, N, K, grid_n, swz);
     ze_check(zeKernelSetGroupSize(zk, kW816FWG, 1, 1), "setGroupSize(gq8mz)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gq8mz)");
@@ -4804,14 +4752,7 @@ std::string append_gemm_w8a16_fast256_nozp(Context& ctx, ze_command_list_handle_
         ctx.kernel_registry()
             .get_or_load<GemmW8A16Fast256NoZpKernel<IsU8, ScaleBf16, GsShift, L2CachedW>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gq8m256 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gq8m256 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "gq8m256 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "gq8m256 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "gq8m256 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "gq8m256 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "gq8m256 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "gq8m256 arg7");
+    aurex::internal::set_ze_args(zk, "gq8m256 arg0", ap, wp, sp, cp, N, K, grid_n, swz);
     ze_check(zeKernelSetGroupSize(zk, kW816FWG, 1, 1), "setGroupSize(gq8m256)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gq8m256)");
@@ -4839,15 +4780,7 @@ std::string append_gemm_w8a16_fast256_zpu8(Context& ctx, ze_command_list_handle_
         ctx.kernel_registry()
             .get_or_load<GemmW8A16Fast256ZpU8Kernel<ScaleBf16, GsShift, L2CachedW>>(ctx, key, 9)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gq8m256z arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gq8m256z arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "gq8m256z arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(zpp), &zpp), "gq8m256z arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "gq8m256z arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "gq8m256z arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "gq8m256z arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "gq8m256z arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "gq8m256z arg8");
+    aurex::internal::set_ze_args(zk, "gq8m256z arg0", ap, wp, sp, zpp, cp, N, K, grid_n, swz);
     ze_check(zeKernelSetGroupSize(zk, kW816FWG, 1, 1), "setGroupSize(gq8m256z)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gq8m256z)");
@@ -4873,13 +4806,7 @@ std::string append_gemm_w8a16_fast64_nozp(Context& ctx, ze_command_list_handle_t
         ctx.kernel_registry()
             .get_or_load<GemmW8A16Fast64NoZpKernel<IsU8, ScaleBf16, GsShift, L2CachedW>>(ctx, key, 7)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gq8m64 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gq8m64 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "gq8m64 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cp), &cp), "gq8m64 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "gq8m64 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "gq8m64 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "gq8m64 arg6");
+    aurex::internal::set_ze_args(zk, "gq8m64 arg0", ap, wp, sp, cp, N, K, grid_n);
     ze_check(zeKernelSetGroupSize(zk, kW816FWG, 1, 1), "setGroupSize(gq8m64)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gq8m64)");
@@ -4906,14 +4833,7 @@ std::string append_gemm_w8a16_fast64_zpu8(Context& ctx, ze_command_list_handle_t
         ctx.kernel_registry()
             .get_or_load<GemmW8A16Fast64ZpU8Kernel<ScaleBf16, GsShift, L2CachedW>>(ctx, key, 8)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gq8m64z arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gq8m64z arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "gq8m64z arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(zpp), &zpp), "gq8m64z arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "gq8m64z arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "gq8m64z arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "gq8m64z arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "gq8m64z arg7");
+    aurex::internal::set_ze_args(zk, "gq8m64z arg0", ap, wp, sp, zpp, cp, N, K, grid_n);
     ze_check(zeKernelSetGroupSize(zk, kW816FWG, 1, 1), "setGroupSize(gq8m64z)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr), "append(gq8m64z)");
@@ -4943,30 +4863,13 @@ std::string append_gemm_w8a8_fast_impl(Context& ctx, ze_command_list_handle_t cm
         zk = ctx.kernel_registry()
                  .get_or_load<GemmW8A8FastNoBiasKernel<BM, OutF32>>(ctx, key, 9)
                  .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "w88 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(asp), &asp), "w88 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wp), &wp), "w88 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(wsp), &wsp), "w88 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "w88 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "w88 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "w88 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "w88 arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "w88 arg8");
+        aurex::internal::set_ze_args(zk, "w88 arg0", ap, asp, wp, wsp, cp, N, K, grid_n, swz);
     } else {
         const void* bp = bias->data;
         zk = ctx.kernel_registry()
                  .get_or_load<GemmW8A8FastBiasKernel<BM, OutF32, BiasMode>>(ctx, key, 10)
                  .ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "w88b arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(asp), &asp), "w88b arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wp), &wp), "w88b arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(wsp), &wsp), "w88b arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "w88b arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(bp), &bp), "w88b arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "w88b arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "w88b arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(grid_n), &grid_n), "w88b arg8");
-        ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(swz), &swz), "w88b arg9");
+        aurex::internal::set_ze_args(zk, "w88b arg0", ap, asp, wp, wsp, cp, bp, N, K, grid_n, swz);
     }
     ze_check(zeKernelSetGroupSize(zk, kW88FWG, 1, 1), "setGroupSize(w88)");
     ze_group_count_t d{static_cast<uint32_t>(grid_m * grid_n), 1, 1};
@@ -5884,17 +5787,7 @@ std::string append_gemm_w8a16_bf16_l0(Context& ctx,
     const std::string key = "gemm_w8a16_gen_dpasw";
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<GemmW8A16GeneralEsimdKernel>(ctx, key, 11).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "gq8mg arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "gq8mg arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(sp), &sp), "gq8mg arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(zpp), &zpp), "gq8mg arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "gq8mg arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(bp), &bp), "gq8mg arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(M), &M), "gq8mg arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(N), &N), "gq8mg arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(K), &K), "gq8mg arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(group_size), &group_size), "gq8mg arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(flags), &flags), "gq8mg arg10");
+    aurex::internal::set_ze_args(zk, "gq8mg arg0", ap, wp, sp, zpp, cp, bp, M, N, K, group_size, flags);
     const uint32_t grid_m = static_cast<uint32_t>((M + kQ8TBM - 1) / kQ8TBM);
     const uint32_t grid_n = static_cast<uint32_t>((N + kQ8TBN - 1) / kQ8TBN);
     ze_check(zeKernelSetGroupSize(zk, kQ8TWG, 1, 1), "setGroupSize(gq8mg)");
@@ -5953,16 +5846,7 @@ std::string append_gemm_w8a8_bf16_l0(Context& ctx,
     const std::string key = "gemm_w8a8_gen_dpasw";
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<GemmW8A8GeneralEsimdKernel>(ctx, key, 10).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "w88g arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(asp), &asp), "w88g arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wp), &wp), "w88g arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(wsp), &wsp), "w88g arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cp), &cp), "w88g arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(bp), &bp), "w88g arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(M), &M), "w88g arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(N), &N), "w88g arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(K), &K), "w88g arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(flags), &flags), "w88g arg9");
+    aurex::internal::set_ze_args(zk, "w88g arg0", ap, asp, wp, wsp, cp, bp, M, N, K, flags);
     const uint32_t grid_m = static_cast<uint32_t>((M + kW88TBM - 1) / kW88TBM);
     const uint32_t grid_n = static_cast<uint32_t>((N + kW88TBN - 1) / kW88TBN);
     ze_check(zeKernelSetGroupSize(zk, kW88TWG, 1, 1), "setGroupSize(w88g)");

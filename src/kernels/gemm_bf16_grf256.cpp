@@ -1,5 +1,6 @@
 #include "aurex/ops.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -2046,57 +2047,23 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
                 zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4NoExtra<Epi, false, false>>(
                     ctx, key, 7).ze_kernel;
             }
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "c256 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "c256 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "c256 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "c256 a6");
+            aurex::internal::set_ze_args(zk, "c256 a0", a_ptr, b_ptr, c_ptr, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::SiLU) {
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4NoExtra<Epi, false, false>>(ctx, key, 7).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "c256 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "c256 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "c256 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "c256 a6");
+            aurex::internal::set_ze_args(zk, "c256 a0", a_ptr, b_ptr, c_ptr, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
             const bf16* bp = bias->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4Bias<Epi, false>>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "c256 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "c256 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "c256 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "c256 a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "c256 a7");
+            aurex::internal::set_ze_args(zk, "c256 a0", a_ptr, b_ptr, c_ptr, bp, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4Res<false>>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "c256 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "c256 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "c256 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "c256 a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "c256 a7");
+            aurex::internal::set_ze_args(zk, "c256 a0", a_ptr, b_ptr, c_ptr, rp, N, K, grid_n, swz);
         } else {
             const bf16* bp = bias->ptr<bf16>();
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4BiasRes<false>>(ctx, key, 9).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "c256 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "c256 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "c256 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "c256 a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "c256 a7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "c256 a8");
+            aurex::internal::set_ze_args(zk, "c256 a0", a_ptr, b_ptr, c_ptr, bp, rp, N, K, grid_n, swz);
         }
     } else if constexpr (Mode == 6) {
         const int grid_m = M / 128;
@@ -2106,48 +2073,20 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
         const std::string key = "bf16_gemm_grf256_cab4_128x256s_e" + std::to_string(static_cast<int>(Epi));
         if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4NoExtra<Epi, true>>(ctx, key, 7).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256s a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256s a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256s a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "c256s a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "c256s a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "c256s a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "c256s a6");
+            aurex::internal::set_ze_args(zk, "c256s a0", a_ptr, b_ptr, c_ptr, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
             const bf16* bp = bias->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4Bias<Epi, true>>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256s a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256s a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256s a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "c256s a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "c256s a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "c256s a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "c256s a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "c256s a7");
+            aurex::internal::set_ze_args(zk, "c256s a0", a_ptr, b_ptr, c_ptr, bp, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4Res<true>>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256s a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256s a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256s a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "c256s a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "c256s a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "c256s a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "c256s a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "c256s a7");
+            aurex::internal::set_ze_args(zk, "c256s a0", a_ptr, b_ptr, c_ptr, rp, N, K, grid_n, swz);
         } else {
             const bf16* bp = bias->ptr<bf16>();
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x256Cab4BiasRes<true>>(ctx, key, 9).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "c256s a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "c256s a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "c256s a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "c256s a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "c256s a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "c256s a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "c256s a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "c256s a7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "c256s a8");
+            aurex::internal::set_ze_args(zk, "c256s a0", a_ptr, b_ptr, c_ptr, bp, rp, N, K, grid_n, swz);
         }
     } else if constexpr (Mode == 3) {
         const int grid_m = M / 64;
@@ -2156,44 +2095,20 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
         const std::string key = "bf16_gemm_grf256_n64_e" + std::to_string(static_cast<int>(Epi));
         if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm64x64NoExtra<Epi>>(ctx, key, 6).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "n64 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "n64 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "n64 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "n64 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "n64 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "n64 a5");
+            aurex::internal::set_ze_args(zk, "n64 a0", a_ptr, b_ptr, c_ptr, N, K, grid_n);
         } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
             const bf16* bp = bias->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm64x64Bias<Epi>>(ctx, key, 7).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "n64 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "n64 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "n64 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "n64 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "n64 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "n64 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "n64 a6");
+            aurex::internal::set_ze_args(zk, "n64 a0", a_ptr, b_ptr, c_ptr, bp, N, K, grid_n);
         } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm64x64Res>(ctx, key, 7).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "n64 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "n64 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "n64 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "n64 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "n64 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "n64 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "n64 a6");
+            aurex::internal::set_ze_args(zk, "n64 a0", a_ptr, b_ptr, c_ptr, rp, N, K, grid_n);
         } else {
             const bf16* bp = bias->ptr<bf16>();
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm64x64BiasRes>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "n64 a0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "n64 a1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "n64 a2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "n64 a3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "n64 a4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "n64 a5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "n64 a6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "n64 a7");
+            aurex::internal::set_ze_args(zk, "n64 a0", a_ptr, b_ptr, c_ptr, bp, rp, N, K, grid_n);
         }
     } else if constexpr (Mode == 0) {
         const int grid_m = M / 256;
@@ -2203,48 +2118,20 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
         const std::string key = "bf16_gemm_grf256_cab4_256x128_e" + std::to_string(static_cast<int>(Epi));
         if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm256x128NoExtra<Epi>>(ctx, key, 7).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "g arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "g arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "g arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "g arg6");
+            aurex::internal::set_ze_args(zk, "g arg0", a_ptr, b_ptr, c_ptr, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
             const bf16* bp = bias->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm256x128Bias<Epi>>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "g arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "g arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "g arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "g arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "g arg7");
+            aurex::internal::set_ze_args(zk, "g arg0", a_ptr, b_ptr, c_ptr, bp, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm256x128Res>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "g arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "g arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "g arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "g arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "g arg7");
+            aurex::internal::set_ze_args(zk, "g arg0", a_ptr, b_ptr, c_ptr, rp, N, K, grid_n, swz);
         } else {
             const bf16* bp = bias->ptr<bf16>();
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm256x128BiasRes>(ctx, key, 9).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "g arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "g arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "g arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "g arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "g arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "g arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "g arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "g arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "g arg8");
+            aurex::internal::set_ze_args(zk, "g arg0", a_ptr, b_ptr, c_ptr, bp, rp, N, K, grid_n, swz);
         }
     } else if constexpr (Mode == 1) {
         const int grid_m = M / 128;
@@ -2254,48 +2141,20 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
         const std::string key = "bf16_gemm_grf256_sb16k_128x128_e" + std::to_string(static_cast<int>(Epi));
         if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128NoExtra<Epi>>(ctx, key, 7).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "b arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "b arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "b arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "b arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "b arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(grid_n), &grid_n), "b arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(swz), &swz), "b arg6");
+            aurex::internal::set_ze_args(zk, "b arg0", a_ptr, b_ptr, c_ptr, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
             const bf16* bp = bias->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128Bias<Epi>>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "b arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "b arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "b arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "b arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "b arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "b arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "b arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "b arg7");
+            aurex::internal::set_ze_args(zk, "b arg0", a_ptr, b_ptr, c_ptr, bp, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128Res>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "b arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "b arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "b arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "b arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "b arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "b arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "b arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "b arg7");
+            aurex::internal::set_ze_args(zk, "b arg0", a_ptr, b_ptr, c_ptr, rp, N, K, grid_n, swz);
         } else {
             const bf16* bp = bias->ptr<bf16>();
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128BiasRes>(ctx, key, 9).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "b arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "b arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "b arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "b arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "b arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "b arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "b arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "b arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "b arg8");
+            aurex::internal::set_ze_args(zk, "b arg0", a_ptr, b_ptr, c_ptr, bp, rp, N, K, grid_n, swz);
         }
     } else {
         const int grid_m = (M + 127) / 128;
@@ -2305,52 +2164,20 @@ void append_mode_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
         const std::string key = "bf16_gemm_grf256_sb16k_128x128g_e" + std::to_string(static_cast<int>(Epi));
         if constexpr (Epi == EpilogueKind::None || Epi == EpilogueKind::SiLU) {
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128GuardNoExtra<Epi>>(ctx, key, 8).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bg arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bg arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bg arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(M), &M), "bg arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "bg arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(K), &K), "bg arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(grid_n), &grid_n), "bg arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(swz), &swz), "bg arg7");
+            aurex::internal::set_ze_args(zk, "bg arg0", a_ptr, b_ptr, c_ptr, M, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::Bias || Epi == EpilogueKind::BiasSiLU) {
             const bf16* bp = bias->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128GuardBias<Epi>>(ctx, key, 9).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bg arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bg arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bg arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "bg arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "bg arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "bg arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "bg arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "bg arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "bg arg8");
+            aurex::internal::set_ze_args(zk, "bg arg0", a_ptr, b_ptr, c_ptr, bp, M, N, K, grid_n, swz);
         } else if constexpr (Epi == EpilogueKind::ResidualAdd) {
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128GuardRes>(ctx, key, 9).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bg arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bg arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bg arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(rp), &rp), "bg arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(M), &M), "bg arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(N), &N), "bg arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(K), &K), "bg arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(grid_n), &grid_n), "bg arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(swz), &swz), "bg arg8");
+            aurex::internal::set_ze_args(zk, "bg arg0", a_ptr, b_ptr, c_ptr, rp, M, N, K, grid_n, swz);
         } else {
             const bf16* bp = bias->ptr<bf16>();
             const bf16* rp = residual->ptr<bf16>();
             zk = ctx.kernel_registry().get_or_load<Bf16Gemm128x128GuardBiasRes>(ctx, key, 10).ze_kernel;
-            ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(a_ptr), &a_ptr), "bg arg0");
-            ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(b_ptr), &b_ptr), "bg arg1");
-            ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(c_ptr), &c_ptr), "bg arg2");
-            ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(bp), &bp), "bg arg3");
-            ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rp), &rp), "bg arg4");
-            ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(M), &M), "bg arg5");
-            ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(N), &N), "bg arg6");
-            ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(K), &K), "bg arg7");
-            ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(grid_n), &grid_n), "bg arg8");
-            ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(swz), &swz), "bg arg9");
+            aurex::internal::set_ze_args(zk, "bg arg0", a_ptr, b_ptr, c_ptr, bp, rp, M, N, K, grid_n, swz);
         }
     }
     ze_check(zeKernelSetGroupSize(zk, kWG_, 1, 1), "setGroupSize(grf_engine)");

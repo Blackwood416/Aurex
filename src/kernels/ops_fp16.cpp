@@ -1,5 +1,6 @@
 #include "aurex/ops_fp16.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
@@ -905,12 +906,7 @@ std::string append_gemv_f16_impl(Context& ctx, ze_command_list_handle_t cmd_list
     const std::string key = "gemv_f16_r" + std::to_string(StaticRows);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<GemvF16Kernel<StaticRows>>(ctx, key, 6).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(wp), &wp), "gemv_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(xp), &xp), "gemv_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(yp), &yp), "gemv_f16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(N), &N), "gemv_f16 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(K), &K), "gemv_f16 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(rows), &rows), "gemv_f16 arg5");
+    aurex::internal::set_ze_args(zk, "gemv_f16 arg0", wp, xp, yp, N, K, rows);
     const uint32_t wgs = static_cast<uint32_t>((N + 7) / 8);
     ze_check(zeKernelSetGroupSize(zk, 128, 1, 1), "setGroupSize(gemv_f16)");
     ze_group_count_t disp{wgs, 1, 1};
@@ -995,15 +991,7 @@ std::string append_decode_f16_order1_l0(Context& ctx, ze_command_list_handle_t c
     const f16* vp = V.ptr<f16>();
     f16* op = Out.ptr<f16>();
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KT>(ctx, key, 9).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_f16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_f16 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_f16 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_f16 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(seq_len), &seq_len), "sdpa_f16 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(kv_stride), &kv_stride), "sdpa_f16 arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(scale), &scale), "sdpa_f16 arg8");
+    aurex::internal::set_ze_args(zk, "sdpa_f16 arg0", qp, kp, vp, op, num_heads, num_kv_heads, seq_len, kv_stride, scale);
     ze_check(zeKernelSetGroupSize(zk, KT::kWG, 1, 1), "setGroupSize(sdpa_decode_f16)");
     ze_group_count_t disp{static_cast<uint32_t>(bh_total), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &disp, nullptr, 0, nullptr),
@@ -1308,11 +1296,7 @@ std::string append_rmsnorm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_lis
     const int cols = static_cast<int>(x.shape[1]);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<RmsNormF16Kernel>(ctx, "rmsnorm_f16", 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "rms_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "rms_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "rms_f16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cols), &cols), "rms_f16 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(eps), &eps), "rms_f16 arg4");
+    aurex::internal::set_ze_args(zk, "rms_f16 arg0", xp, wp, op, cols, eps);
     ze_check(zeKernelSetGroupSize(zk, 64, 1, 1), "setGroupSize(rmsnorm_f16)");
     ze_group_count_t disp{static_cast<uint32_t>(rows), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &disp, nullptr, 0, nullptr),
@@ -1350,13 +1334,7 @@ std::string append_fused_add_rmsnorm_f16_l0(Context& ctx, ze_command_list_handle
         ctx.kernel_registry()
             .get_or_load<FusedAddRmsNormF16Kernel>(ctx, "fused_add_rmsnorm_f16", 7)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "frms_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(rp), &rp), "frms_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(wp), &wp), "frms_f16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(yp), &yp), "frms_f16 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(np), &np), "frms_f16 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(cols), &cols), "frms_f16 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(eps), &eps), "frms_f16 arg6");
+    aurex::internal::set_ze_args(zk, "frms_f16 arg0", xp, rp, wp, yp, np, cols, eps);
     ze_check(zeKernelSetGroupSize(zk, 64, 1, 1), "setGroupSize(fused_add_rmsnorm_f16)");
     ze_group_count_t disp{static_cast<uint32_t>(rows), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &disp, nullptr, 0, nullptr),
@@ -1394,37 +1372,21 @@ std::string append_layernorm_f16_l0(Context& ctx, ze_command_list_handle_t cmd_l
         const f16* bp = bias->ptr<f16>();
         key = "layernorm_f16_wb";
         zk = ctx.kernel_registry().get_or_load<LayerNormF16WB>(ctx, key, 6).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "ln_f16 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "ln_f16 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(bp), &bp), "ln_f16 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "ln_f16 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cols), &cols), "ln_f16 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(eps), &eps), "ln_f16 arg5");
+        aurex::internal::set_ze_args(zk, "ln_f16 arg0", xp, wp, bp, op, cols, eps);
     } else if (has_w) {
         const f16* wp = weight->ptr<f16>();
         key = "layernorm_f16_w";
         zk = ctx.kernel_registry().get_or_load<LayerNormF16WOnly>(ctx, key, 5).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "ln_f16w arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(wp), &wp), "ln_f16w arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "ln_f16w arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cols), &cols), "ln_f16w arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(eps), &eps), "ln_f16w arg4");
+        aurex::internal::set_ze_args(zk, "ln_f16w arg0", xp, wp, op, cols, eps);
     } else if (has_b) {
         const f16* bp = bias->ptr<f16>();
         key = "layernorm_f16_b";
         zk = ctx.kernel_registry().get_or_load<LayerNormF16BOnly>(ctx, key, 5).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "ln_f16b arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "ln_f16b arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "ln_f16b arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(cols), &cols), "ln_f16b arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(eps), &eps), "ln_f16b arg4");
+        aurex::internal::set_ze_args(zk, "ln_f16b arg0", xp, bp, op, cols, eps);
     } else {
         key = "layernorm_f16_plain";
         zk = ctx.kernel_registry().get_or_load<LayerNormF16NoWB>(ctx, key, 4).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "ln_f16p arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "ln_f16p arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cols), &cols), "ln_f16p arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(eps), &eps), "ln_f16p arg3");
+        aurex::internal::set_ze_args(zk, "ln_f16p arg0", xp, op, cols, eps);
     }
     ze_check(zeKernelSetGroupSize(zk, 128, 1, 1), "setGroupSize(layernorm_f16)");
     ze_group_count_t disp{static_cast<uint32_t>(rows), 1, 1};
@@ -1447,9 +1409,7 @@ std::string append_softmax_f16_l0(Context& ctx, ze_command_list_handle_t cmd_lis
     const int cols = static_cast<int>(x.shape[1]);
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<SoftmaxF16Kernel>(ctx, "softmax_f16", 3).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "sm_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "sm_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(cols), &cols), "sm_f16 arg2");
+    aurex::internal::set_ze_args(zk, "sm_f16 arg0", xp, op, cols);
     ze_check(zeKernelSetGroupSize(zk, 128, 1, 1), "setGroupSize(softmax_f16)");
     ze_group_count_t disp{static_cast<uint32_t>(rows), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &disp, nullptr, 0, nullptr),
@@ -1478,15 +1438,7 @@ std::string append_rope_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
         f16* kp = k->ptr<f16>();
         ze_kernel_handle_t zk =
             ctx.kernel_registry().get_or_load<RopeF16QKKernel>(ctx, "rope_f16_qk", 9).ze_kernel;
-        ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "rope_f16 arg0");
-        ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "rope_f16 arg1");
-        ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(seq_len), &seq_len), "rope_f16 arg2");
-        ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(num_heads_q), &num_heads_q), "rope_f16 arg3");
-        ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads_kv), &num_heads_kv), "rope_f16 arg4");
-        ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(head_dim), &head_dim), "rope_f16 arg5");
-        ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(rotary_dim), &rotary_dim), "rope_f16 arg6");
-        ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(start_pos), &start_pos), "rope_f16 arg7");
-        ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(theta), &theta), "rope_f16 arg8");
+        aurex::internal::set_ze_args(zk, "rope_f16 arg0", qp, kp, seq_len, num_heads_q, num_heads_kv, head_dim, rotary_dim, start_pos, theta);
         const uint32_t total = static_cast<uint32_t>(seq_len * (num_heads_q + num_heads_kv) * half_rot);
         const uint32_t wgs = (total + wg - 1) / wg;
         ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(rope_f16_qk)");
@@ -1497,13 +1449,7 @@ std::string append_rope_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     }
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<RopeF16QOnlyKernel>(ctx, "rope_f16_q", 7).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "rope_f16q arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(seq_len), &seq_len), "rope_f16q arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(num_heads_q), &num_heads_q), "rope_f16q arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(head_dim), &head_dim), "rope_f16q arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(rotary_dim), &rotary_dim), "rope_f16q arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(start_pos), &start_pos), "rope_f16q arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(theta), &theta), "rope_f16q arg6");
+    aurex::internal::set_ze_args(zk, "rope_f16q arg0", qp, seq_len, num_heads_q, head_dim, rotary_dim, start_pos, theta);
     const uint32_t total = static_cast<uint32_t>(seq_len * num_heads_q * half_rot);
     const uint32_t wgs = (total + wg - 1) / wg;
     ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(rope_f16_q)");
@@ -1563,16 +1509,7 @@ std::string append_sdpa_decode_f16_l0(Context& ctx, ze_command_list_handle_t cmd
         ctx.kernel_registry()
             .get_or_load<SdpaDecodeF16GenericKernel>(ctx, "sdpa_decode_f16_generic", 10)
             .ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(qp), &qp), "sdpa_f16g arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(kp), &kp), "sdpa_f16g arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(vp), &vp), "sdpa_f16g arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(op), &op), "sdpa_f16g arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(num_heads), &num_heads), "sdpa_f16g arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_kv_heads), &num_kv_heads), "sdpa_f16g arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(meta.head_dim), &meta.head_dim), "sdpa_f16g arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(seq_len), &seq_len), "sdpa_f16g arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(meta.kv_stride), &meta.kv_stride), "sdpa_f16g arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(meta.scale), &meta.scale), "sdpa_f16g arg9");
+    aurex::internal::set_ze_args(zk, "sdpa_f16g arg0", qp, kp, vp, op, num_heads, num_kv_heads, meta.head_dim, seq_len, meta.kv_stride, meta.scale);
     ze_check(zeKernelSetGroupSize(zk, 128, 1, 1), "setGroupSize(sdpa_decode_f16_generic)");
     ze_group_count_t disp{static_cast<uint32_t>(bh_total), 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &disp, nullptr, 0, nullptr),
@@ -1594,10 +1531,7 @@ std::string append_residual_add_f16_l0(Context& ctx, ze_command_list_handle_t cm
     const int total = static_cast<int>(x.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<ResidualAddF16Kernel>(ctx, "residual_add_f16", 4).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "res_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(rp), &rp), "res_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "res_f16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "res_f16 arg3");
+    aurex::internal::set_ze_args(zk, "res_f16 arg0", xp, rp, op, total);
     constexpr uint32_t wg = 128;
     const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
     ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(residual_add_f16)");
@@ -1621,10 +1555,7 @@ std::string append_mul_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     const int total = static_cast<int>(a.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<MulF16Kernel>(ctx, "mul_f16", 4).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(ap), &ap), "mul_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "mul_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "mul_f16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "mul_f16 arg3");
+    aurex::internal::set_ze_args(zk, "mul_f16 arg0", ap, bp, op, total);
     constexpr uint32_t wg = 128;
     const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
     ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(mul_f16)");
@@ -1652,11 +1583,7 @@ std::string append_bias_add_f16_l0(Context& ctx, ze_command_list_handle_t cmd_li
     f16* op = out.ptr<f16>();
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<BiasAddF16Kernel>(ctx, "bias_add_f16", 5).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "bias_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(bp), &bp), "bias_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(op), &op), "bias_f16 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(total), &total), "bias_f16 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(cols), &cols), "bias_f16 arg4");
+    aurex::internal::set_ze_args(zk, "bias_f16 arg0", xp, bp, op, total, cols);
     constexpr uint32_t wg = 128;
     const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
     ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(bias_add_f16)");
@@ -1678,9 +1605,7 @@ std::string append_silu_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     const int total = static_cast<int>(x.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<SiLUF16Kernel>(ctx, "silu_f16", 3).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "silu_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "silu_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "silu_f16 arg2");
+    aurex::internal::set_ze_args(zk, "silu_f16 arg0", xp, op, total);
     constexpr uint32_t wg = 128;
     const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
     ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(silu_f16)");
@@ -1702,9 +1627,7 @@ std::string append_gelu_f16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
     const int total = static_cast<int>(x.numel());
     ze_kernel_handle_t zk =
         ctx.kernel_registry().get_or_load<GELUF16Kernel>(ctx, "gelu_f16", 3).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(xp), &xp), "gelu_f16 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(op), &op), "gelu_f16 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(total), &total), "gelu_f16 arg2");
+    aurex::internal::set_ze_args(zk, "gelu_f16 arg0", xp, op, total);
     constexpr uint32_t wg = 128;
     const uint32_t wgs = static_cast<uint32_t>((total + wg - 1) / wg);
     ze_check(zeKernelSetGroupSize(zk, wg, 1, 1), "setGroupSize(gelu_f16)");

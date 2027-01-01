@@ -1,6 +1,6 @@
 #include "aurex/ops_moe_quant.hpp"
 #include "aurex/ops_hc_moe.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
 #include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>

@@ -1,5 +1,6 @@
 #include "aurex/ops_mlx_quant.hpp"
-#include "internal/kernel_registry.hpp"
+#include "internal/kernel_registry_core.hpp"
+#include "internal/l0_dispatch.hpp"
 #include "internal/esimd_sync.hpp"
 #include "internal/esimd_mlx_common.hpp"
 
@@ -862,16 +863,7 @@ std::string append_hc_down_mlx4_l0_impl(
     using K = EsimdHcDecodeDownInjectMlx4Kernel<StaticRows>;
     const std::string key = "esimd_hc_down_mlx4_r" + std::to_string(StaticRows);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 10).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(N), &N), "hc_down_mlx4 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w_down_packed), &w_down_packed), "hc_down_mlx4 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(s_down), &s_down), "hc_down_mlx4 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(b_down), &b_down), "hc_down_mlx4 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(w_inject), &w_inject), "hc_down_mlx4 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(act), &act), "hc_down_mlx4 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(inj), &inj), "hc_down_mlx4 arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(lowrank), &lowrank), "hc_down_mlx4 arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(group_dim), &group_dim), "hc_down_mlx4 arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(groups), &groups), "hc_down_mlx4 arg9");
+    aurex::internal::set_ze_args(zk, "hc_down_mlx4 arg0", N, w_down_packed, s_down, b_down, w_inject, act, inj, lowrank, group_dim, groups);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_down_mlx4)");
     const uint32_t wgs = static_cast<uint32_t>(lowrank + (w_inject != nullptr ? groups : 0));
     ze_group_count_t d{wgs, 1, 1};
@@ -888,13 +880,7 @@ std::string append_hc_up_mlx4_l0_impl(
     using K = EsimdHcDecodeUpMixMlx4Kernel<StaticRows, Lowrank>;
     const std::string key = "esimd_hc_up_mlx4_r" + std::to_string(StaticRows) + "_lr" + std::to_string(Lowrank);
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 7).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(act), &act), "hc_up_mlx4 arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(w_up_packed), &w_up_packed), "hc_up_mlx4 arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(s_up), &s_up), "hc_up_mlx4 arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(b_up), &b_up), "hc_up_mlx4 arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(N), &N), "hc_up_mlx4 arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(x), &x), "hc_up_mlx4 arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(group_dim), &group_dim), "hc_up_mlx4 arg6");
+    aurex::internal::set_ze_args(zk, "hc_up_mlx4 arg0", act, w_up_packed, s_up, b_up, N, x, group_dim);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(hc_up_mlx4)");
     const uint32_t wgs = static_cast<uint32_t>((group_dim + K::kDimsPerWg - 1) / K::kDimsPerWg);
     ze_group_count_t d{wgs, 1, 1};
@@ -1581,17 +1567,7 @@ std::string append_moe_mlx4_gate_up_swiglu_routed_bf16_l0(
     using K = EsimdMoeMlx4GateUpSwigluRoutedKernel;
     const std::string key = "esimd_moe_mlx4_gu_routed_bf16";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 11).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_mlx4_gu arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_mlx4_gu arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_mlx4_gu arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(x), &x), "moe_mlx4_gu arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(h), &h), "moe_mlx4_gu arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_tokens), &num_tokens), "moe_mlx4_gu arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(top_k), &top_k), "moe_mlx4_gu arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(hidden), &hidden), "moe_mlx4_gu arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(intermediate), &intermediate), "moe_mlx4_gu arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(total_experts), &total_experts), "moe_mlx4_gu arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(slot_capacity), &slot_capacity), "moe_mlx4_gu arg10");
+    aurex::internal::set_ze_args(zk, "moe_mlx4_gu arg0", resident_slots, layer_slot_map, router_ids, x, h, num_tokens, top_k, hidden, intermediate, total_experts, slot_capacity);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_mlx4_gu)");
     const uint32_t wgs = static_cast<uint32_t>((static_cast<size_t>(num_tokens) * top_k * intermediate + 31) / 32);
     ze_group_count_t d{wgs, 1, 1};
@@ -1617,17 +1593,7 @@ std::string append_moe_mlx4_down_to_rank_routed_f32_l0(
     using K = EsimdMoeMlx4DownToRankRoutedF32Kernel;
     const std::string key = "esimd_moe_mlx4_down_routed_f32";
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 11).ze_kernel;
-    ze_check(zeKernelSetArgumentValue(zk, 0, sizeof(resident_slots), &resident_slots), "moe_mlx4_down arg0");
-    ze_check(zeKernelSetArgumentValue(zk, 1, sizeof(layer_slot_map), &layer_slot_map), "moe_mlx4_down arg1");
-    ze_check(zeKernelSetArgumentValue(zk, 2, sizeof(router_ids), &router_ids), "moe_mlx4_down arg2");
-    ze_check(zeKernelSetArgumentValue(zk, 3, sizeof(h), &h), "moe_mlx4_down arg3");
-    ze_check(zeKernelSetArgumentValue(zk, 4, sizeof(down_acc), &down_acc), "moe_mlx4_down arg4");
-    ze_check(zeKernelSetArgumentValue(zk, 5, sizeof(num_tokens), &num_tokens), "moe_mlx4_down arg5");
-    ze_check(zeKernelSetArgumentValue(zk, 6, sizeof(top_k), &top_k), "moe_mlx4_down arg6");
-    ze_check(zeKernelSetArgumentValue(zk, 7, sizeof(intermediate), &intermediate), "moe_mlx4_down arg7");
-    ze_check(zeKernelSetArgumentValue(zk, 8, sizeof(hidden), &hidden), "moe_mlx4_down arg8");
-    ze_check(zeKernelSetArgumentValue(zk, 9, sizeof(total_experts), &total_experts), "moe_mlx4_down arg9");
-    ze_check(zeKernelSetArgumentValue(zk, 10, sizeof(slot_capacity), &slot_capacity), "moe_mlx4_down arg10");
+    aurex::internal::set_ze_args(zk, "moe_mlx4_down arg0", resident_slots, layer_slot_map, router_ids, h, down_acc, num_tokens, top_k, intermediate, hidden, total_experts, slot_capacity);
     ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_mlx4_down)");
     const uint32_t wgs = static_cast<uint32_t>((static_cast<size_t>(num_tokens) * top_k * (hidden >> 2) + 31) / 32);
     ze_group_count_t d{wgs, 1, 1};
