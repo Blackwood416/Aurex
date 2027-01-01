@@ -768,7 +768,7 @@ bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(
     bf16* hidden, const bf16* post_w, const bf16* next_w, bf16* norm_out,
     float post_eps, float next_eps,
     float* part_scratch, size_t part_scratch_bytes,
-    int group_size, bool s4_ba = false);
+    int group_size);
 
 bool append_gemm_int4_gate_up_swiglu_16x128_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,

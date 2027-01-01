@@ -1552,7 +1552,9 @@ struct EsimdInt4SymGemm16x256Kernel {
                     // S2: dpasw pairs even/odd threads (lid 2k, 2k+1) on the fused EU pair and
                     // each thread reads only half of A (4 of 8 rows): lane_off selects the
                     // low/high 4-row half. Adjacent lids own different columns
+                    // DG2/Xe-HPG note: dpasw pairs even/odd threads (lid 2k, 2k+1) on a fused EU pair
                     // (col0 = gid*kBN + lid*8), so the pair's B operands stay distinct.
+                    // Xe2/BMG (Issue #1) lacks fused-EU dpasw pairing and should use dpas or a separate path.
                     // Macro order [b0:1][b1:2][b0:1] keeps the 0-Dummy grouping.
                     const uint32_t lane_off = static_cast<uint32_t>(lid & 1) * 128u;
                     auto b0 = unpack_sb(wb, ks0);
@@ -1767,6 +1769,7 @@ struct EsimdInt4SymGemm16x256DualKernel {
                     // S2b: dpasw pairs even/odd threads on the fused EU pair and each
                     // thread reads half of A (lane_off = (lid&1)*128 selects the 4-row
                     // half); adjacent lids own different columns (col0 = ... + lid*8), so
+                    // DG2/Xe-HPG note: dpasw requires fused-EU pair distinct B operands (Xe2/BMG Issue #1 must guard/fallback).
                     // the pair keeps distinct B operands. Macro order [b0:1][b1:2][b0:1]
                     // is the 0-Dummy grouping (same recipe as the single 16x256 kernel).
                     const uint32_t lane_off = static_cast<uint32_t>(lid & 1) * 128u;
@@ -1953,8 +1956,9 @@ struct EsimdInt4SymGemm16x256SplitKKernel {
                 for (int ks_l = 0; ks_l < 4; ks_l += 2) {
                     const int ks0 = g * 4 + ks_l;
                     const int ks1 = ks0 + 1;
-                    // Phase 2A: dpasw pairs even/odd threads (lid 2k, 2k+1) on the fused EU pair
+                    // Phase 2A (DG2/Xe-HPG): dpasw pairs even/odd threads (lid 2k, 2k+1) on the fused EU pair
                     // (same legality as S2/S2b: kWG=16, col0 = gid*kBN + lid*8 distinct per thread).
+                    // Xe2/BMG (Issue #1) lacks fused-EU dpasw pairing and should guard/fallback to dpas.
                     // Macro order [b0:1][b1:2][b0:1] preserves the 0-Dummy grouping.
                     const uint32_t lane_off = static_cast<uint32_t>(lid & 1) * 128u;
                     auto b0 = unpack_sb(wb, ks0);
@@ -2915,7 +2919,7 @@ bool append_gemm_int4_16x128_l0(Context& ctx,
     return false;
 }
 
-template <bool ScaleBf16, int SplitK, bool S4Ba = false>
+template <bool ScaleBf16, int SplitK>
 static bool append_int4_16x256_splitk_pnrnr_l0_impl(Context& ctx,
                                                     ze_command_list_handle_t cmd_list,
                                                     const uint8_t* w_packed,
@@ -2932,11 +2936,9 @@ static bool append_int4_16x256_splitk_pnrnr_l0_impl(Context& ctx,
                                                     int N,
                                                     int K) {
     const char* key = (SplitK == 2)
-        ? (S4Ba ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16_s4ba" : "int4_gemm_16x256_b256_sk2_f32_s4ba")
-                : (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16" : "int4_gemm_16x256_b256_sk2_f32"))
-        : (S4Ba ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16_s4ba" : "int4_gemm_16x256_b256_sk4_f32_s4ba")
-                : (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16" : "int4_gemm_16x256_b256_sk4_f32"));
-    using KernelT = EsimdInt4SymGemm16x256SplitKKernel<ScaleBf16, SplitK, S4Ba>;
+        ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16" : "int4_gemm_16x256_b256_sk2_f32")
+        : (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16" : "int4_gemm_16x256_b256_sk4_f32");
+    using KernelT = EsimdInt4SymGemm16x256SplitKKernel<ScaleBf16, SplitK>;
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
@@ -3006,8 +3008,7 @@ bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(Context& ctx,
                                                      float next_eps,
                                                      float* part_scratch,
                                                      size_t part_scratch_bytes,
-                                                     int group_size,
-                                                     bool s4_ba) {
+                                                     int group_size) {
     if (!cmd_list || group_size != 64 || !W_packed.valid() || !scales.valid() || !x.valid() ||
         !hidden || !post_w || !next_w || !norm_out || !part_scratch) {
         return false;
@@ -3045,21 +3046,11 @@ bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(Context& ctx,
         return false;
     }
     if (s_b256_sk == 2) {
-        if (s4_ba) {
-            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 2, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 2, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-        } else {
-            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 2, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 2, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-        }
+        if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 2>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 2>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
     } else {
-        if (s4_ba) {
-            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 4, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 4, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-        } else {
-            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 4, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 4, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-        }
+        if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 4>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 4>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
     }
     return false;
 }
