@@ -1056,9 +1056,11 @@ struct Esimd4BitGemm16x128Kernel {
         const size_t num_groups = static_cast<size_t>(K >> 6);
         const int nk = K >> 7; // number of K=128 tiles
 
+        // DG2/Xe-HPG workaround: bypass L1 on A loads to prevent stale L0 v1 barrier reads.
+        // Xe2/BMG (Issue #1) may re-evaluate cached vs uncached L1 hint for props_a.
         constexpr esimd::properties props_a{
             esimd::alignment<32>,
-            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L1<esimd::cache_hint::uncached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
         constexpr esimd::properties props_w64{
             esimd::alignment<64>,
@@ -1225,9 +1227,11 @@ struct EsimdInt4SymGemm16x128FactoredKernel {
         const size_t num_groups = static_cast<size_t>(K >> 6);
         const int nk = K >> 7;
 
+        // DG2/Xe-HPG workaround: bypass L1 on A loads to prevent stale L0 v1 barrier reads.
+        // Xe2/BMG (Issue #1) may re-evaluate cached vs uncached L1 hint for props_a.
         constexpr esimd::properties props_a{
             esimd::alignment<32>,
-            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L1<esimd::cache_hint::uncached>,
             esimd::cache_hint_L2<esimd::cache_hint::cached>};
         constexpr esimd::properties props_w64{
             esimd::alignment<64>,
