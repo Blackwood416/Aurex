@@ -791,6 +791,74 @@ void test_8_external_queue_wrapper(Context& primary_ctx) {
         sycl::free(d_in, primary_ctx.sycl_queue());
         sycl::free(d_out, primary_ctx.sycl_queue());
     }
+    // Regression tests for GraphBuilder bounds, frozen/compiled checks, and ArenaRollbackGuard cleanup.
+    {
+        auto expect_throws = [](auto&& fn, const char* msg) {
+            bool threw = false;
+            try {
+                fn();
+            } catch (const AurexException&) {
+                threw = true;
+            }
+            check_true(threw, msg);
+        };
+
+        DeviceArena small_arena(primary_ctx, 4096);
+        void* d_buf = sycl::malloc_device(64 * sizeof(bf16), primary_ctx.sycl_queue());
+        void* d_out = sycl::malloc_device(64 * sizeof(bf16), primary_ctx.sycl_queue());
+
+        // 1. Invalid axis / permutation / rank checks must throw AurexException (no OOB access)
+        {
+            GraphBuilder gb(primary_ctx, small_arena);
+            auto t2d = gb.bind_external(TensorView::make_2d(d_buf, 8, 8, DType::BF16));
+            auto t1d = gb.bind_external(TensorView::make_1d(d_buf, 64, DType::BF16));
+            expect_throws([&]() { (void)gb.permute(t2d, {0}); }, "permute short vector must throw");
+            expect_throws([&]() { (void)gb.permute(t2d, {0, 5}); }, "permute OOB axis must throw");
+            expect_throws([&]() { (void)gb.permute(t2d, {1, 1}); }, "permute duplicate axis must throw");
+            expect_throws([&]() { (void)gb.concat({t2d, t2d}, 3); }, "concat OOB axis must throw");
+            expect_throws([&]() { (void)gb.concat({t2d, t2d}, -4); }, "concat negative OOB axis must throw");
+            expect_throws([&]() { (void)gb.concat({t2d, t1d}, 0); }, "concat rank mismatch must throw");
+            expect_throws([&]() { (void)gb.reduce_bf16(t2d, 5, ReduceOp::Sum, false); }, "reduce_bf16 OOB axis must throw");
+            expect_throws([&]() { (void)gb.transpose_2d(t1d); }, "transpose_2d on 1D must throw");
+            expect_throws([&]() { (void)gb.bmm_bf16(t1d, t2d); }, "bmm_bf16 on 1D A must throw");
+            expect_throws([&]() { (void)gb.permute(TensorId{-1}, {0, 1}); }, "permute invalid TensorId must throw");
+        }
+
+        // 2. Compiled GraphBuilder must reject further recordings even when explicit `out` is supplied
+        {
+            GraphBuilder gb(primary_ctx, small_arena);
+            auto t_in = gb.bind_external(TensorView::make_2d(d_buf, 8, 8, DType::BF16));
+            auto t_out = gb.bind_external(TensorView::make_2d(d_out, 8, 8, DType::BF16));
+            gb.silu_bf16(t_in, t_out);
+            ExecutableGraph g = gb.compile(false, false);
+            (void)g;
+            expect_throws([&]() { (void)gb.permute(t_in, {1, 0}, t_out); },
+                          "permute with explicit out after compile must throw");
+            expect_throws([&]() { (void)gb.concat({t_in}, 0, t_out); },
+                          "concat with explicit out after compile must throw");
+            expect_throws([&]() { (void)gb.bmm_bf16(t_in, t_in, t_out); },
+                          "bmm_bf16 with explicit out after compile must throw");
+            expect_throws([&]() { (void)gb.pool2d_bf16(t_in, Pool2dParams{}, t_out); },
+                          "pool2d_bf16 with explicit out after compile must throw");
+        }
+
+        // 3. Failed compile (arena OOM) must rewind arena offset cleanly for subsequent valid graphs
+        {
+            const size_t used_before = small_arena.used();
+            GraphBuilder gb_oom(primary_ctx, small_arena);
+            auto t_in = gb_oom.bind_external(TensorView::make_2d(d_buf, 8, 8, DType::BF16));
+            auto v_small = gb_oom.silu_bf16(t_in); // 128B virtual tensor allocated first
+            auto v_huge = gb_oom.alloc_virtual_2d(1024, 1024, DType::BF16); // 2 MB > 4 KB arena
+            gb_oom.silu_bf16(v_small, v_huge);
+            expect_throws([&]() { (void)gb_oom.compile(false, false); },
+                          "compile exceeding DeviceArena capacity must throw");
+            check_true(small_arena.used() == used_before,
+                       "ArenaRollbackGuard must rewind DeviceArena offset on failed compile");
+        }
+
+        sycl::free(d_buf, primary_ctx.sycl_queue());
+        sycl::free(d_out, primary_ctx.sycl_queue());
+    }
     std::printf("  [PASS] Test 8 (shared ze_context, 256B external scratch, detach_external_scratch, ABI/l0)\n");
 }
 

@@ -12,6 +12,30 @@
 namespace aurex {
 
 
+namespace {
+
+template <typename TensorVec>
+inline const TensorView& checked_tensor_view(const TensorVec& tensors,
+                                             TensorId tid, const char* what) {
+    if (!tid.valid() || static_cast<size_t>(tid.id) >= tensors.size()) {
+        throw AurexException(std::string(what) + ": invalid TensorId");
+    }
+    return tensors[static_cast<size_t>(tid.id)].view;
+}
+
+inline int normalize_axis_checked(int ndim, int axis, const char* what) {
+    if (ndim < 1 || ndim > 4) {
+        throw AurexException(std::string(what) + ": tensor ndim must be in [1, 4]");
+    }
+    const int ax = (axis < 0) ? (ndim + axis) : axis;
+    if (ax < 0 || ax >= ndim) {
+        throw AurexException(std::string(what) + ": axis out of range for tensor rank");
+    }
+    return ax;
+}
+
+} // namespace
+
 // --- ExecutableGraph ---
 
 ExecutableGraph::~ExecutableGraph() {
@@ -180,31 +204,56 @@ TensorId GraphBuilder::alloc_virtual_4d(int64_t d0, int64_t d1, int64_t d2, int6
 
 TensorId GraphBuilder::ensure_out_1d(TensorId out, int64_t n, DType dt) {
     ensure_not_compiled("op recording");
-    if (out.valid()) return out;
+    if (out.valid()) {
+        if (static_cast<size_t>(out.id) >= tensors_.size()) {
+            throw AurexException("GraphBuilder: explicit output TensorId out of range");
+        }
+        return out;
+    }
     return alloc_virtual_1d(n, dt);
 }
 
 TensorId GraphBuilder::ensure_out_2d(TensorId out, int64_t rows, int64_t cols, DType dt) {
     ensure_not_compiled("op recording");
-    if (out.valid()) return out;
+    if (out.valid()) {
+        if (static_cast<size_t>(out.id) >= tensors_.size()) {
+            throw AurexException("GraphBuilder: explicit output TensorId out of range");
+        }
+        return out;
+    }
     return alloc_virtual_2d(rows, cols, dt);
 }
 
 TensorId GraphBuilder::ensure_out_3d(TensorId out, int64_t d0, int64_t d1, int64_t d2, DType dt) {
     ensure_not_compiled("op recording");
-    if (out.valid()) return out;
+    if (out.valid()) {
+        if (static_cast<size_t>(out.id) >= tensors_.size()) {
+            throw AurexException("GraphBuilder: explicit output TensorId out of range");
+        }
+        return out;
+    }
     return alloc_virtual_3d(d0, d1, d2, dt);
 }
 
 TensorId GraphBuilder::ensure_out_4d(TensorId out, int64_t d0, int64_t d1, int64_t d2, int64_t d3, DType dt) {
     ensure_not_compiled("op recording");
-    if (out.valid()) return out;
+    if (out.valid()) {
+        if (static_cast<size_t>(out.id) >= tensors_.size()) {
+            throw AurexException("GraphBuilder: explicit output TensorId out of range");
+        }
+        return out;
+    }
     return alloc_virtual_4d(d0, d1, d2, d3, dt);
 }
 
 TensorId GraphBuilder::ensure_out_like(TensorId out, const TensorView& like, DType dt) {
     ensure_not_compiled("op recording");
-    if (out.valid()) return out;
+    if (out.valid()) {
+        if (static_cast<size_t>(out.id) >= tensors_.size()) {
+            throw AurexException("GraphBuilder: explicit output TensorId out of range");
+        }
+        return out;
+    }
     TensorDesc desc;
     desc.view = like;
     desc.view.data = nullptr;
@@ -219,6 +268,7 @@ TensorId GraphBuilder::ensure_out_like(TensorId out, const TensorView& like, DTy
 
 TensorId GraphBuilder::gemm_bf16(TensorId a, TensorId b, TensorId out,
                                  EpilogueKind epi, TensorId bias, TensorId residual) {
+    ensure_not_compiled("gemm_bf16");
     const auto& va = tensors_.at(a.id).view;
     const auto& vb = tensors_.at(b.id).view;
     const int64_t out_n = (vb.layout == BLayout::ColMajorNT) ? vb.shape[0] : vb.shape[1];
@@ -238,6 +288,7 @@ TensorId GraphBuilder::gemm_bf16(TensorId a, TensorId b, TensorId out,
 TensorId GraphBuilder::gemm_bf16_nt(TensorId a, TensorId b_nk, TensorId out,
                                     EpilogueKind epi, TensorId bias, TensorId residual,
                                     float alpha) {
+    ensure_not_compiled("gemm_bf16_nt");
     const auto& va = tensors_.at(a.id).view;
     const auto& vb = tensors_.at(b_nk.id).view;
     out = ensure_out_2d(out, va.shape[0], vb.shape[0], DType::BF16);
@@ -257,6 +308,7 @@ TensorId GraphBuilder::gemm_bf16_nt(TensorId a, TensorId b_nk, TensorId out,
 TensorId GraphBuilder::gemm_bf16_ext(TensorId a, TensorId b, TensorId out,
                                      EpilogueKind epi, TensorId bias, TensorId residual,
                                      float alpha, bool trans_b) {
+    ensure_not_compiled("gemm_bf16_ext");
     const auto& va = tensors_.at(a.id).view;
     const auto& vb = tensors_.at(b.id).view;
     const bool nt = trans_b || (vb.layout == BLayout::ColMajorNT);
@@ -278,9 +330,13 @@ TensorId GraphBuilder::gemm_bf16_ext(TensorId a, TensorId b, TensorId out,
 
 TensorId GraphBuilder::bmm_bf16(TensorId a, TensorId b, TensorId out,
                                 bool trans_b, float alpha, bool broadcast_b) {
-    const auto& va = tensors_.at(a.id).view;
-    const auto& vb = tensors_.at(b.id).view;
-    const int64_t m = (va.ndim >= 2) ? va.shape[va.ndim - 2] : va.shape[0];
+    ensure_not_compiled("bmm_bf16");
+    const auto& va = checked_tensor_view(tensors_, a, "GraphBuilder::bmm_bf16");
+    const auto& vb = checked_tensor_view(tensors_, b, "GraphBuilder::bmm_bf16");
+    if ((va.ndim != 3 && va.ndim != 4) || (vb.ndim < 2 || vb.ndim > 4)) {
+        throw AurexException("GraphBuilder::bmm_bf16: requires 3D/4D A and 2D/3D/4D B");
+    }
+    const int64_t m = va.shape[va.ndim - 2];
     const int64_t n = trans_b ? vb.shape[vb.ndim - 2] : vb.shape[vb.ndim - 1];
     if (!out.valid()) {
         if (va.ndim == 4) {
@@ -303,6 +359,7 @@ TensorId GraphBuilder::bmm_bf16(TensorId a, TensorId b, TensorId out,
 
 TensorId GraphBuilder::swiglu_gemm_bf16(TensorId a, TensorId w_gate, TensorId w_up,
                                         TensorId out, TensorId bias_gate, TensorId bias_up) {
+    ensure_not_compiled("swiglu_gemm_bf16");
     const auto& va = tensors_.at(a.id).view;
     const auto& wg = tensors_.at(w_gate.id).view;
     out = ensure_out_2d(out, va.shape[0], wg.shape[1], DType::BF16);
@@ -320,6 +377,7 @@ TensorId GraphBuilder::swiglu_gemm_bf16(TensorId a, TensorId w_gate, TensorId w_
 
 TensorId GraphBuilder::swiglu_gemm_packed_bf16(TensorId a, TensorId w_gate_up,
                                                TensorId out, TensorId bias_gate_up) {
+    ensure_not_compiled("swiglu_gemm_packed_bf16");
     const auto& va = tensors_.at(a.id).view;
     const auto& wgu = tensors_.at(w_gate_up.id).view;
     if (wgu.ndim != 2 || (wgu.shape[1] & 1) != 0) {
@@ -338,6 +396,7 @@ TensorId GraphBuilder::swiglu_gemm_packed_bf16(TensorId a, TensorId w_gate_up,
 
 TensorId GraphBuilder::gemm_int8(TensorId a, TensorId b, TensorId out,
                                  EpilogueKind epi, TensorId bias, TensorId residual) {
+    ensure_not_compiled("gemm_int8");
     const auto& va = tensors_.at(a.id).view;
     const auto& vb = tensors_.at(b.id).view;
     out = ensure_out_2d(out, va.shape[0], vb.shape[1], DType::I32);
@@ -356,6 +415,7 @@ TensorId GraphBuilder::gemm_int8(TensorId a, TensorId b, TensorId out,
 TensorId GraphBuilder::sdpa_decode_bf16(TensorId q, TensorId k_cache, TensorId v_cache,
                                         int num_heads, int num_kv_heads, int seq_len,
                                         int max_seq_len, float scale, TensorId out) {
+    ensure_not_compiled("sdpa_decode_bf16");
     const auto& vq = tensors_.at(q.id).view;
     if (!out.valid()) {
         TensorDesc desc;
@@ -385,6 +445,7 @@ TensorId GraphBuilder::sdpa_prefill_bf16(TensorId q, TensorId k, TensorId v,
                                          int seq_len_q, int seq_len_kv,
                                          bool causal, int start_pos, int kv_stride,
                                          float scale, TensorId out) {
+    ensure_not_compiled("sdpa_prefill_bf16");
     const auto& vq = tensors_.at(q.id).view;
     out = ensure_out_2d(out, vq.shape[0], vq.shape[1], DType::BF16);
     OpNode node;
@@ -406,6 +467,7 @@ TensorId GraphBuilder::sdpa_prefill_bf16(TensorId q, TensorId k, TensorId v,
 }
 
 TensorId GraphBuilder::embedding_lookup_bf16(TensorId table, TensorId token_id, TensorId out) {
+    ensure_not_compiled("embedding_lookup_bf16");
     const auto& vt = tensors_.at(table.id).view;
     out = ensure_out_2d(out, 1, vt.shape[1], DType::BF16);
     OpNode node;
@@ -423,6 +485,7 @@ TensorId GraphBuilder::decode_prepare_qkv_bf16_ctrl(TensorId qkv, TensorId q_nor
                                                     int num_heads_q, int num_heads_kv,
                                                     int head_dim, float eps,
                                                     TensorId q_out) {
+    ensure_not_compiled("decode_prepare_qkv_bf16_ctrl");
     q_out = ensure_out_2d(q_out, 1, static_cast<int64_t>(num_heads_q) * head_dim, DType::BF16);
     OpNode node;
     node.kind = OpKind::DecodePrepareQkvBF16Ctrl;
@@ -445,6 +508,7 @@ TensorId GraphBuilder::decode_prepare_qgkv_partial_bf16_ctrl(
     TensorId k_cache, TensorId v_cache, TensorId gate_out,
     int num_heads_q, int num_heads_kv, int head_dim, int rotary_dim,
     float theta, float eps, TensorId q_out) {
+    ensure_not_compiled("decode_prepare_qgkv_partial_bf16_ctrl");
     q_out = ensure_out_2d(q_out, 1, static_cast<int64_t>(num_heads_q) * head_dim, DType::BF16);
     OpNode node;
     node.kind = OpKind::DecodePrepareQgkvPartialBF16Ctrl;
@@ -467,6 +531,7 @@ TensorId GraphBuilder::gdn_decode_bf16_ctrl(
     TensorId linear_all, TensorId conv_w, TensorId norm_w,
     TensorId a_log, TensorId dt_bias, TensorId state, TensorId conv_state,
     int q_heads, int v_heads, float eps, float scale, TensorId out) {
+    ensure_not_compiled("gdn_decode_bf16_ctrl");
     out = ensure_out_2d(out, 1, static_cast<int64_t>(v_heads) * 128, DType::BF16);
     OpNode node;
     node.kind = OpKind::GdnDecodeBF16Ctrl;
@@ -486,6 +551,7 @@ TensorId GraphBuilder::gdn_decode_bf16_ctrl(
 }
 
 TensorId GraphBuilder::sigmoid_mul_bf16(TensorId x, TensorId gate, TensorId out) {
+    ensure_not_compiled("sigmoid_mul_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -498,6 +564,7 @@ TensorId GraphBuilder::sigmoid_mul_bf16(TensorId x, TensorId gate, TensorId out)
 }
 
 TensorId GraphBuilder::gemv_bf16_gate_up_swiglu(TensorId w_nk, TensorId x, TensorId out) {
+    ensure_not_compiled("gemv_bf16_gate_up_swiglu");
     const auto& vw = tensors_.at(w_nk.id).view;
     const auto& vx = tensors_.at(x.id).view;
     const int64_t ff_dim = vw.shape[0] / 2;
@@ -515,6 +582,7 @@ TensorId GraphBuilder::gemv_bf16_gate_up_swiglu(TensorId w_nk, TensorId x, Tenso
 TensorId GraphBuilder::sdpa_decode_bf16_ctrl(TensorId q, TensorId k_cache, TensorId v_cache,
                                              int num_heads, int num_kv_heads,
                                              int max_seq_len, float scale, TensorId out) {
+    ensure_not_compiled("sdpa_decode_bf16_ctrl");
     const auto& vq = tensors_.at(q.id).view;
     out = ensure_out_like(out, vq, DType::BF16);
     OpNode node;
@@ -532,6 +600,7 @@ TensorId GraphBuilder::sdpa_decode_bf16_ctrl(TensorId q, TensorId k_cache, Tenso
 }
 
 TensorId GraphBuilder::fused_gate_up_swiglu_bf16(TensorId gate_up, TensorId out) {
+    ensure_not_compiled("fused_gate_up_swiglu_bf16");
     const auto& vgu = tensors_.at(gate_up.id).view;
     const int64_t ff_dim = vgu.numel() / 2;
     if (vgu.ndim == 2) {
@@ -548,6 +617,7 @@ TensorId GraphBuilder::fused_gate_up_swiglu_bf16(TensorId gate_up, TensorId out)
 }
 
 TensorId GraphBuilder::rmsnorm_bf16(TensorId x, TensorId weight, float eps, TensorId out) {
+    ensure_not_compiled("rmsnorm_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -562,6 +632,7 @@ TensorId GraphBuilder::rmsnorm_bf16(TensorId x, TensorId weight, float eps, Tens
 
 TensorId GraphBuilder::fused_add_rmsnorm_bf16(TensorId x, TensorId residual, TensorId weight,
                                               float eps, TensorId y_sum_out, TensorId norm_out) {
+    ensure_not_compiled("fused_add_rmsnorm_bf16");
     // Copy by value before ensure_out_like(), which may reallocate tensors_.
     const TensorView vx = tensors_.at(x.id).view;
     y_sum_out = ensure_out_like(y_sum_out, vx, DType::BF16);
@@ -596,6 +667,7 @@ void GraphBuilder::rope_bf16(TensorId q, TensorId k, int num_heads_q, int num_he
 }
 
 TensorId GraphBuilder::gemv_bf16(TensorId w_nk, TensorId x, TensorId out) {
+    ensure_not_compiled("gemv_bf16");
     const auto& vw = tensors_.at(w_nk.id).view;
     const auto& vx = tensors_.at(x.id).view;
     if (vx.ndim == 1) {
@@ -614,6 +686,7 @@ TensorId GraphBuilder::gemv_bf16(TensorId w_nk, TensorId x, TensorId out) {
 
 TensorId GraphBuilder::gemv_nf4_bf16(TensorId w_packed, TensorId absmax, TensorId x,
                                      int group_size, TensorId quant_map, TensorId out) {
+    ensure_not_compiled("gemv_nf4_bf16");
     const auto& vw = tensors_.at(w_packed.id).view;
     const auto& vx = tensors_.at(x.id).view;
     out = (vx.ndim == 1) ? ensure_out_1d(out, vw.shape[0], DType::BF16)
@@ -632,6 +705,7 @@ TensorId GraphBuilder::gemv_nf4_bf16(TensorId w_packed, TensorId absmax, TensorI
 
 TensorId GraphBuilder::gemv_nf4_gate_up_swiglu_bf16(TensorId w_packed, TensorId absmax, TensorId x,
                                                     int group_size, TensorId quant_map, TensorId out) {
+    ensure_not_compiled("gemv_nf4_gate_up_swiglu_bf16");
     const TensorView vw = tensors_.at(w_packed.id).view;
     const TensorView vx = tensors_.at(x.id).view;
     const int64_t ff_dim = vw.shape[0] / 2;
@@ -660,6 +734,7 @@ TensorId GraphBuilder::gemv_nf4_gate_up_swiglu_bf16(TensorId w_packed, TensorId 
 
 TensorId GraphBuilder::gemv_int4_bf16(TensorId w_packed, TensorId scales, TensorId x,
                                       int group_size, TensorId out) {
+    ensure_not_compiled("gemv_int4_bf16");
     const auto& vw = tensors_.at(w_packed.id).view;
     const auto& vx = tensors_.at(x.id).view;
     out = (vx.ndim == 1) ? ensure_out_1d(out, vw.shape[0], DType::BF16)
@@ -677,6 +752,7 @@ TensorId GraphBuilder::gemv_int4_bf16(TensorId w_packed, TensorId scales, Tensor
 
 TensorId GraphBuilder::gemm_nf4_bf16(TensorId a, TensorId w_packed, TensorId absmax,
                                      int group_size, TensorId quant_map, TensorId out) {
+    ensure_not_compiled("gemm_nf4_bf16");
     const TensorView va = tensors_.at(a.id).view;
     const TensorView vw = tensors_.at(w_packed.id).view;
     out = ensure_out_2d(out, va.shape[0], vw.shape[0], DType::BF16);
@@ -694,6 +770,7 @@ TensorId GraphBuilder::gemm_nf4_bf16(TensorId a, TensorId w_packed, TensorId abs
 
 TensorId GraphBuilder::gemm_nf4_gate_up_swiglu_bf16(TensorId a, TensorId w_packed, TensorId absmax,
                                                     int group_size, TensorId out) {
+    ensure_not_compiled("gemm_nf4_gate_up_swiglu_bf16");
     const TensorView va = tensors_.at(a.id).view;
     const TensorView vw = tensors_.at(w_packed.id).view;
     out = ensure_out_2d(out, va.shape[0], vw.shape[0] / 2, DType::BF16);
@@ -812,6 +889,7 @@ TensorId GraphBuilder::argmax_bf16(TensorId logits, TensorId out, int32_t* host_
 
 TensorId GraphBuilder::gemm_int4_bf16(TensorId a, TensorId w_packed, TensorId scales,
                                       int group_size, TensorId out) {
+    ensure_not_compiled("gemm_int4_bf16");
     const auto& va = tensors_.at(a.id).view;
     const auto& vw = tensors_.at(w_packed.id).view;
     out = ensure_out_2d(out, va.shape[0], vw.shape[0], DType::BF16);
@@ -827,6 +905,7 @@ TensorId GraphBuilder::gemm_int4_bf16(TensorId a, TensorId w_packed, TensorId sc
 }
 
 TensorId GraphBuilder::bias_add_bf16(TensorId x, TensorId bias, TensorId out) {
+    ensure_not_compiled("bias_add_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -839,6 +918,7 @@ TensorId GraphBuilder::bias_add_bf16(TensorId x, TensorId bias, TensorId out) {
 }
 
 TensorId GraphBuilder::silu_bf16(TensorId x, TensorId out) {
+    ensure_not_compiled("silu_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -850,6 +930,7 @@ TensorId GraphBuilder::silu_bf16(TensorId x, TensorId out) {
 }
 
 TensorId GraphBuilder::mul_bf16(TensorId a, TensorId b, TensorId out) {
+    ensure_not_compiled("mul_bf16");
     const auto& va = tensors_.at(a.id).view;
     out = ensure_out_like(out, va, DType::BF16);
     OpNode node;
@@ -862,6 +943,7 @@ TensorId GraphBuilder::mul_bf16(TensorId a, TensorId b, TensorId out) {
 }
 
 TensorId GraphBuilder::residual_add_bf16(TensorId x, TensorId residual, TensorId out) {
+    ensure_not_compiled("residual_add_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -874,6 +956,7 @@ TensorId GraphBuilder::residual_add_bf16(TensorId x, TensorId residual, TensorId
 }
 
 TensorId GraphBuilder::residual_add_f32(TensorId x, TensorId residual, TensorId out) {
+    ensure_not_compiled("residual_add_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -886,6 +969,7 @@ TensorId GraphBuilder::residual_add_f32(TensorId x, TensorId residual, TensorId 
 }
 
 TensorId GraphBuilder::mul_f32(TensorId a, TensorId b, TensorId out) {
+    ensure_not_compiled("mul_f32");
     const auto& va = tensors_.at(a.id).view;
     out = ensure_out_like(out, va, DType::F32);
     OpNode node;
@@ -898,6 +982,7 @@ TensorId GraphBuilder::mul_f32(TensorId a, TensorId b, TensorId out) {
 }
 
 TensorId GraphBuilder::bias_add_f32(TensorId x, TensorId bias, TensorId out) {
+    ensure_not_compiled("bias_add_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -910,6 +995,7 @@ TensorId GraphBuilder::bias_add_f32(TensorId x, TensorId bias, TensorId out) {
 }
 
 TensorId GraphBuilder::silu_f32(TensorId x, TensorId out) {
+    ensure_not_compiled("silu_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -921,6 +1007,7 @@ TensorId GraphBuilder::silu_f32(TensorId x, TensorId out) {
 }
 
 TensorId GraphBuilder::gelu_f32(TensorId x, TensorId out) {
+    ensure_not_compiled("gelu_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -932,6 +1019,7 @@ TensorId GraphBuilder::gelu_f32(TensorId x, TensorId out) {
 }
 
 TensorId GraphBuilder::scale_f32(TensorId x, float alpha, float beta, TensorId out) {
+    ensure_not_compiled("scale_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -945,6 +1033,7 @@ TensorId GraphBuilder::scale_f32(TensorId x, float alpha, float beta, TensorId o
 }
 
 TensorId GraphBuilder::rmsnorm_f32(TensorId x, TensorId weight, float eps, TensorId out) {
+    ensure_not_compiled("rmsnorm_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -958,6 +1047,7 @@ TensorId GraphBuilder::rmsnorm_f32(TensorId x, TensorId weight, float eps, Tenso
 }
 
 TensorId GraphBuilder::softmax_f32(TensorId x, TensorId out) {
+    ensure_not_compiled("softmax_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -969,6 +1059,7 @@ TensorId GraphBuilder::softmax_f32(TensorId x, TensorId out) {
 }
 
 TensorId GraphBuilder::gemv_f32(TensorId a, TensorId x, TensorId out) {
+    ensure_not_compiled("gemv_f32");
     const auto& va = tensors_.at(a.id).view;
     out = ensure_out_1d(out, va.shape[0], DType::F32);
     OpNode node;
@@ -981,6 +1072,7 @@ TensorId GraphBuilder::gemv_f32(TensorId a, TensorId x, TensorId out) {
 }
 
 TensorId GraphBuilder::dynamic_scale_step_f32(TensorId x, TensorId out) {
+    ensure_not_compiled("dynamic_scale_step_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -1033,6 +1125,7 @@ AUREX_GB_UNARY(abs_bf16, AbsBF16, DType::BF16)
 AUREX_GB_UNARY(neg_bf16, NegBF16, DType::BF16)
 
 TensorId GraphBuilder::clamp_bf16(TensorId x, float lo, float hi, TensorId out) {
+    ensure_not_compiled("clamp_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -1046,6 +1139,7 @@ TensorId GraphBuilder::clamp_bf16(TensorId x, float lo, float hi, TensorId out) 
 }
 
 TensorId GraphBuilder::scale_bf16(TensorId x, float alpha, float beta, TensorId out) {
+    ensure_not_compiled("scale_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -1075,6 +1169,7 @@ AUREX_GB_UNARY(abs_f32, AbsF32, DType::F32)
 AUREX_GB_UNARY(neg_f32, NegF32, DType::F32)
 
 TensorId GraphBuilder::clamp_f32(TensorId x, float lo, float hi, TensorId out) {
+    ensure_not_compiled("clamp_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -1098,6 +1193,7 @@ AUREX_GB_BINARY(min_f32, MinF32, DType::F32)
 // --- Normalization / Reduction / Tensor Glue Ops ---
 TensorId GraphBuilder::layernorm_bf16(TensorId x, TensorId weight, TensorId bias,
                                       float eps, TensorId out) {
+    ensure_not_compiled("layernorm_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -1113,6 +1209,7 @@ TensorId GraphBuilder::layernorm_bf16(TensorId x, TensorId weight, TensorId bias
 
 TensorId GraphBuilder::layernorm_f32(TensorId x, TensorId weight, TensorId bias,
                                      float eps, TensorId out) {
+    ensure_not_compiled("layernorm_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -1128,6 +1225,7 @@ TensorId GraphBuilder::layernorm_f32(TensorId x, TensorId weight, TensorId bias,
 
 TensorId GraphBuilder::groupnorm_bf16(TensorId x, int num_groups, TensorId weight,
                                       TensorId bias, float eps, TensorId out) {
+    ensure_not_compiled("groupnorm_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -1144,6 +1242,7 @@ TensorId GraphBuilder::groupnorm_bf16(TensorId x, int num_groups, TensorId weigh
 
 TensorId GraphBuilder::groupnorm_f32(TensorId x, int num_groups, TensorId weight,
                                      TensorId bias, float eps, TensorId out) {
+    ensure_not_compiled("groupnorm_f32");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F32);
     OpNode node;
@@ -1159,6 +1258,7 @@ TensorId GraphBuilder::groupnorm_f32(TensorId x, int num_groups, TensorId weight
 }
 
 TensorId GraphBuilder::softmax_bf16(TensorId x, TensorId out) {
+    ensure_not_compiled("softmax_bf16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::BF16);
     OpNode node;
@@ -1171,7 +1271,7 @@ TensorId GraphBuilder::softmax_bf16(TensorId x, TensorId out) {
 
 static TensorView make_reduced_view_desc(const TensorView& vi, int axis, bool keepdim, DType dt) {
     const int nd = vi.ndim;
-    int ax = (axis < 0) ? (nd + axis) : axis;
+    const int ax = normalize_axis_checked(nd, axis, "GraphBuilder::reduce");
     TensorView out = vi;
     out.data = nullptr;
     out.dtype = dt;
@@ -1195,7 +1295,8 @@ static TensorView make_reduced_view_desc(const TensorView& vi, int axis, bool ke
 
 TensorId GraphBuilder::reduce_bf16(TensorId in, int axis, ReduceOp op, bool keepdim, TensorId out) {
     ensure_not_compiled("reduce_bf16");
-    const auto& vi = tensors_.at(in.id).view;
+    const auto& vi = checked_tensor_view(tensors_, in, "GraphBuilder::reduce_bf16");
+    (void)normalize_axis_checked(vi.ndim, axis, "GraphBuilder::reduce_bf16");
     if (!out.valid()) {
         TensorDesc desc;
         desc.view = make_reduced_view_desc(vi, axis, keepdim, DType::BF16);
@@ -1215,7 +1316,8 @@ TensorId GraphBuilder::reduce_bf16(TensorId in, int axis, ReduceOp op, bool keep
 
 TensorId GraphBuilder::reduce_f32(TensorId in, int axis, ReduceOp op, bool keepdim, TensorId out) {
     ensure_not_compiled("reduce_f32");
-    const auto& vi = tensors_.at(in.id).view;
+    const auto& vi = checked_tensor_view(tensors_, in, "GraphBuilder::reduce_f32");
+    (void)normalize_axis_checked(vi.ndim, axis, "GraphBuilder::reduce_f32");
     if (!out.valid()) {
         TensorDesc desc;
         desc.view = make_reduced_view_desc(vi, axis, keepdim, DType::F32);
@@ -1234,7 +1336,11 @@ TensorId GraphBuilder::reduce_f32(TensorId in, int axis, ReduceOp op, bool keepd
 }
 
 TensorId GraphBuilder::transpose_2d(TensorId in, TensorId out) {
-    const auto& vi = tensors_.at(in.id).view;
+    ensure_not_compiled("transpose_2d");
+    const auto& vi = checked_tensor_view(tensors_, in, "GraphBuilder::transpose_2d");
+    if (vi.ndim != 2) {
+        throw AurexException("GraphBuilder::transpose_2d requires a 2D input tensor");
+    }
     out = ensure_out_2d(out, vi.shape[1], vi.shape[0], vi.dtype);
     OpNode node;
     node.kind = OpKind::Transpose2D;
@@ -1245,7 +1351,25 @@ TensorId GraphBuilder::transpose_2d(TensorId in, TensorId out) {
 }
 
 TensorId GraphBuilder::permute(TensorId in, const std::vector<int>& perm, TensorId out) {
-    const auto& vi = tensors_.at(in.id).view;
+    ensure_not_compiled("permute");
+    const auto& vi = checked_tensor_view(tensors_, in, "GraphBuilder::permute");
+    if (vi.ndim < 1 || vi.ndim > 4) {
+        throw AurexException("GraphBuilder::permute: input tensor ndim must be in [1, 4]");
+    }
+    if (perm.size() != static_cast<size_t>(vi.ndim)) {
+        throw AurexException("GraphBuilder::permute: permutation length must match input ndim");
+    }
+    bool seen[4] = {false, false, false, false};
+    for (int i = 0; i < vi.ndim; ++i) {
+        const int axis = perm[static_cast<size_t>(i)];
+        if (axis < 0 || axis >= vi.ndim) {
+            throw AurexException("GraphBuilder::permute: permutation axis out of bounds");
+        }
+        if (seen[axis]) {
+            throw AurexException("GraphBuilder::permute: duplicate axis in permutation");
+        }
+        seen[axis] = true;
+    }
     if (!out.valid()) {
         TensorView pv = vi;
         pv.data = nullptr;
@@ -1269,6 +1393,7 @@ TensorId GraphBuilder::permute(TensorId in, const std::vector<int>& perm, Tensor
 }
 
 TensorId GraphBuilder::cast_tensor(TensorId in, DType target_dtype, TensorId out) {
+    ensure_not_compiled("cast_tensor");
     const auto& vi = tensors_.at(in.id).view;
     out = ensure_out_like(out, vi, target_dtype);
     OpNode node;
@@ -1280,20 +1405,36 @@ TensorId GraphBuilder::cast_tensor(TensorId in, DType target_dtype, TensorId out
 }
 
 TensorId GraphBuilder::concat(const std::vector<TensorId>& inputs, int axis, TensorId out) {
+    ensure_not_compiled("concat");
     if (inputs.empty()) {
         throw AurexException("GraphBuilder::concat requires at least 1 input");
     }
-    const auto& v0 = tensors_.at(inputs[0].id).view;
-    const int ax = (axis < 0) ? (v0.ndim + axis) : axis;
+    const auto& v0 = checked_tensor_view(tensors_, inputs[0], "GraphBuilder::concat");
+    const int ax = normalize_axis_checked(v0.ndim, axis, "GraphBuilder::concat");
+    int64_t sum_ax = 0;
+    for (TensorId tid : inputs) {
+        const auto& vt = checked_tensor_view(tensors_, tid, "GraphBuilder::concat");
+        if (vt.ndim != v0.ndim || vt.dtype != v0.dtype) {
+            throw AurexException("GraphBuilder::concat: input rank or dtype mismatch");
+        }
+        for (int d = 0; d < v0.ndim; ++d) {
+            if (d != ax && vt.shape[d] != v0.shape[d]) {
+                throw AurexException("GraphBuilder::concat: non-concat dimension mismatch");
+            }
+        }
+        if (vt.shape[ax] <= 0 || sum_ax > INT64_MAX - vt.shape[ax]) {
+            throw AurexException("GraphBuilder::concat: invalid or overflowing concat dimension");
+        }
+        sum_ax += vt.shape[ax];
+    }
     if (!out.valid()) {
         TensorView cv = v0;
         cv.data = nullptr;
         cv.layout = BLayout::RowMajor;
-        int64_t sum_ax = 0;
-        for (TensorId tid : inputs) {
-            sum_ax += tensors_.at(tid.id).view.shape[ax];
-        }
         cv.shape[ax] = sum_ax;
+        if (cv.nbytes() == 0) {
+            throw AurexException("GraphBuilder::concat: output size overflow");
+        }
         TensorDesc desc;
         desc.view = cv;
         desc.is_external = false;
@@ -1312,8 +1453,10 @@ TensorId GraphBuilder::concat(const std::vector<TensorId>& inputs, int axis, Ten
 // --- Vision / Audio Convolution, Pooling & Resampling Ops ---
 TensorId GraphBuilder::conv2d_bf16(TensorId input, TensorId weight, TensorId bias,
                                    const Conv2dParams& params, TensorId out) {
-    const auto& vi = tensors_.at(input.id).view;
-    const auto& vw = tensors_.at(weight.id).view;
+    ensure_not_compiled("conv2d_bf16");
+    const auto& vi = checked_tensor_view(tensors_, input, "GraphBuilder::conv2d_bf16");
+    const auto& vw = checked_tensor_view(tensors_, weight, "GraphBuilder::conv2d_bf16");
+    if (vi.ndim != 4 || vw.ndim != 4) throw AurexException("GraphBuilder::conv2d_bf16 requires 4D input and weight");
     if (!out.valid()) {
         const int oh = conv_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
                                     params.stride_h, params.pad_h, params.pad_h, params.dilation_h);
@@ -1336,8 +1479,10 @@ TensorId GraphBuilder::conv2d_bf16(TensorId input, TensorId weight, TensorId bia
 
 TensorId GraphBuilder::conv2d_f32(TensorId input, TensorId weight, TensorId bias,
                                   const Conv2dParams& params, TensorId out) {
-    const auto& vi = tensors_.at(input.id).view;
-    const auto& vw = tensors_.at(weight.id).view;
+    ensure_not_compiled("conv2d_f32");
+    const auto& vi = checked_tensor_view(tensors_, input, "GraphBuilder::conv2d_f32");
+    const auto& vw = checked_tensor_view(tensors_, weight, "GraphBuilder::conv2d_f32");
+    if (vi.ndim != 4 || vw.ndim != 4) throw AurexException("GraphBuilder::conv2d_f32 requires 4D input and weight");
     if (!out.valid()) {
         const int oh = conv_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
                                     params.stride_h, params.pad_h, params.pad_h, params.dilation_h);
@@ -1360,8 +1505,10 @@ TensorId GraphBuilder::conv2d_f32(TensorId input, TensorId weight, TensorId bias
 
 TensorId GraphBuilder::conv1d_bf16(TensorId input, TensorId weight, TensorId bias,
                                    const Conv1dParams& params, TensorId out) {
-    const auto& vi = tensors_.at(input.id).view;
-    const auto& vw = tensors_.at(weight.id).view;
+    ensure_not_compiled("conv1d_bf16");
+    const auto& vi = checked_tensor_view(tensors_, input, "GraphBuilder::conv1d_bf16");
+    const auto& vw = checked_tensor_view(tensors_, weight, "GraphBuilder::conv1d_bf16");
+    if (vi.ndim != 3 || vw.ndim != 3) throw AurexException("GraphBuilder::conv1d_bf16 requires 3D input and weight");
     if (!out.valid()) {
         const int ol = conv_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
                                     params.stride, params.pad_left, params.pad_right, params.dilation);
@@ -1381,8 +1528,10 @@ TensorId GraphBuilder::conv1d_bf16(TensorId input, TensorId weight, TensorId bia
 
 TensorId GraphBuilder::conv1d_f32(TensorId input, TensorId weight, TensorId bias,
                                   const Conv1dParams& params, TensorId out) {
-    const auto& vi = tensors_.at(input.id).view;
-    const auto& vw = tensors_.at(weight.id).view;
+    ensure_not_compiled("conv1d_f32");
+    const auto& vi = checked_tensor_view(tensors_, input, "GraphBuilder::conv1d_f32");
+    const auto& vw = checked_tensor_view(tensors_, weight, "GraphBuilder::conv1d_f32");
+    if (vi.ndim != 3 || vw.ndim != 3) throw AurexException("GraphBuilder::conv1d_f32 requires 3D input and weight");
     if (!out.valid()) {
         const int ol = conv_out_dim(static_cast<int>(vi.shape[2]), static_cast<int>(vw.shape[2]),
                                     params.stride, params.pad_left, params.pad_right, params.dilation);
@@ -1402,6 +1551,7 @@ TensorId GraphBuilder::conv1d_f32(TensorId input, TensorId weight, TensorId bias
 
 TensorId GraphBuilder::conv_transpose1d_bf16(TensorId input, TensorId weight, TensorId bias,
                                              const ConvTranspose1dParams& params, TensorId out) {
+    ensure_not_compiled("conv_transpose1d_bf16");
     const auto& vi = tensors_.at(input.id).view;
     const auto& vw = tensors_.at(weight.id).view;
     if (!out.valid()) {
@@ -1423,6 +1573,7 @@ TensorId GraphBuilder::conv_transpose1d_bf16(TensorId input, TensorId weight, Te
 
 TensorId GraphBuilder::conv_transpose1d_f32(TensorId input, TensorId weight, TensorId bias,
                                             const ConvTranspose1dParams& params, TensorId out) {
+    ensure_not_compiled("conv_transpose1d_f32");
     const auto& vi = tensors_.at(input.id).view;
     const auto& vw = tensors_.at(weight.id).view;
     if (!out.valid()) {
@@ -1444,6 +1595,7 @@ TensorId GraphBuilder::conv_transpose1d_f32(TensorId input, TensorId weight, Ten
 
 TensorId GraphBuilder::conv_transpose2d_bf16(TensorId input, TensorId weight, TensorId bias,
                                              const ConvTranspose2dParams& params, TensorId out) {
+    ensure_not_compiled("conv_transpose2d_bf16");
     const auto& vi = tensors_.at(input.id).view;
     const auto& vw = tensors_.at(weight.id).view;
     if (!out.valid()) {
@@ -1469,6 +1621,7 @@ TensorId GraphBuilder::conv_transpose2d_bf16(TensorId input, TensorId weight, Te
 
 TensorId GraphBuilder::conv_transpose2d_f32(TensorId input, TensorId weight, TensorId bias,
                                             const ConvTranspose2dParams& params, TensorId out) {
+    ensure_not_compiled("conv_transpose2d_f32");
     const auto& vi = tensors_.at(input.id).view;
     const auto& vw = tensors_.at(weight.id).view;
     if (!out.valid()) {
@@ -1493,7 +1646,9 @@ TensorId GraphBuilder::conv_transpose2d_f32(TensorId input, TensorId weight, Ten
 }
 
 TensorId GraphBuilder::pool2d_bf16(TensorId input, const Pool2dParams& params, TensorId out) {
-    const auto& vi = tensors_.at(input.id).view;
+    ensure_not_compiled("pool2d_bf16");
+    const auto& vi = checked_tensor_view(tensors_, input, "GraphBuilder::pool2d_bf16");
+    if (vi.ndim != 4) throw AurexException("GraphBuilder::pool2d_bf16 requires 4D input");
     if (!out.valid()) {
         const int oh = pool_out_dim(static_cast<int>(vi.shape[2]), params.kh, params.stride_h, params.pad_h);
         const int ow = pool_out_dim(static_cast<int>(vi.shape[3]), params.kw, params.stride_w, params.pad_w);
@@ -1510,7 +1665,9 @@ TensorId GraphBuilder::pool2d_bf16(TensorId input, const Pool2dParams& params, T
 }
 
 TensorId GraphBuilder::pool2d_f32(TensorId input, const Pool2dParams& params, TensorId out) {
-    const auto& vi = tensors_.at(input.id).view;
+    ensure_not_compiled("pool2d_f32");
+    const auto& vi = checked_tensor_view(tensors_, input, "GraphBuilder::pool2d_f32");
+    if (vi.ndim != 4) throw AurexException("GraphBuilder::pool2d_f32 requires 4D input");
     if (!out.valid()) {
         const int oh = pool_out_dim(static_cast<int>(vi.shape[2]), params.kh, params.stride_h, params.pad_h);
         const int ow = pool_out_dim(static_cast<int>(vi.shape[3]), params.kw, params.stride_w, params.pad_w);
@@ -1528,7 +1685,9 @@ TensorId GraphBuilder::pool2d_f32(TensorId input, const Pool2dParams& params, Te
 
 TensorId GraphBuilder::resample2d_bf16(TensorId input, int out_h, int out_w,
                                        ResampleMode mode, bool align_corners, TensorId out) {
-    const auto& vi = tensors_.at(input.id).view;
+    ensure_not_compiled("resample2d_bf16");
+    const auto& vi = checked_tensor_view(tensors_, input, "GraphBuilder::resample2d_bf16");
+    if (vi.ndim != 4 || out_h <= 0 || out_w <= 0) throw AurexException("GraphBuilder::resample2d_bf16 requires 4D input and positive out_h/out_w");
     out = ensure_out_4d(out, vi.shape[0], vi.shape[1], out_h, out_w, DType::BF16);
     OpNode node;
     node.kind = OpKind::Resample2dBF16;
@@ -1542,7 +1701,9 @@ TensorId GraphBuilder::resample2d_bf16(TensorId input, int out_h, int out_w,
 
 TensorId GraphBuilder::resample2d_f32(TensorId input, int out_h, int out_w,
                                       ResampleMode mode, bool align_corners, TensorId out) {
-    const auto& vi = tensors_.at(input.id).view;
+    ensure_not_compiled("resample2d_f32");
+    const auto& vi = checked_tensor_view(tensors_, input, "GraphBuilder::resample2d_f32");
+    if (vi.ndim != 4 || out_h <= 0 || out_w <= 0) throw AurexException("GraphBuilder::resample2d_f32 requires 4D input and positive out_h/out_w");
     out = ensure_out_4d(out, vi.shape[0], vi.shape[1], out_h, out_w, DType::F32);
     OpNode node;
     node.kind = OpKind::Resample2dF32;
@@ -1558,6 +1719,7 @@ TensorId GraphBuilder::resample2d_f32(TensorId input, int out_h, int out_w,
 TensorId GraphBuilder::gemm_f16(TensorId a, TensorId b, TensorId out,
                                 EpilogueKind epi, TensorId bias, TensorId residual,
                                 DType out_dtype) {
+    ensure_not_compiled("gemm_f16");
     const auto& va = tensors_.at(a.id).view;
     const auto& vb = tensors_.at(b.id).view;
     const int64_t out_n = (vb.layout == BLayout::ColMajorNT) ? vb.shape[0] : vb.shape[1];
@@ -1575,6 +1737,7 @@ TensorId GraphBuilder::gemm_f16(TensorId a, TensorId b, TensorId out,
 }
 
 TensorId GraphBuilder::gemv_f16(TensorId w_nk, TensorId x, TensorId out) {
+    ensure_not_compiled("gemv_f16");
     const auto& vw = tensors_.at(w_nk.id).view;
     const auto& vx = tensors_.at(x.id).view;
     out = (vx.ndim == 1) ? ensure_out_1d(out, vw.shape[0], DType::F16)
@@ -1589,6 +1752,7 @@ TensorId GraphBuilder::gemv_f16(TensorId w_nk, TensorId x, TensorId out) {
 }
 
 TensorId GraphBuilder::rmsnorm_f16(TensorId x, TensorId weight, float eps, TensorId out) {
+    ensure_not_compiled("rmsnorm_f16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
@@ -1603,6 +1767,7 @@ TensorId GraphBuilder::rmsnorm_f16(TensorId x, TensorId weight, float eps, Tenso
 
 TensorId GraphBuilder::layernorm_f16(TensorId x, TensorId weight, TensorId bias,
                                      float eps, TensorId out) {
+    ensure_not_compiled("layernorm_f16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
@@ -1617,6 +1782,7 @@ TensorId GraphBuilder::layernorm_f16(TensorId x, TensorId weight, TensorId bias,
 }
 
 TensorId GraphBuilder::softmax_f16(TensorId x, TensorId out) {
+    ensure_not_compiled("softmax_f16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
@@ -1647,6 +1813,7 @@ void GraphBuilder::rope_f16(TensorId q, TensorId k, int num_heads_q, int num_hea
 TensorId GraphBuilder::sdpa_decode_f16(TensorId q, TensorId k_cache, TensorId v_cache,
                                        int num_heads, int num_kv_heads, int seq_len,
                                        int max_seq_len, float scale, TensorId out) {
+    ensure_not_compiled("sdpa_decode_f16");
     const auto& vq = tensors_.at(q.id).view;
     out = ensure_out_like(out, vq, DType::F16);
     OpNode node;
@@ -1665,6 +1832,7 @@ TensorId GraphBuilder::sdpa_decode_f16(TensorId q, TensorId k_cache, TensorId v_
 }
 
 TensorId GraphBuilder::residual_add_f16(TensorId x, TensorId residual, TensorId out) {
+    ensure_not_compiled("residual_add_f16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
@@ -1677,6 +1845,7 @@ TensorId GraphBuilder::residual_add_f16(TensorId x, TensorId residual, TensorId 
 }
 
 TensorId GraphBuilder::mul_f16(TensorId a, TensorId b, TensorId out) {
+    ensure_not_compiled("mul_f16");
     const auto& va = tensors_.at(a.id).view;
     out = ensure_out_like(out, va, DType::F16);
     OpNode node;
@@ -1689,6 +1858,7 @@ TensorId GraphBuilder::mul_f16(TensorId a, TensorId b, TensorId out) {
 }
 
 TensorId GraphBuilder::bias_add_f16(TensorId x, TensorId bias, TensorId out) {
+    ensure_not_compiled("bias_add_f16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
@@ -1701,6 +1871,7 @@ TensorId GraphBuilder::bias_add_f16(TensorId x, TensorId bias, TensorId out) {
 }
 
 TensorId GraphBuilder::silu_f16(TensorId x, TensorId out) {
+    ensure_not_compiled("silu_f16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
@@ -1712,6 +1883,7 @@ TensorId GraphBuilder::silu_f16(TensorId x, TensorId out) {
 }
 
 TensorId GraphBuilder::gelu_f16(TensorId x, TensorId out) {
+    ensure_not_compiled("gelu_f16");
     const auto& vx = tensors_.at(x.id).view;
     out = ensure_out_like(out, vx, DType::F16);
     OpNode node;
@@ -1726,6 +1898,7 @@ TensorId GraphBuilder::gelu_f16(TensorId x, TensorId out) {
 TensorId GraphBuilder::grouped_gemm_bf16(TensorId a, TensorId w, TensorId offsets,
                                            TensorId out, bool trans_b, TensorId bias,
                                            DType out_dtype) {
+    ensure_not_compiled("grouped_gemm_bf16");
     const auto& va = tensors_.at(a.id).view;
     const auto& vw = tensors_.at(w.id).view;
     const int64_t out_n = trans_b ? vw.shape[1] : vw.shape[2];
@@ -1745,6 +1918,7 @@ TensorId GraphBuilder::grouped_gemm_bf16(TensorId a, TensorId w, TensorId offset
 TensorId GraphBuilder::gemv_w8a16_bf16(TensorId w_q, TensorId scales, TensorId x,
                                          int group_size, TensorId zero_points,
                                          TensorId bias, TensorId out, DType out_dtype) {
+    ensure_not_compiled("gemv_w8a16_bf16");
     const auto& vw = tensors_.at(w_q.id).view;
     const auto& vx = tensors_.at(x.id).view;
     out = (vx.ndim == 1) ? ensure_out_1d(out, vw.shape[0], out_dtype)
@@ -1765,6 +1939,7 @@ TensorId GraphBuilder::gemv_w8a16_bf16(TensorId w_q, TensorId scales, TensorId x
 TensorId GraphBuilder::gemm_w8a16_bf16(TensorId a, TensorId w_q, TensorId scales,
                                          int group_size, TensorId zero_points,
                                          TensorId bias, TensorId out, DType out_dtype) {
+    ensure_not_compiled("gemm_w8a16_bf16");
     const auto& va = tensors_.at(a.id).view;
     const auto& vw = tensors_.at(w_q.id).view;
     out = ensure_out_2d(out, va.shape[0], vw.shape[0], out_dtype);
@@ -1783,6 +1958,7 @@ TensorId GraphBuilder::gemm_w8a16_bf16(TensorId a, TensorId w_q, TensorId scales
 
 TensorId GraphBuilder::gemm_w8a8_bf16(TensorId a_q, TensorId a_scales, TensorId w_q, TensorId w_scales,
                                         TensorId bias, TensorId out, DType out_dtype) {
+    ensure_not_compiled("gemm_w8a8_bf16");
     const auto& va = tensors_.at(a_q.id).view;
     const auto& vw = tensors_.at(w_q.id).view;
     out = ensure_out_2d(out, va.shape[0], vw.shape[0], out_dtype);

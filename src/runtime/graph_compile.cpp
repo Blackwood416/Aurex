@@ -19,7 +19,10 @@ double steady_now_us() {
         .count();
 }
 
-size_t align256(size_t n) noexcept {
+size_t align256_checked(size_t n, const char* what) {
+    if (n > SIZE_MAX - 255u) {
+        throw AurexException(std::string(what) + ": align256 size overflow");
+    }
     return (n + 255u) & ~size_t{255u};
 }
 } // namespace
@@ -1034,17 +1037,35 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
     const size_t arena_start_used = arena_.used();
     struct ArenaRollbackGuard {
         DeviceArena& arena;
+        std::vector<TensorDesc>& tensors;
         size_t saved_offset;
+        std::vector<size_t> assigned_tids;
         bool active = true;
         ~ArenaRollbackGuard() {
-            if (active) arena.rewind(saved_offset);
+            if (active) {
+                for (size_t tid : assigned_tids) {
+                    if (tid < tensors.size() && !tensors[tid].is_external) {
+                        tensors[tid].view.data = nullptr;
+                        tensors[tid].first_use = -1;
+                        tensors[tid].last_use = -1;
+                    }
+                }
+                arena.rewind(saved_offset);
+            }
         }
-    } arena_guard{arena_, arena_start_used, true};
+    } arena_guard{arena_, tensors_, arena_start_used, {}, true};
 
     for (size_t tid = 0; tid < tensors_.size(); ++tid) {
         auto& td = tensors_[tid];
         if (td.is_external || td.eliminated || td.first_use < 0) continue;
-        const size_t need = align256(td.view.nbytes());
+        const size_t raw_bytes = td.view.nbytes();
+        if (raw_bytes == 0) {
+            throw AurexException("GraphBuilder::compile: virtual tensor has zero or overflowing byte size");
+        }
+        const size_t need = align256_checked(raw_bytes, "GraphBuilder::compile(tensor)");
+        if (need > SIZE_MAX - stats.arena_bytes_unshared) {
+            throw AurexException("GraphBuilder::compile: total virtual tensor bytes overflow");
+        }
         stats.arena_bytes_unshared += need;
 
         int best_slot = -1;
@@ -1060,10 +1081,12 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
         }
         if (best_slot >= 0) {
             td.view.data = slots[best_slot].ptr;
+            arena_guard.assigned_tids.push_back(tid);
             slots[best_slot].free_after_step = td.last_use;
         } else {
             void* ptr = arena_.allocate(need, 256);
             td.view.data = ptr;
+            arena_guard.assigned_tids.push_back(tid);
             slots.push_back(ArenaSlot{ptr, need, td.last_use});
         }
     }
@@ -1080,7 +1103,7 @@ ExecutableGraph GraphBuilder::compile(bool enable_fusion, bool enable_tier3_jit,
     }
     void* reduce_scratch_ptr = nullptr;
     if (max_reduce_scratch > 0) {
-        reduce_scratch_ptr = arena_.allocate(align256(max_reduce_scratch), 256);
+        reduce_scratch_ptr = arena_.allocate(align256_checked(max_reduce_scratch, "GraphBuilder::compile(reduce_scratch)"), 256);
     }
     stats.arena_bytes_used = arena_.used() - arena_start_used;
 
