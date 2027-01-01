@@ -1,6 +1,7 @@
 #include "aurex/ops.hpp"
 #include "aurex/ops_gemm_ext.hpp"
 #include "internal/kernel_registry.hpp"
+#include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -542,13 +543,9 @@ SYCL_ESIMD_FUNCTION inline void bf16_slm_fence_group() {
                  esimd::fence_scope::group>();
 }
 
-SYCL_ESIMD_FUNCTION inline void bf16_sbar_signal() {
-    exp_esimd::split_barrier<exp_esimd::split_barrier_action::signal>();
-}
+SYCL_ESIMD_FUNCTION inline void bf16_sbar_signal() { aurex::internal::esimd_split_barrier_signal(); }
 
-SYCL_ESIMD_FUNCTION inline void bf16_sbar_wait() {
-    exp_esimd::split_barrier<exp_esimd::split_barrier_action::wait>();
-}
+SYCL_ESIMD_FUNCTION inline void bf16_sbar_wait() { aurex::internal::esimd_split_barrier_wait(); }
 
 // Engine SwiGLU-128x128-WG64-DB48K: M%128==0, N%128==0, K%32==0 (e.g. 128x9216x2560 Q35-4B)
 // Only 4 global loads/thread (2x64B A + 2x128B W), 1 barrier/K=32, 48 KB double-buffered!

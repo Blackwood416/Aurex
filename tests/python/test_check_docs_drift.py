@@ -43,7 +43,7 @@ class TestCheckDocsDrift(unittest.TestCase):
         self.assertEqual(rc, 0, msg=stderr_buf.getvalue())
         self.assertIn("PASSED", stdout_buf.getvalue())
         self.assertIn("17 sibling headers", stdout_buf.getvalue())
-        self.assertIn("19 kernels", stdout_buf.getvalue())
+        self.assertIn("25 kernels", stdout_buf.getvalue())
         self.assertIn("10 unit tests", stdout_buf.getvalue())
 
     def test_detects_missing_umbrella_include(self):

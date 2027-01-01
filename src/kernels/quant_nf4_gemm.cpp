@@ -1,5 +1,7 @@
 #include "aurex/ops.hpp"
 #include "internal/kernel_registry.hpp"
+#include "internal/esimd_quant_nf4.hpp"
+#include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -25,43 +27,11 @@ SYCL_ESIMD_FUNCTION inline void slm_fence_group() {
                  esimd::fence_scope::group>();
 }
 
-SYCL_ESIMD_FUNCTION inline void sbar_signal() {
-    exp_esimd::split_barrier<exp_esimd::split_barrier_action::signal>();
-}
+SYCL_ESIMD_FUNCTION inline void sbar_signal() { aurex::internal::esimd_split_barrier_signal(); }
 
-SYCL_ESIMD_FUNCTION inline void sbar_wait() {
-    exp_esimd::split_barrier<exp_esimd::split_barrier_action::wait>();
-}
+SYCL_ESIMD_FUNCTION inline void sbar_wait() { aurex::internal::esimd_split_barrier_wait(); }
 
-SYCL_ESIMD_FUNCTION inline esimd_simd<fp16, 32> decode_std_nf4_h32(esimd_simd<uint8_t, 32> nib) {
-    auto m0 = (nib & uint8_t(1)) != uint8_t(0);
-    auto m1 = (nib & uint8_t(2)) != uint8_t(0);
-    auto m2 = (nib & uint8_t(4)) != uint8_t(0);
-    auto m3 = (nib & uint8_t(8)) != uint8_t(0);
-    esimd_simd<fp16, 32> t0 = esimd::merge(
-        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[1])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[0])),  m0);
-    esimd_simd<fp16, 32> t1 = esimd::merge(
-        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[3])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[2])),  m0);
-    esimd_simd<fp16, 32> t2 = esimd::merge(
-        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[5])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[4])),  m0);
-    esimd_simd<fp16, 32> t3 = esimd::merge(
-        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[7])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[6])),  m0);
-    esimd_simd<fp16, 32> t4 = esimd::merge(
-        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[9])),  esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[8])),  m0);
-    esimd_simd<fp16, 32> t5 = esimd::merge(
-        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[11])), esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[10])), m0);
-    esimd_simd<fp16, 32> t6 = esimd::merge(
-        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[13])), esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[12])), m0);
-    esimd_simd<fp16, 32> t7 = esimd::merge(
-        esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[15])), esimd_simd<fp16, 32>(fp16(kDefaultNf4QuantMap[14])), m0);
-    esimd_simd<fp16, 32> u0 = esimd::merge(t1, t0, m1);
-    esimd_simd<fp16, 32> u1 = esimd::merge(t3, t2, m1);
-    esimd_simd<fp16, 32> u2 = esimd::merge(t5, t4, m1);
-    esimd_simd<fp16, 32> u3 = esimd::merge(t7, t6, m1);
-    esimd_simd<fp16, 32> v0 = esimd::merge(u1, u0, m2);
-    esimd_simd<fp16, 32> v1 = esimd::merge(u3, u2, m2);
-    return esimd::merge(v1, v0, m3);
-}
+using aurex::internal::decode_std_nf4_h32;
 
 template <bool ScaleBf16>
 SYCL_ESIMD_FUNCTION inline float load_scale_scalar(const void* base, size_t idx) {

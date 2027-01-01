@@ -93,16 +93,22 @@ add_library(aurex STATIC
     src/kernels/domain1_bf16_ops.cpp
     src/kernels/eltwise_ext_ops.cpp
     src/kernels/norm_tensor_ops.cpp
+    src/kernels/norm_unit_offset_ops.cpp
     src/kernels/conv_pool_ops.cpp
+    src/kernels/pool_resample_ops.cpp
     src/kernels/ops_fp16.cpp
+    src/kernels/ops_fp16_gemm.cpp
     src/kernels/moe_quant_ops.cpp
+    src/kernels/qsa_gdn_xmx_ops.cpp
     src/kernels/sdpa_bf16.cpp
     src/kernels/quant_int4_nf4.cpp
     src/kernels/quant_nf4_gemm.cpp
     src/kernels/quant_mlx_affine.cpp
+    src/kernels/quant_mlx_hc_moe.cpp
     src/kernels/quant_mxfp4.cpp
     src/kernels/hybrid_decode_ops.cpp
     src/kernels/hc_moe_decode_ops.cpp
+    src/kernels/qsa_indexer_ops.cpp
     src/kernels/llm_ext_ops.cpp
 )
 add_library(Aurex::aurex ALIAS aurex)

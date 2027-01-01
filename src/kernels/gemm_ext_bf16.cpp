@@ -1,6 +1,9 @@
 #include "aurex/ops_gemm_ext.hpp"
 #include "aurex/ops.hpp"
 #include "internal/kernel_registry.hpp"
+#include "internal/l0_dispatch.hpp"
+#include "internal/esimd_tile_ops.hpp"
+#include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -65,13 +68,9 @@ SYCL_ESIMD_FUNCTION inline void ext_slm_fence_group() {
                  esimd::fence_scope::group>();
 }
 
-SYCL_ESIMD_FUNCTION inline void ext_sbar_signal() {
-    exp_esimd::split_barrier<exp_esimd::split_barrier_action::signal>();
-}
+SYCL_ESIMD_FUNCTION inline void ext_sbar_signal() { aurex::internal::esimd_split_barrier_signal(); }
 
-SYCL_ESIMD_FUNCTION inline void ext_sbar_wait() {
-    exp_esimd::split_barrier<exp_esimd::split_barrier_action::wait>();
-}
+SYCL_ESIMD_FUNCTION inline void ext_sbar_wait() { aurex::internal::esimd_split_barrier_wait(); }
 
 inline int choose_swizzle_ext_128x256(int grid_m, int grid_n, int K = 0) noexcept {
     if (grid_m * grid_n <= 64 || grid_n < 8) return 1;
@@ -200,58 +199,9 @@ SYCL_ESIMD_FUNCTION inline void ext_epilogue_store16(
 // In-Register 8x8 & 8x4 uint32_t Transpose into SLM VNNI Layout (for B_nk[N, K])
 // =========================================================================
 // Uses only native stride-1 / stride-2 register moves (zero send.dc0, zero scratch, 2x128B SLM stores).
-SYCL_ESIMD_FUNCTION inline void transpose_8x4_u32_to_slm(
-    int slm_off,
-    const esimd_simd<uint32_t, 4>& r0, const esimd_simd<uint32_t, 4>& r1,
-    const esimd_simd<uint32_t, 4>& r2, const esimd_simd<uint32_t, 4>& r3,
-    const esimd_simd<uint32_t, 4>& r4, const esimd_simd<uint32_t, 4>& r5,
-    const esimd_simd<uint32_t, 4>& r6, const esimd_simd<uint32_t, 4>& r7) {
-    esimd_simd<uint32_t, 8> t0, t1, t2, t3;
-    t0.select<4, 2>(0) = r0; t0.select<4, 2>(1) = r1;
-    t1.select<4, 2>(0) = r2; t1.select<4, 2>(1) = r3;
-    t2.select<4, 2>(0) = r4; t2.select<4, 2>(1) = r5;
-    t3.select<4, 2>(0) = r6; t3.select<4, 2>(1) = r7;
+using aurex::internal::transpose_8x4_u32_to_slm;
 
-    auto q0 = t0.bit_cast_view<uint64_t>();
-    auto q1 = t1.bit_cast_view<uint64_t>();
-    auto q2 = t2.bit_cast_view<uint64_t>();
-    auto q3 = t3.bit_cast_view<uint64_t>();
-
-    esimd_simd<uint64_t, 8> u_lo, u_hi;
-    u_lo.select<4, 2>(0) = q0;
-    u_lo.select<4, 2>(1) = q1;
-    u_hi.select<4, 2>(0) = q2;
-    u_hi.select<4, 2>(1) = q3;
-    auto lo32 = u_lo.bit_cast_view<uint32_t>();
-    auto hi32 = u_hi.bit_cast_view<uint32_t>();
-
-    esimd_simd<uint32_t, 32> out;
-    out.select<4, 1>(0)  = lo32.select<4, 1>(0);
-    out.select<4, 1>(4)  = hi32.select<4, 1>(0);
-    out.select<4, 1>(8)  = lo32.select<4, 1>(4);
-    out.select<4, 1>(12) = hi32.select<4, 1>(4);
-    out.select<4, 1>(16) = lo32.select<4, 1>(8);
-    out.select<4, 1>(20) = hi32.select<4, 1>(8);
-    out.select<4, 1>(24) = lo32.select<4, 1>(12);
-    out.select<4, 1>(28) = hi32.select<4, 1>(12);
-    esimd::slm_block_store<uint32_t, 32>(slm_off, out);
-}
-
-SYCL_ESIMD_FUNCTION inline void transpose_8x8_u32_to_slm(
-    int slm_off,
-    esimd_simd<uint32_t, 8> r0, esimd_simd<uint32_t, 8> r1,
-    esimd_simd<uint32_t, 8> r2, esimd_simd<uint32_t, 8> r3,
-    esimd_simd<uint32_t, 8> r4, esimd_simd<uint32_t, 8> r5,
-    esimd_simd<uint32_t, 8> r6, esimd_simd<uint32_t, 8> r7) {
-    transpose_8x4_u32_to_slm(
-        slm_off,
-        r0.select<4, 1>(0).read(), r1.select<4, 1>(0).read(), r2.select<4, 1>(0).read(), r3.select<4, 1>(0).read(),
-        r4.select<4, 1>(0).read(), r5.select<4, 1>(0).read(), r6.select<4, 1>(0).read(), r7.select<4, 1>(0).read());
-    transpose_8x4_u32_to_slm(
-        slm_off + 128,
-        r0.select<4, 1>(4).read(), r1.select<4, 1>(4).read(), r2.select<4, 1>(4).read(), r3.select<4, 1>(4).read(),
-        r4.select<4, 1>(4).read(), r5.select<4, 1>(4).read(), r6.select<4, 1>(4).read(), r7.select<4, 1>(4).read());
-}
+using aurex::internal::transpose_8x8_u32_to_slm;
 
 // =========================================================================
 // Engine 1: NT-128x256-CAB4-48K-WG32 (GRF=256, 4-Buffer BK=16, Dual-Resident!)
@@ -2704,18 +2654,8 @@ inline int select_bmm_mode(int64_t batch, int64_t M, int64_t N, int64_t K) noexc
     return 3;
 }
 
-template <typename... Args>
-inline void set_ze_args(ze_kernel_handle_t zk, const char* tag, const Args&... args) {
-    uint32_t idx = 0;
-    ((ze_check(zeKernelSetArgumentValue(zk, idx++, sizeof(args), &args), tag)), ...);
-}
-
-inline void launch_ze_1d(ze_command_list_handle_t cmd_list, ze_kernel_handle_t zk,
-                         uint32_t wgs, uint32_t wg_size, const char* tag) {
-    ze_check(zeKernelSetGroupSize(zk, wg_size, 1, 1), tag);
-    ze_group_count_t gc{wgs, 1, 1};
-    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &gc, nullptr, 0, nullptr), tag);
-}
+using aurex::internal::set_ze_args;
+using aurex::internal::launch_ze_1d;
 
 // --- 2D GEMM Ext Eager Launcher ---
 template <bool IsNT>

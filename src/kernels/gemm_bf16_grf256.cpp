@@ -1,5 +1,6 @@
 #include "aurex/ops.hpp"
 #include "internal/kernel_registry.hpp"
+#include "internal/esimd_sync.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -35,13 +36,9 @@ SYCL_ESIMD_FUNCTION inline void slm_fence_group() {
                  esimd::fence_scope::group>();
 }
 
-SYCL_ESIMD_FUNCTION inline void sbar_signal() {
-    exp_esimd::split_barrier<exp_esimd::split_barrier_action::signal>();
-}
+SYCL_ESIMD_FUNCTION inline void sbar_signal() { aurex::internal::esimd_split_barrier_signal(); }
 
-SYCL_ESIMD_FUNCTION inline void sbar_wait() {
-    exp_esimd::split_barrier<exp_esimd::split_barrier_action::wait>();
-}
+SYCL_ESIMD_FUNCTION inline void sbar_wait() { aurex::internal::esimd_split_barrier_wait(); }
 
 inline int choose_swizzle_256x128(int grid_m, int grid_n, int K) noexcept {
     if (grid_m * grid_n < 32 || grid_n < 8) return 1;
