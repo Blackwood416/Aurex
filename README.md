@@ -88,6 +88,20 @@ add_subdirectory(path/to/Aurex aurex_build)
 target_link_libraries(your_target PRIVATE Aurex::aurex)
 ```
 
+### Portable CI & Host-Only Verification
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs host-only verification on both `ubuntu-latest` and `windows-latest` without requiring Intel oneAPI, Level Zero, or GPU hardware:
+
+```bash
+# Run host-only Python unit tests (script contracts, docs/header drift, static CMake checks)
+python -m unittest discover -s tests/python -p "test_*.py" -v
+
+# Run CMake script-mode static invariant checks (CMakePresets.json & GPU CTest metadata)
+cmake -P tests/cmake/CheckRepoInvariants.cmake
+```
+
+CI also compile-checks every `.py` file with `py_compile`. You can also invoke `python ops/check_docs_drift.py` directly to validate umbrella header, kernel list, and test-banner alignment.
+
 ### Two-token routed NF4 projections
 
 The Level Zero Nested256 Gate+Up+SwiGLU and Down append functions in
@@ -161,7 +175,18 @@ Reproduce any oneDNN comparison suite (requires `AUREX_BUILD_BENCH=ON` and `AURE
 python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all
 ```
 
-Use `--filter <substring>` (case-sensitive substring match) to run a single case, `--mode a|b|c|all` to select timing modes, and `--mult <n>` to scale sample counts. Note that `bench/viz/extract_data.py` currently reads fixed author log paths for all 7 suites (`202` cases, `--mode all`) and overwrites `aurex_vs_onednn_202cases.json`.
+Use `--filter <substring>` (case-sensitive substring match) to run a single case, `--mode a|b|c|all` to select timing modes, and `--mult <n>` to scale sample counts. To regenerate `bench/viz/aurex_vs_onednn_202cases.json` from all 7 `*_vs_onednn.log` files (`202` cases, `--mode all`) and re-render charts:
+
+```bash
+# Extract audited JSON (requires --log-dir or AUREX_AUDIT_LOG_DIR; optional --out-dir defaults to bench/viz)
+python bench/viz/extract_data.py --log-dir <path/to/logs> [--out-dir <dir>]
+
+# Render bilingual 4K SVG/PNG charts (use --svg-only without a browser, or --browser <path> / AUREX_BROWSER)
+python bench/viz/render_benchmark.py --svg-only
+python bench/viz/render_benchmark.py --browser <path/to/chromium>
+```
+
+`bench/viz/extract_data.py` exits with status `2` if neither `--log-dir` nor `AUREX_AUDIT_LOG_DIR` is provided. The legacy single-locale chart script `bench/viz/render_charts.py` accepts the same `--svg-only`, `--browser <path>`, and `AUREX_BROWSER` options.
 
 ## Aila Integration Status (v0.3 / Direction D — Completed)
 

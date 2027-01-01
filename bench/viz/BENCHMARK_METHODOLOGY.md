@@ -105,3 +105,15 @@ $$\text{ratio} = \frac{t_{\text{oneDNN}}}{t_{\text{Aurex}}}$$
 > 2. 在 **4096³ 大矩阵 GEMM** 上，Aurex 在 NN 与 NT 四个组合的 Mode A/B/C 三口径下全面超越 `1.00×`：BF16 NN 达到 **`94.14 TFLOPS`**（Mode A `1.109×` / Mode B `1.084×` / Mode C `1.072×`），FP16 NN 达到 **`94.39 TFLOPS`**（Mode A `1.119×` / Mode B `1.094×` / Mode C `1.074×`）；并在 **Tier-3 v2 单核图融合及大多数 Domain-I 访存类算子** 上以真实设备侧收益在 Mode A/B/C 三口径下整体保持领先或持平（`bench_eltwise_vs_onednn` 34 项在 Mode A `34W/0L`、Mode B `28W/6T/0L`，Mode C `17W/16T/1L`，仅 `GELU_tanh (f32)` Mode C `0.943×`）。
 
 > **Tier-3 单核融合与全局访存表述说明**：Domain-I 右侧 Tier-3 `.zebin` 融合对比中，消除的是中间张量在**全局内存（Global Memory）层面**的多次读出与写回；在工作集较小时部分中间读写原本可能命中片上 L3/LLC 而非全部穿透至物理 DRAM，因此文中统一表述为 **Eliminated Intermediate Global Memory Traffic（消除中间张量全局访存）**。
+
+---
+
+## 6. 数据提取与图表复现（`bench/viz/` 脚本参数）
+
+- **日志提取（`bench/viz/extract_data.py`）**：
+  - 必须通过 `--log-dir <dir>` 或环境变量 `AUREX_AUDIT_LOG_DIR` 指定包含全部 7 份 `*_vs_onednn.log`（`--mode all`，共 `202` 项）的目录；两者均未设置时脚本以退出码 `2` 报错退出。
+  - 可选 `--out-dir <dir>` 指定输出目录（默认 `bench/viz`，生成 `aurex_vs_onednn_202cases.json`）。
+- **图表渲染（`bench/viz/render_benchmark.py` 与 `bench/viz/render_charts.py`）**：
+  - `bench/viz/render_benchmark.py` 为当前双语 4K 渲染入口（支持 `--lang zh-CN|en-US|all`、`--verify-scales`）；`bench/viz/render_charts.py` 为保留的单语图表脚本。
+  - 两个脚本均支持 `--svg-only`（仅生成并校验 SVG，无需无头浏览器）以及 `--browser <path>` / 环境变量 `AUREX_BROWSER`（显式指定无头 Chromium / Edge / Chrome 可执行路径以输出 4K PNG）。
+

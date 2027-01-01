@@ -25,6 +25,13 @@ For architecture details, operator highlights, and published oneDNN comparisons,
 python ops/check_docs_drift.py
 ```
 
+### Portable CI & Host-Only Verification
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on `ubuntu-latest` and `windows-latest` without GPU or oneAPI dependencies (compile-checking all `.py` files with `py_compile`, running the Python test suite, and running CMake script-mode invariant checks):
+```bash
+python -m unittest discover -s tests/python -p "test_*.py" -v
+cmake -P tests/cmake/CheckRepoInvariants.cmake
+```
+
 > **Do NOT use `.\build.ps1 -RunTests` or `.\build.ps1 -RunBench` in shared, automated, or multi-agent sessions.** Both flags bypass `ops/gpu_lease.py` (`ops/out/gpu_lease.lock`) and its driver health/hang recovery ladder: `-RunTests` invokes `ctest --preset` directly (which only serializes tests within that single `ctest` process via `RESOURCE_LOCK aila_gpu`), and `-RunBench` executes `bench_aurex_mvp.exe` and `bench_aurex_v02.exe` directly via `cmd.exe` without `ctest` or `ops/gpu_lease.py`. Reserve `-RunTests` / `-RunBench` for single-user interactive Windows runs; in agent or parallel sessions, build first and wrap `ctest` or executables with `ops/gpu_lease.py` below.
 
 ### CMake Presets & CTest (`CMakePresets.json`)
@@ -61,6 +68,12 @@ python ops/gpu_lease.py --oneapi -- build\bench_aurex_mvp.exe
 python ops/gpu_lease.py --oneapi -- build\bench_vs_onednn.exe --mode all --filter 4096
 ```
 - `ops/gpu_lease.py` enforces FIFO locking among processes using the same lock file (`ops/out/gpu_lease.lock`), checks driver health, and escalates hang recovery (process-tree kill -> `pnputil` A770 driver restart -> circuit breaker `ops/out/gpu_circuit_breaker.json`).
+- Path overrides (CLI flags take precedence over environment variables):
+  - `--setvars <path>` overrides `AUREX_SETVARS` and `ONEAPI_ROOT` (default: `C:\Program Files (x86)\Intel\oneAPI\setvars.bat`).
+  - `--genrun <path>` overrides `AUREX_GENRUN` (external `genrun.exe` canary runner).
+  - `--canary-bin <path>` overrides `AUREX_CANARY_BIN` (external `genrun` canary binary).
+  - `--canary-exe <path>` overrides `AUREX_CANARY_EXE` (Aurex canary executable; falls back to `build/test_aurex_mvp.exe` or `build-aot/test_aurex_mvp.exe`).
+- Platform behavior: `--help` and `--status` run on non-Windows hosts (e.g., Linux/macOS), while GPU lease acquisition, `--health`, `--recover`, and `--reset` remain Windows-only (`msvcrt`/`pnputil`/`taskkill`).
 - `--filter <substring>` is a case-sensitive substring match; `--mode a|b|c|all` selects timing modes.
 
 ### Unit Test Suites (10 Executables — Must Pass Before Commit)
@@ -122,5 +135,5 @@ Follow these non-negotiable constraints when writing or modifying kernels and ru
 ## 4. Aila Integration & Commit Hygiene
 
 - **Cross-Repo Contract**: Aila links `Aurex::aurex` via `add_subdirectory` (`AILA_AUREX_DIR`, default `../Aurex`) and calls Aurex for BF16/NF4 GEMM/GEMV, SDPA, Norm/RoPE, `hybrid_decode_ops.cpp`, `hc_moe_decode_ops.cpp`, `llm_ext_ops.cpp`, `quant_nf4_gemm.cpp`, and Level Zero Decode Graphs (`ExecutableGraph` + `GraphControl`). Any change to public headers under `include/aurex/`, `GraphControl` layout, `CustomL0Callback`, or `hybrid_decode_ops.cpp` must be verified against Aila's build and tests as well.
-- **No Stale Benchmark Claims**: Never hand-edit summary ratios in `README.md` or `bench/viz/BENCHMARK_METHODOLOGY.md` without matching `bench/viz/aurex_vs_onednn_202cases.json` (and note `bench/viz/extract_data.py` expects all 7 suites with `--mode all`).
+- **No Stale Benchmark Claims**: Never hand-edit summary ratios in `README.md` or `bench/viz/BENCHMARK_METHODOLOGY.md` without matching `bench/viz/aurex_vs_onednn_202cases.json`. `bench/viz/extract_data.py` requires `--log-dir <dir>` or `AUREX_AUDIT_LOG_DIR` (all 7 `*_vs_onednn.log` files, `--mode all`, 202 cases; optional `--out-dir <dir>` defaults to `bench/viz`). Both `bench/viz/render_benchmark.py` and `bench/viz/render_charts.py` support `--svg-only` (skip headless PNG rendering) and `--browser <path>` / `AUREX_BROWSER` (override headless Chromium/Edge/Chrome discovery).
 - **Commit Discipline**: Keep generated build artifacts (`build/`, `ops/out/`) untracked, verify all relevant GPU tests pass after the final edit, and commit verified changes cleanly.
