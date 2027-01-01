@@ -905,11 +905,11 @@ void test_a4_int4_nf4(Context& ctx) {
         ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
         ze_command_list_handle_t cl = nullptr;
         ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create b256");
-        bool ok_dual = append_gemm_int4_dual_16x256_l0(ctx, cl, dWp0, dSc0, dC0, dWp1, dSc1, dC1, dA, gs);
-        bool ok_sk = append_gemm_int4_16x128_splitk_l0(ctx, cl, dWp0, dSc0, dA, dCs, dPart, sk_bytes, gs);
+        bool ok_dual = aurex::detail::append_gemm_int4_dual_16x256_l0(ctx, cl, dWp0, dSc0, dC0, dWp1, dSc1, dC1, dA, gs);
+        bool ok_sk = aurex::detail::append_gemm_int4_16x128_splitk_l0(ctx, cl, dWp0, dSc0, dA, dCs, dPart, sk_bytes, gs);
         ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "b256 barrier");
         constexpr float eps = 1e-5f;
-        bool ok_p3 = append_gemm_int4_16x256_splitk_post_norm_rms_l0(
+        bool ok_p3 = aurex::detail::append_gemm_int4_16x256_splitk_post_norm_rms_l0(
             ctx, cl, dWp0, dSc0, dA, dHid, dPw, dNw, dNrm, eps, eps, dPart, sk_bytes, gs);
         check_true(ok_dual && ok_sk && ok_p3, "BK=256 dual / SplitK / Phase 3 L0 append succeeded");
         ze_check(zeCommandListClose(cl), "cl close b256");
