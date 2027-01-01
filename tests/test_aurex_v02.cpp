@@ -656,8 +656,10 @@ void test_a4_int4_nf4(Context& ctx) {
                     out[static_cast<size_t>(n) * K + k0] = static_cast<float>(bf16(kDefaultNf4QuantMap[c0] * s0));
                     out[static_cast<size_t>(n) * K + k1] = static_cast<float>(bf16(kDefaultNf4QuantMap[c1] * s1));
                 } else {
-                    out[static_cast<size_t>(n) * K + k0] = static_cast<float>(bf16(static_cast<float>(static_cast<int>(c0) - 8) * s0));
-                    out[static_cast<size_t>(n) * K + k1] = static_cast<float>(bf16(static_cast<float>(static_cast<int>(c1) - 8) * s1));
+                    // Compare against exact FP32 dequantization (q - 8) * scale; ESIMD INT4Sym GEMV
+                    // accumulates in FP32 without intermediate BF16 weight rounding.
+                    out[static_cast<size_t>(n) * K + k0] = static_cast<float>(static_cast<int>(c0) - 8) * s0;
+                    out[static_cast<size_t>(n) * K + k1] = static_cast<float>(static_cast<int>(c1) - 8) * s1;
                 }
             }
         }
