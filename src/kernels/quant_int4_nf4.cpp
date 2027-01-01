@@ -2739,6 +2739,10 @@ void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& 
         ctx.sycl_queue().parallel_for(
             ndr, Gemv4BitKernel<QuantKind::INT4Sym, 2>{W_packed.ptr<uint8_t>(), scales.ptr<float>(),
                                                        x.ptr<bf16>(), y.ptr<bf16>(), N, K, group_size, 2});
+    } else if (rows == 3) {
+        ctx.sycl_queue().parallel_for(
+            ndr, Gemv4BitKernel<QuantKind::INT4Sym, 3>{W_packed.ptr<uint8_t>(), scales.ptr<float>(),
+                                                       x.ptr<bf16>(), y.ptr<bf16>(), N, K, group_size, 3});
     } else if (rows == 4) {
         ctx.sycl_queue().parallel_for(
             ndr, Gemv4BitKernel<QuantKind::INT4Sym, 4>{W_packed.ptr<uint8_t>(), scales.ptr<float>(),
@@ -3038,6 +3042,7 @@ std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
     }
     if (rows == 1) return append_gemv_4bit_impl<QuantKind::INT4Sym, 1>(ctx, cmd_list, W_packed, scales, x, y, group_size, 1);
     if (rows == 2) return append_gemv_4bit_impl<QuantKind::INT4Sym, 2>(ctx, cmd_list, W_packed, scales, x, y, group_size, 2);
+    if (rows == 3) return append_gemv_4bit_impl<QuantKind::INT4Sym, 3>(ctx, cmd_list, W_packed, scales, x, y, group_size, 3);
     if (rows == 4) return append_gemv_4bit_impl<QuantKind::INT4Sym, 4>(ctx, cmd_list, W_packed, scales, x, y, group_size, 4);
     return append_gemv_4bit_impl<QuantKind::INT4Sym, 0>(ctx, cmd_list, W_packed, scales, x, y, group_size, rows);
 }
