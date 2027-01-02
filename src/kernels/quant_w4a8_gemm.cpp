@@ -149,7 +149,14 @@ SYCL_ESIMD_FUNCTION inline uint16_t reduce_max_u16_64(esimd_simd<uint16_t, 64> v
 
 template <int WG>
 SYCL_ESIMD_FUNCTION inline uint32_t reduce_max_u32_wg(esimd_simd<uint32_t, WG> v) {
-    if constexpr (WG == 32) {
+    if constexpr (WG == 64) {
+        esimd_simd<uint32_t, 32> v32 = esimd::max<uint32_t>(v.template select<32, 1>(0).read(), v.template select<32, 1>(32).read());
+        esimd_simd<uint32_t, 16> v16 = esimd::max<uint32_t>(v32.select<16, 1>(0).read(), v32.select<16, 1>(16).read());
+        esimd_simd<uint32_t, 8>  v8  = esimd::max<uint32_t>(v16.select<8, 1>(0).read(), v16.select<8, 1>(8).read());
+        esimd_simd<uint32_t, 4>  v4  = esimd::max<uint32_t>(v8.select<4, 1>(0).read(), v8.select<4, 1>(4).read());
+        esimd_simd<uint32_t, 2>  v2  = esimd::max<uint32_t>(v4.select<2, 1>(0).read(), v4.select<2, 1>(2).read());
+        return (v2[0] > v2[1]) ? v2[0] : v2[1];
+    } else if constexpr (WG == 32) {
         esimd_simd<uint32_t, 16> v16 = esimd::max<uint32_t>(v.template select<16, 1>(0).read(), v.template select<16, 1>(16).read());
         esimd_simd<uint32_t, 8>  v8  = esimd::max<uint32_t>(v16.select<8, 1>(0).read(), v16.select<8, 1>(8).read());
         esimd_simd<uint32_t, 4>  v4  = esimd::max<uint32_t>(v8.select<4, 1>(0).read(), v8.select<4, 1>(4).read());
@@ -1870,15 +1877,17 @@ std::string dispatch_quantize_bf16_to_s8(
                 src_ptr, dst_ptr, scale_ptr, K);
         }
         {
-            using KT = QuantBf16ToS8GrfCachedKernel<32, 16>;
+            // WG=64, MaxC=8 halves per-thread GRF pressure vs WG=32/MaxC=16
+            // (M=48, K=19968: 0.0370 -> 0.0244 ms = 1.52x, M=1024: 399 GB/s).
+            using KT = QuantBf16ToS8GrfCachedKernel<64, 8>;
             if (!cmd_list) {
                 ctx.sycl_queue().parallel_for(
-                    sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(M) * 32), sycl::range<1>(32)),
+                    sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(M) * 64), sycl::range<1>(64)),
                     KT{src_ptr, dst_ptr, scale_ptr, K});
-                return "quant_bf16_to_s8_wg32_c16";
+                return "quant_bf16_to_s8_wg64_c8";
             }
             return internal::launch_l0_1d<KT>(
-                ctx, cmd_list, "quant_bf16_to_s8_wg32_c16", 32, static_cast<uint32_t>(M),
+                ctx, cmd_list, "quant_bf16_to_s8_wg64_c8", 64, static_cast<uint32_t>(M),
                 src_ptr, dst_ptr, scale_ptr, K);
         }
     }
