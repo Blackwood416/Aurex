@@ -884,17 +884,17 @@ struct W4A8Gemm64x128Kernel {
 
         load_stage(0);
         store_stage(0, 0);
-        internal::esimd_split_barrier_signal();
+        // Hardware barrier integrates the SLM fence and beats fenced split_barrier on
+        // single-pass DRAM-bound 64x128 (lm_head 2.416 -> 2.380 ms, 0/319488 diffs).
+        esimd::barrier();
         if (nk > 1) load_stage(1);
-        internal::esimd_split_barrier_wait();
 
         for (int kt = 0; kt < nk - 1; ++kt) {
             const int cur = kt & 1;
             compute_stage(cur);
             store_stage(cur ^ 1, kt + 1);
-            internal::esimd_split_barrier_signal();
+            esimd::barrier();
             if (kt + 2 < nk) load_stage(kt + 2);
-            internal::esimd_split_barrier_wait();
         }
         compute_stage((nk - 1) & 1);
 
@@ -982,16 +982,18 @@ struct W4A8Gemm64x128Kernel {
 
 // =========================================================================
 // 2b. Narrow-N (N <= 8192, K >= 6144) M=17..64 W4A8 64x128 Split-K Kernel
-//     (GRF=128, WG=32, 0 spill) + WG=32 Coalesced FP32->BF16 Reduce.
+//     (GRF=128, WG=32, 0 spill) + WG=32 Coalesced FP16/FP32->BF16 Reduce.
 //     Fills all 32 Xe-cores when N/128 <= 64 (e.g. down_proj gn=52 -> 208 WGs,
-//     qkv gn=48 -> 96 WGs): 1.12x-1.26x faster on Arc A770 with exact FP32 partials.
+//     qkv gn=48 -> 96 WGs): FP16 partials with exact 1/64 prescale (range +/-4.19M)
+//     halve L3/DRAM partial traffic (cos=0.9999996 vs FP32, -4.1%..-5.6%).
 // =========================================================================
-template <bool S4Ba, bool ScaleBf16, int SplitK>
+template <bool S4Ba, bool ScaleBf16, int SplitK, bool Fp16Part = false>
 struct W4A8Gemm64x128SplitKKernel {
+    using PartT = std::conditional_t<Fp16Part, sycl::half, float>;
     const int8_t* A;
     const uint8_t* W;
     const void* W_scales;
-    float* Part; // [SplitK, M, N]
+    PartT* Part; // [SplitK, M, N], 64B-aligned
     int M;
     int N;
     int K;
@@ -1195,9 +1197,9 @@ struct W4A8Gemm64x128SplitKKernel {
 
         const int my_row0 = tid_m * 16;
         const int my_col0 = bn * kBN + tid_n * 16;
-        float* pbase = Part + static_cast<size_t>(sk) * static_cast<size_t>(M) * static_cast<size_t>(N);
-        constexpr esimd::properties props_st64{
-            esimd::alignment<64>,
+        PartT* pbase = Part + static_cast<size_t>(sk) * static_cast<size_t>(M) * static_cast<size_t>(N);
+        constexpr esimd::properties props_st{
+            esimd::alignment<Fp16Part ? 32 : 64>,
             esimd::cache_hint_L1<esimd::cache_hint::write_back>,
             esimd::cache_hint_L2<esimd::cache_hint::write_back>};
 #pragma unroll
@@ -1209,15 +1211,25 @@ struct W4A8Gemm64x128SplitKKernel {
                 esimd_simd<float, 16> rf;
                 rf.select<8, 1>(0) = acc[h][0].select<8, 1>(m * 8).read();
                 rf.select<8, 1>(8) = acc[h][1].select<8, 1>(m * 8).read();
-                esimd::block_store<float, 16>(pbase + static_cast<size_t>(row) * static_cast<size_t>(N) + my_col0, rf, props_st64);
+                if constexpr (Fp16Part) {
+                    // Exact power-of-2 prescale (1/64) raises FP16 finite range to +/-4.19M.
+                    esimd::block_store<sycl::half, 16>(
+                        pbase + static_cast<size_t>(row) * static_cast<size_t>(N) + my_col0,
+                        esimd::convert<sycl::half>(rf * 0.015625f), props_st);
+                } else {
+                    esimd::block_store<float, 16>(
+                        pbase + static_cast<size_t>(row) * static_cast<size_t>(N) + my_col0,
+                        rf, props_st);
+                }
             }
         }
     }
 };
 
-template <int SplitK>
+template <int SplitK, bool Fp16Part = false>
 struct W4A8SplitKReduceKernel {
-    const float* Part;
+    using PartT = std::conditional_t<Fp16Part, sycl::half, float>;
+    const PartT* Part;
     const float* A_scales;
     bf16* C;
     int M;
@@ -1231,12 +1243,22 @@ struct W4A8SplitKReduceKernel {
         const int v = idx % n_vec;
         const size_t off = static_cast<size_t>(row) * static_cast<size_t>(N) + static_cast<size_t>(v) * 32;
         const size_t stride = static_cast<size_t>(M) * static_cast<size_t>(N);
-        esimd_simd<float, 32> sum = esimd::block_load<float, 32>(Part + off);
+        esimd_simd<float, 32> sum;
+        if constexpr (Fp16Part) {
+            sum = esimd::convert<float>(esimd::block_load<sycl::half, 32>(Part + off));
 #pragma unroll
-        for (int s = 1; s < SplitK; ++s) {
-            sum += esimd::block_load<float, 32>(Part + static_cast<size_t>(s) * stride + off);
+            for (int s = 1; s < SplitK; ++s) {
+                sum += esimd::convert<float>(esimd::block_load<sycl::half, 32>(Part + static_cast<size_t>(s) * stride + off));
+            }
+            sum *= (A_scales[row] * 64.0f);
+        } else {
+            sum = esimd::block_load<float, 32>(Part + off);
+#pragma unroll
+            for (int s = 1; s < SplitK; ++s) {
+                sum += esimd::block_load<float, 32>(Part + static_cast<size_t>(s) * stride + off);
+            }
+            sum *= A_scales[row];
         }
-        sum *= A_scales[row];
         esimd::block_store<bf16, 32>(C + off, esimd::convert<bf16>(sum));
     }
 };
@@ -1923,23 +1945,28 @@ std::string launch_w4a8_16x64(
         a_ptr, as_ptr, w_ptr, ws_ptr, c_ptr, M, N, K, grid_n);
 }
 
-template <bool S4Ba, bool ScaleBf16, int SplitK>
-std::string launch_w4a8_64x128_splitk(
+template <bool S4Ba, bool ScaleBf16, int SplitK, bool Fp16Part>
+std::string launch_w4a8_64x128_splitk_impl(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const int8_t* a_ptr, const float* as_ptr,
     const uint8_t* w_ptr, const void* ws_ptr, bf16* c_ptr,
     int M, int N, int K) {
-    using GemmT = W4A8Gemm64x128SplitKKernel<S4Ba, ScaleBf16, SplitK>;
-    using RedT = W4A8SplitKReduceKernel<SplitK>;
-    const size_t part_bytes = static_cast<size_t>(SplitK) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(float);
-    float* part_ptr = static_cast<float*>(ctx.scratch_buffer(part_bytes));
+    using GemmT = W4A8Gemm64x128SplitKKernel<S4Ba, ScaleBf16, SplitK, Fp16Part>;
+    using RedT = W4A8SplitKReduceKernel<SplitK, Fp16Part>;
+    using PartT = std::conditional_t<Fp16Part, sycl::half, float>;
+    const size_t part_bytes = static_cast<size_t>(SplitK) * static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(PartT);
+    PartT* part_ptr = static_cast<PartT*>(ctx.scratch_buffer(part_bytes));
+    if ((reinterpret_cast<uintptr_t>(part_ptr) & 63u) != 0u) {
+        throw AurexException("launch_w4a8_64x128_splitk: scratch_buffer must be 64-byte aligned");
+    }
     const int grid_n = N / 128;
     const uint32_t gemm_wgs = static_cast<uint32_t>(grid_n * SplitK);
     const int n_vec = N / 32;
     const uint32_t red_wgs = static_cast<uint32_t>((static_cast<size_t>(M) * static_cast<size_t>(n_vec) + 31u) / 32u);
-    std::string key = "w4a8_gemm_64x128_sk" + std::to_string(SplitK) + "_";
+    std::string key = "w4a8_gemm_64x128_sk" + std::to_string(SplitK) + (Fp16Part ? "_fp16_" : "_");
     key += S4Ba ? "s4ba_" : "sym_";
     key += ScaleBf16 ? "bf16" : "f32";
+    const std::string red_key = std::string("w4a8_sk") + std::to_string(SplitK) + (Fp16Part ? "_fp16_reduce" : "_reduce");
     if (cmd_list == nullptr) {
         auto& q = ctx.sycl_queue();
         q.parallel_for(
@@ -1957,8 +1984,24 @@ std::string launch_w4a8_64x128_splitk(
         throw AurexException("launch_w4a8_64x128_splitk: zeCommandListAppendBarrier failed");
     }
     return internal::launch_l0_1d<RedT>(
-        ctx, cmd_list, "w4a8_sk" + std::to_string(SplitK) + "_reduce", 32, red_wgs,
+        ctx, cmd_list, red_key, 32, red_wgs,
         part_ptr, as_ptr, c_ptr, M, N, n_vec);
+}
+
+template <bool S4Ba, bool ScaleBf16, int SplitK>
+std::string launch_w4a8_64x128_splitk(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const int8_t* a_ptr, const float* as_ptr,
+    const uint8_t* w_ptr, const void* ws_ptr, bf16* c_ptr,
+    int M, int N, int K) {
+    static const bool s_fp16_part = []() -> bool {
+        const char* v = std::getenv("AUREX_W4A8_SPLITK_FP16");
+        if (!v || !*v) return true;
+        return (*v != '0' && *v != 'f' && *v != 'F' && *v != 'n' && *v != 'N');
+    }();
+    return s_fp16_part
+        ? launch_w4a8_64x128_splitk_impl<S4Ba, ScaleBf16, SplitK, true>(ctx, cmd_list, a_ptr, as_ptr, w_ptr, ws_ptr, c_ptr, M, N, K)
+        : launch_w4a8_64x128_splitk_impl<S4Ba, ScaleBf16, SplitK, false>(ctx, cmd_list, a_ptr, as_ptr, w_ptr, ws_ptr, c_ptr, M, N, K);
 }
 
 template <bool S4Ba, bool ScaleBf16, bool FusedSwiglu, bool Guarded>
