@@ -161,7 +161,9 @@ size_t Context::trim_scratch() {
     if (!active_scratch_.raw_ptr && retired_scratch_allocs_.empty()) {
         return 0;
     }
-    try { sync_all(); } catch (...) {}
+    // Never release USM scratch allocations if GPU synchronization fails:
+    // active command lists may still reference those device pointers.
+    sync_all();
     release_scratch_allocations(/*external_only=*/false);
     return freed;
 }
