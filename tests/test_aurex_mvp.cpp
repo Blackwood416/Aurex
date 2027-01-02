@@ -300,6 +300,7 @@ void test_4_domain1_ops(Context& ctx) {
     DeviceArena arena(ctx, 64 * 1024 * 1024);
 
     for (auto [rows, cols] : std::vector<std::pair<int, int>>{{64, 4096}, {17, 333}}) {
+        const int total = rows * cols;
         arena.reset();
         std::vector<float> hx(rows * cols), hr(rows * cols), hw(cols), hy(rows * cols), ho(rows * cols);
         fill_f32(hx, 51);
@@ -331,7 +332,7 @@ void test_4_domain1_ops(Context& ctx) {
             double inv = 1.0 / std::sqrt(s / cols + eps);
             for (int c = 0; c < cols; ++c) {
                 double ref = hx[r * cols + c] * inv * hw[c];
-                if (std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+                if (!std::isfinite(ho[r * cols + c]) || std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
             }
         }
         check_true(errs == 0, "rmsnorm_f32 0 errors");
@@ -352,7 +353,7 @@ void test_4_domain1_ops(Context& ctx) {
             for (int c = 0; c < cols; ++c) {
                 double sum = static_cast<double>(hx[r * cols + c]) + hr[r * cols + c];
                 double ref = sum * inv * hw[c];
-                if (std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+                if (!std::isfinite(ho[r * cols + c]) || std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
             }
         }
         check_true(errs == 0, "fused_add_rmsnorm_f32 0 errors");
@@ -394,7 +395,7 @@ void test_4_domain1_ops(Context& ctx) {
         ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
         for (int i = 0; i < total; ++i) {
             const double ref = static_cast<double>(hx[i]) * static_cast<double>(hr[i]);
-            if (std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+            if (!std::isfinite(ho[i]) || std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
         }
         check_true(errs == 0, "mul_f32 0 errors");
 
@@ -405,7 +406,7 @@ void test_4_domain1_ops(Context& ctx) {
         for (int r = 0; r < rows; ++r) {
             for (int c = 0; c < cols; ++c) {
                 const double ref = static_cast<double>(hx[r * cols + c]) + static_cast<double>(hw[c]);
-                if (std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+                if (!std::isfinite(ho[r * cols + c]) || std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
             }
         }
         check_true(errs == 0, "bias_add_f32 0 errors");
@@ -417,7 +418,7 @@ void test_4_domain1_ops(Context& ctx) {
         for (int i = 0; i < total; ++i) {
             const double v = static_cast<double>(hx[i]);
             const double ref = v / (1.0 + std::exp(-v));
-            if (std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+            if (!std::isfinite(ho[i]) || std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
         }
         check_true(errs == 0, "silu_f32 0 errors");
 
@@ -429,7 +430,7 @@ void test_4_domain1_ops(Context& ctx) {
             const double v = static_cast<double>(hx[i]);
             constexpr double kSqrt2OverPi = 0.7978845608028654;
             const double ref = 0.5 * v * (1.0 + std::tanh(kSqrt2OverPi * (v + 0.044715 * v * v * v)));
-            if (std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+            if (!std::isfinite(ho[i]) || std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
         }
         check_true(errs == 0, "gelu_f32 0 errors");
     }
