@@ -857,6 +857,113 @@ void test_a4_int4_nf4(Context& ctx) {
         check_true(errs == 0, "A4: INT4Sym L0 GEMV rows==3 dispatch 0 errors");
     }
 
+    // BK=256 Dual 16x256, SplitK=4 (AILA_I4_16X256_SK=4 default), and Phase 3 fused PostNorm/RmsNorm L0.
+    {
+        const int M = 4, N = 128, K = 4096, gs = 64;
+        arena.reset();
+        std::vector<float> hW0f(N * K), hW1f(N * K);
+        fill_f32(hW0f, 1301);
+        fill_f32(hW1f, 1302);
+        std::vector<uint8_t> hWp0, hWp1;
+        std::vector<float> hSc0, hSc1;
+        quantize_int4_sym_host(hW0f.data(), N, K, gs, hWp0, hSc0);
+        quantize_int4_sym_host(hW1f.data(), N, K, gs, hWp1, hSc1);
+        std::vector<float> hW0dq = dequant_ref(QuantKind::INT4Sym, hWp0, hSc0, N, K, gs);
+        std::vector<float> hW1dq = dequant_ref(QuantKind::INT4Sym, hWp1, hSc1, N, K, gs);
+        std::vector<bf16> hA(M * K), hC0(M * N), hC1(M * N), hCs(M * N);
+        fill_bf16(hA, 1303);
+
+        auto dWp0 = TensorView::make_2d(arena.allocate(hWp0.size(), 256), N, K / 2, DType::U8);
+        auto dWp1 = TensorView::make_2d(arena.allocate(hWp1.size(), 256), N, K / 2, DType::U8);
+        auto dSc0 = TensorView::make_2d(arena.allocate(hSc0.size() * 4, 256), N, K / gs, DType::F32);
+        auto dSc1 = TensorView::make_2d(arena.allocate(hSc1.size() * 4, 256), N, K / gs, DType::F32);
+        auto dA = TensorView::make_2d(arena.allocate(hA.size() * 2, 256), M, K, DType::BF16);
+        auto dC0 = TensorView::make_2d(arena.allocate(hC0.size() * 2, 256), M, N, DType::BF16);
+        auto dC1 = TensorView::make_2d(arena.allocate(hC1.size() * 2, 256), M, N, DType::BF16);
+        auto dCs = TensorView::make_2d(arena.allocate(hCs.size() * 2, 256), M, N, DType::BF16);
+        const size_t sk_bytes = static_cast<size_t>(4) * M * N * sizeof(float);
+        auto* dPart = static_cast<float*>(arena.allocate(sk_bytes, 256));
+
+        ctx.copy_sync(dWp0.data, hWp0.data(), dWp0.nbytes());
+        ctx.copy_sync(dWp1.data, hWp1.data(), dWp1.nbytes());
+        ctx.copy_sync(dSc0.data, hSc0.data(), dSc0.nbytes());
+        ctx.copy_sync(dSc1.data, hSc1.data(), dSc1.nbytes());
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+
+        std::vector<bf16> hHid(M * N), hPw(N), hNw(N), hHidOut(M * N), hNrmOut(M * N);
+        fill_bf16(hHid, 1304);
+        fill_bf16(hPw, 1305);
+        fill_bf16(hNw, 1306);
+        auto* dHid = static_cast<bf16*>(arena.allocate(hHid.size() * 2, 256));
+        auto* dPw = static_cast<bf16*>(arena.allocate(hPw.size() * 2, 256));
+        auto* dNw = static_cast<bf16*>(arena.allocate(hNw.size() * 2, 256));
+        auto* dNrm = static_cast<bf16*>(arena.allocate(hNrmOut.size() * 2, 256));
+        ctx.copy_sync(dHid, hHid.data(), hHid.size() * 2);
+        ctx.copy_sync(dPw, hPw.data(), hPw.size() * 2);
+        ctx.copy_sync(dNw, hNw.data(), hNw.size() * 2);
+
+        ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+        ze_command_list_handle_t cl = nullptr;
+        ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create b256");
+        bool ok_dual = aurex::detail::append_gemm_int4_dual_16x256_l0(ctx, cl, dWp0, dSc0, dC0, dWp1, dSc1, dC1, dA, gs);
+        bool ok_sk = aurex::detail::append_gemm_int4_16x128_splitk_l0(ctx, cl, dWp0, dSc0, dA, dCs, dPart, sk_bytes, gs);
+        ze_check(zeCommandListAppendBarrier(cl, nullptr, 0, nullptr), "b256 barrier");
+        constexpr float eps = 1e-5f;
+        bool ok_p3 = aurex::detail::append_gemm_int4_16x256_splitk_post_norm_rms_l0(
+            ctx, cl, dWp0, dSc0, dA, dHid, dPw, dNw, dNrm, eps, eps, dPart, sk_bytes, gs);
+        check_true(ok_dual && ok_sk && ok_p3, "BK=256 dual / SplitK / Phase 3 L0 append succeeded");
+        ze_check(zeCommandListClose(cl), "cl close b256");
+        ctx.execute_command_list(cl, true);
+        ze_check(zeCommandListDestroy(cl), "cl destroy b256");
+
+        ctx.copy_sync(hC0.data(), dC0.data, dC0.nbytes());
+        ctx.copy_sync(hC1.data(), dC1.data, dC1.nbytes());
+        ctx.copy_sync(hCs.data(), dCs.data, dCs.nbytes());
+        ctx.copy_sync(hHidOut.data(), dHid, hHidOut.size() * 2);
+        ctx.copy_sync(hNrmOut.data(), dNrm, hNrmOut.size() * 2);
+
+        int errs_dual = 0, errs_sk = 0, errs_p3 = 0;
+        for (int m = 0; m < M; ++m) {
+            std::vector<float> proj(N, 0.0f);
+            double sum_p = 0.0;
+            for (int n = 0; n < N; ++n) {
+                double a0 = 0.0, a1 = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    const double ax = static_cast<double>(static_cast<float>(hA[m * K + k]));
+                    a0 += ax * hW0dq[n * K + k];
+                    a1 += ax * hW1dq[n * K + k];
+                }
+                const float r0 = static_cast<float>(a0);
+                const float r1 = static_cast<float>(a1);
+                proj[n] = r0;
+                sum_p += static_cast<double>(r0) * r0;
+                const float tol0 = 5e-2f + 2.5e-2f * std::abs(r0);
+                const float tol1 = 5e-2f + 2.5e-2f * std::abs(r1);
+                if (!(std::abs(static_cast<float>(hC0[m * N + n]) - r0) <= tol0)) ++errs_dual;
+                if (!(std::abs(static_cast<float>(hC1[m * N + n]) - r1) <= tol1)) ++errs_dual;
+                if (!(std::abs(static_cast<float>(hCs[m * N + n]) - r0) <= tol0)) ++errs_sk;
+            }
+            const float inv_post = 1.0f / std::sqrt(static_cast<float>(sum_p / N) + eps);
+            std::vector<float> hnew(N, 0.0f);
+            double sum_h = 0.0;
+            for (int n = 0; n < N; ++n) {
+                const float res = static_cast<float>(hHid[m * N + n]) +
+                                  proj[n] * inv_post * static_cast<float>(hPw[n]);
+                hnew[n] = res;
+                sum_h += static_cast<double>(res) * res;
+                if (!(std::abs(static_cast<float>(hHidOut[m * N + n]) - res) <= 5e-2f + 2.5e-2f * std::abs(res))) ++errs_p3;
+            }
+            const float inv_next = 1.0f / std::sqrt(static_cast<float>(sum_h / N) + eps);
+            for (int n = 0; n < N; ++n) {
+                const float nr = hnew[n] * inv_next * static_cast<float>(hNw[n]);
+                if (!(std::abs(static_cast<float>(hNrmOut[m * N + n]) - nr) <= 5e-2f + 2.5e-2f * std::abs(nr))) ++errs_p3;
+            }
+        }
+        check_true(errs_dual == 0, "BK=256 Dual 16x256 L0 0 errors");
+        check_true(errs_sk == 0, "BK=256 SplitK=4 L0 0 errors");
+        check_true(errs_p3 == 0, "BK=256 SplitK Phase 3 PostNorm+RmsNorm L0 0 errors");
+    }
+
     std::printf("  [PASS] Test A4 (NF4 + INT4Sym GEMV & ESIMD XMX GEMM aligned + odd: 0 errors)\n");
 }
 

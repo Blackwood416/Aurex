@@ -826,7 +826,7 @@ bool append_gemm_nf4_gate_up_swiglu_16x128_l0(
     const TensorView& x, const TensorView& y,
     int group_size);
 
-// Single-pass ESIMD scale-factored INT4Sym 16x128 dpas GEMM for M in [5..16],
+// Single-pass ESIMD scale-factored INT4Sym 16x128 dpas GEMM for M in [2..16],
 // group_size==64, K%128==0, N%8==0. Returns true if appended to cmd_list.
 bool append_gemm_int4_16x128_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -834,11 +834,49 @@ bool append_gemm_int4_16x128_l0(
     const TensorView& x, const TensorView& y,
     int group_size);
 
+// SplitK=4 variant for narrow-N, large-K shapes (attn_gate, qkv, mlp_down) using
+// caller-owned device scratch (`>= 4 * M * N * sizeof(float)` bytes).
+// Falls back to SplitK=1 when K < 6144 or grid_n > 64 or scratch is insufficient.
+bool append_gemm_int4_16x128_splitk_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y,
+    float* part_scratch, size_t part_scratch_bytes,
+    int group_size);
+
+// Phase 3: SplitK (BK=256) INT4Sym GEMM fused with PostNormResidual + NextRmsNorm
+// inside the SplitK reduce epilogue (zero extra register pressure on the GEMM).
+// Eliminates intermediate output BF16 R/W, 1 barrier, and 1 launch per projection.
+// Returns false if ineligible so caller can fall back to separate SplitK + norm.
+bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x,
+    bf16* hidden, const bf16* post_w, const bf16* next_w, bf16* norm_out,
+    float post_eps, float next_eps,
+    float* part_scratch, size_t part_scratch_bytes,
+    int group_size);
+
 bool append_gemm_int4_gate_up_swiglu_16x128_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& scales,
     const TensorView& x, const TensorView& y,
     int group_size);
+
+// Vectorized BF16 SwiGLU over rows: GU [M, 2*FF] -> Out [M, FF].
+// Requires M >= 1, FF % 16 == 0, 16-byte aligned pointers.
+bool append_swiglu_rows_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& gu, const TensorView& out);
+
+// C1m-2: Dual-output single-launch BK=256 (128B W burst) INT4Sym GEMM sharing input A.
+// Runs [M, K] x W0[N0, K]^T -> C0 and [M, K] x W1[N1, K]^T -> C1 in ONE dispatch
+// (e.g. qkv 36 WGs + attn_gate 32 WGs = 68 WGs filling A770's 64 active slots -> 1.74x faster).
+bool append_gemm_int4_dual_16x256_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W0, const TensorView& S0, const TensorView& C0,
+    const TensorView& W1, const TensorView& S1, const TensorView& C1,
+    const TensorView& x, int group_size);
 
 std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -1003,6 +1041,10 @@ using ::aurex::l0::append_gemm_int4_16x128_l0;
 using ::aurex::l0::append_gemm_int4_gate_up_swiglu_16x128_l0;
 using ::aurex::l0::append_gemv_int4_bf16_l0;
 using ::aurex::l0::append_gemv_int4_gate_up_swiglu_bf16_l0;
+using ::aurex::l0::append_gemm_int4_16x128_splitk_l0;
+using ::aurex::l0::append_gemm_int4_16x256_splitk_post_norm_rms_l0;
+using ::aurex::l0::append_swiglu_rows_bf16_l0;
+using ::aurex::l0::append_gemm_int4_dual_16x256_l0;
 } // namespace detail
 #endif
 } // namespace aurex
