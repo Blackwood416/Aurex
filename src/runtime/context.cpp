@@ -153,6 +153,21 @@ void Context::release_scratch_allocations(bool external_only) noexcept {
     }
 }
 
+size_t Context::trim_scratch() {
+    size_t freed = active_scratch_.usable_bytes;
+    for (const auto& alloc : retired_scratch_allocs_) {
+        freed += alloc.usable_bytes;
+    }
+    if (!active_scratch_.raw_ptr && retired_scratch_allocs_.empty()) {
+        return 0;
+    }
+    // Never release USM scratch allocations if GPU synchronization fails:
+    // active command lists may still reference those device pointers.
+    sync_all();
+    release_scratch_allocations(/*external_only=*/false);
+    return freed;
+}
+
 void Context::detach_external_scratch() {
     if (!ext_scratch_alloc_ && !ext_scratch_free_) {
         return;
