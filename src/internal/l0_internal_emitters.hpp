@@ -136,7 +136,7 @@ std::string append_gemm_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
 std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& A, const TensorView& W_packed,
                                      const TensorView& scales, const TensorView& C,
-                                     int group_size);
+                                     int group_size, bool s4_ba = false);
 
 std::string append_bias_add_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                     const TensorView& x, const TensorView& bias,
@@ -199,17 +199,17 @@ std::string append_dynamic_scale_step_f32_l0(Context& ctx,
 
 bool try_esimd_int4_gemm_bf16(Context& ctx, const TensorView& A,
                               const TensorView& W_packed, const TensorView& scales,
-                              const TensorView& C, int group_size);
+                              const TensorView& C, int group_size, bool s4_ba = false);
 
 bool try_append_esimd_int4_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& A, const TensorView& W_packed,
                                         const TensorView& scales, const TensorView& C,
-                                        int group_size, std::string& label_out);
+                                        int group_size, std::string& label_out, bool s4_ba = false);
 
 std::string append_gemm_int4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                                     const TensorView& A, const TensorView& W_packed,
                                                     const TensorView& scales, const TensorView& Out,
-                                                    int group_size);
+                                                    int group_size, bool s4_ba = false);
 
 } // namespace detail
 
@@ -288,7 +288,7 @@ std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t c
 std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& W_packed, const TensorView& scales,
                                      const TensorView& x, const TensorView& y,
-                                     int group_size);
+                                     int group_size, bool s4_ba);
 
 } // namespace l0
 

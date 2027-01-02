@@ -216,14 +216,14 @@ void gemv_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, cons
 // Supports both F32 and compact BF16 scales.
 void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
                     const TensorView& x, const TensorView& y,
-                    int group_size = 64);
+                    int group_size = 64, bool s4_ba = false);
 
 // Fused Weight-only symmetric INT4 Gate+Up GEMV + SwiGLU (rows = 1..4):
 // W_packed: [2*ff_dim, K/2] U8, scales: [2*ff_dim, K/group_size] F32 or BF16,
 // x: [rows, K] or [K] BF16, y: [rows, ff_dim] or [ff_dim] BF16.
 void gemv_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
                                    const TensorView& x, const TensorView& y,
-                                   int group_size = 64);
+                                   int group_size = 64, bool s4_ba = false);
 
 // Weight-only 4-bit GEMM: C[M, N] = A[M, K] @ dequant(W_packed[N, K/2], scales)^T.
 // Uses ESIMD XMX dpasw<8,8> on-the-fly dequantization in SLM staging (zero extra dequant buffer).
@@ -246,7 +246,7 @@ void gemm_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
 // falling back to legacy paths for unaligned pointers or other group sizes.
 void gemm_int4_bf16(Context& ctx, const TensorView& A,
                     const TensorView& W_packed, const TensorView& scales,
-                    const TensorView& C, int group_size = 64);
+                    const TensorView& C, int group_size = 64, bool s4_ba = false);
 
 // Fused symmetric-INT4 Gate+Up+SwiGLU ESIMD XMX GEMM:
 // Out[M, ff_dim] = SiLU(A[M, K] @ dequant(W_gate)^T) * (A[M, K] @ dequant(W_up)^T)
@@ -254,7 +254,7 @@ void gemm_int4_bf16(Context& ctx, const TensorView& A,
 // Supports both F32 and BF16 scales.
 void gemm_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
                                    const TensorView& W_packed, const TensorView& scales,
-                                   const TensorView& Out, int group_size = 64);
+                                   const TensorView& Out, int group_size = 64, bool s4_ba = false);
 
 // --- Domain-I f32 & bf16 Base Operators ---
 void rmsnorm_f32(Context& ctx, const TensorView& x, const TensorView& weight,

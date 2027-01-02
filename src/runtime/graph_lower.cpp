@@ -185,7 +185,7 @@ std::string GraphBuilder::lower_op_node(const OpNode& op, ze_command_list_handle
                 label = l0::append_gemv_int4_bf16_l0(
                     ctx_, cmd_list, tensors_[op.in0.id].view,
                     tensors_[op.in1.id].view, tensors_[op.in2.id].view,
-                    tensors_[op.out.id].view, op.iarg0);
+                    tensors_[op.out.id].view, op.iarg0, /*s4_ba=*/false);
                 break;
             case OpKind::GemmNF4BF16: {
                 const TensorView* qm = op.in3.valid() ? &tensors_[op.in3.id].view : nullptr;

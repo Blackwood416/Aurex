@@ -832,7 +832,7 @@ bool append_gemm_int4_16x128_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& scales,
     const TensorView& x, const TensorView& y,
-    int group_size);
+    int group_size, bool s4_ba = false);
 
 // SplitK=4 variant for narrow-N, large-K shapes (attn_gate, qkv, mlp_down) using
 // caller-owned device scratch (`>= 4 * M * N * sizeof(float)` bytes).
@@ -842,7 +842,7 @@ bool append_gemm_int4_16x128_splitk_l0(
     const TensorView& W_packed, const TensorView& scales,
     const TensorView& x, const TensorView& y,
     float* part_scratch, size_t part_scratch_bytes,
-    int group_size);
+    int group_size, bool s4_ba = false);
 
 // Phase 3: SplitK (BK=256) INT4Sym GEMM fused with PostNormResidual + NextRmsNorm
 // inside the SplitK reduce epilogue (zero extra register pressure on the GEMM).
@@ -855,13 +855,13 @@ bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(
     bf16* hidden, const bf16* post_w, const bf16* next_w, bf16* norm_out,
     float post_eps, float next_eps,
     float* part_scratch, size_t part_scratch_bytes,
-    int group_size);
+    int group_size, bool s4_ba = false);
 
 bool append_gemm_int4_gate_up_swiglu_16x128_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& scales,
     const TensorView& x, const TensorView& y,
-    int group_size);
+    int group_size, bool s4_ba = false);
 
 // Vectorized BF16 SwiGLU over rows: GU [M, 2*FF] -> Out [M, FF].
 // Requires M >= 1, FF % 16 == 0, 16-byte aligned pointers.
@@ -876,7 +876,7 @@ bool append_gemm_int4_dual_16x256_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W0, const TensorView& S0, const TensorView& C0,
     const TensorView& W1, const TensorView& S1, const TensorView& C1,
-    const TensorView& x, int group_size);
+    const TensorView& x, int group_size, bool s4_ba = false);
 
 std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -888,13 +888,13 @@ std::string append_gemv_int4_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& scales,
     const TensorView& x, const TensorView& y,
-    int group_size);
+    int group_size, bool s4_ba = false);
 
 std::string append_gemv_int4_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& scales,
     const TensorView& x, const TensorView& y,
-    int group_size);
+    int group_size, bool s4_ba = false);
 
 std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,

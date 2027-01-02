@@ -56,6 +56,10 @@ SYCL_ESIMD_FUNCTION inline esimd_simd<uint32_t, 32> dequant_32bytes_to_bf16_pair
     if constexpr (Kind == QuantKind::NF4) {
         he = decode_std_nf4_h32(raw32 >> uint8_t(4));
         ho = decode_std_nf4_h32(raw32 & uint8_t(0xF));
+    } else if constexpr (Kind == QuantKind::INT4SymS4Ba) {
+        raw32 ^= uint8_t(0x88);
+        he = esimd::convert<fp16>(esimd::convert<int16_t>(raw32 & uint8_t(0xF)) - int16_t(8));
+        ho = esimd::convert<fp16>(esimd::convert<int16_t>(raw32 >> uint8_t(4)) - int16_t(8));
     } else {
         // INT4Sym: nibble = q + 8, q in [-8, 7] (exact in fp16).
         he = esimd::convert<fp16>(esimd::convert<int16_t>(raw32 >> uint8_t(4)) - int16_t(8));
@@ -1070,6 +1074,14 @@ struct Esimd4BitGemm16x128Kernel {
                 esimd_simd<bf16, 32> bl = b_lo.template bit_cast_view<bf16>();
                 be = esimd::convert<bf16>((esimd::convert<float>(bh) - 136.0f) * sv);
                 bo = esimd::convert<bf16>((esimd::convert<float>(bl) - 136.0f) * sv);
+            } else if constexpr (Kind == QuantKind::INT4SymS4Ba) {
+                r ^= uint8_t(0x88);
+                esimd_simd<uint16_t, 32> b_ev = (esimd::convert<uint16_t>(r & uint8_t(0xF)) | uint16_t(0x4300));
+                esimd_simd<uint16_t, 32> b_od = (esimd::convert<uint16_t>(r >> uint8_t(4)) | uint16_t(0x4300));
+                esimd_simd<bf16, 32> bh = b_ev.template bit_cast_view<bf16>();
+                esimd_simd<bf16, 32> bl = b_od.template bit_cast_view<bf16>();
+                be = esimd::convert<bf16>((esimd::convert<float>(bh) - 136.0f) * sv);
+                bo = esimd::convert<bf16>((esimd::convert<float>(bl) - 136.0f) * sv);
             } else {
                 auto he = decode_std_nf4_h32(r >> uint8_t(4));
                 auto ho = decode_std_nf4_h32(r & uint8_t(0xF));
@@ -1167,7 +1179,7 @@ struct Esimd4BitGemm16x128Kernel {
 //   - Applies scale s[n,g] once per group of 64 (4 dpas slices) instead of 64x.
 //   - Bench (M=16, 52L Muse-30B): 99.2 -> 75.8 ms (1.31x; mlp_down 1.47x).
 // =========================================================================
-template <bool ScaleBf16, bool FusedSwiglu, int SplitK>
+template <bool ScaleBf16, bool FusedSwiglu, int SplitK, bool S4Ba = false>
 SYCL_ESIMD_FUNCTION void run_int4sym_16x128_factored(
     sycl::nd_item<1> it,
     const bf16* A,
@@ -1256,8 +1268,14 @@ SYCL_ESIMD_FUNCTION void run_int4sym_16x128_factored(
                 tr.template select<8, 1>(kp * 8) = raw.template select<8, 8>(kp).read();
             }
             esimd_simd<uint16_t, 128> sb16;
-            sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
-            sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            if constexpr (S4Ba) {
+                tr ^= uint8_t(0x88);
+                sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+                sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+            } else {
+                sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+                sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            }
             return sb16.template bit_cast_view<bf16>().read();
         };
 
@@ -1352,7 +1370,7 @@ SYCL_ESIMD_FUNCTION void run_int4sym_16x128_factored(
 
 // Keep SplitK=1 kernel strictly 7-arg so Level Zero numKernelArgs matches L0 emitters
 // across all compiler dead-argument-elimination choices.
-template <bool ScaleBf16, bool FusedSwiglu>
+template <bool ScaleBf16, bool FusedSwiglu, bool S4Ba = false>
 struct EsimdInt4SymGemm16x128FactoredKernel {
     const bf16* A;
     const uint8_t* W;
@@ -1368,7 +1386,7 @@ struct EsimdInt4SymGemm16x128FactoredKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        run_int4sym_16x128_factored<ScaleBf16, FusedSwiglu, 1>(it, A, W, S, C, M, N, K, nullptr);
+        run_int4sym_16x128_factored<ScaleBf16, FusedSwiglu, 1, S4Ba>(it, A, W, S, C, M, N, K, nullptr);
     }
 };
 
@@ -1376,7 +1394,7 @@ struct EsimdInt4SymGemm16x128FactoredKernel {
 // Strictly 7-arg struct to guarantee Level Zero kernel ABI match across all compiler passes.
 // Hits ~240 GB/s on mlp_down (1.50x vs BK=128) and ~341 GB/s on unfused mlp_gu (312 WGs).
 // Requires K % 256 == 0, K >= 256, N % 8 == 0, M in [2..16], W 64B, A 32B, S 16B, C 16B aligned.
-template <bool ScaleBf16>
+template <bool ScaleBf16, bool S4Ba = false>
 struct EsimdInt4SymGemm16x256Kernel {
     const bf16* A;
     const uint8_t* W;
@@ -1475,8 +1493,14 @@ struct EsimdInt4SymGemm16x256Kernel {
                 tr.template select<8, 1>(kp * 8) = raw.template select<8, 8>(kp).read();
             }
             esimd_simd<uint16_t, 128> sb16;
-            sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
-            sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            if constexpr (S4Ba) {
+                tr ^= uint8_t(0x88);
+                sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+                sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+            } else {
+                sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+                sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            }
             return sb16.template bit_cast_view<bf16>().read();
         };
 
@@ -1581,7 +1605,7 @@ struct EsimdSwigluRowsBf16Kernel {
 // C1m-2: Dual-output BK=256 (128B W burst) INT4Sym 16x256 GEMM sharing input A.
 // Dispatches WGs [0, gn0) to (W0, S0, C0, N0) and [gn0, gn0+gn1) to (W1, S1, C1, N1)
 // in a single Level Zero launch so narrow shapes (qkv 36 + attn_gate 32 = 68 WGs) fill the GPU.
-template <bool ScaleBf16>
+template <bool ScaleBf16, bool S4Ba = false>
 struct EsimdInt4SymGemm16x256DualKernel {
     const bf16* A;
     const uint8_t* W0;
@@ -1692,8 +1716,14 @@ struct EsimdInt4SymGemm16x256DualKernel {
                 tr.template select<8, 1>(kp * 8) = raw.template select<8, 8>(kp).read();
             }
             esimd_simd<uint16_t, 128> sb16;
-            sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
-            sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            if constexpr (S4Ba) {
+                tr ^= uint8_t(0x88);
+                sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+                sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+            } else {
+                sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+                sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            }
             return sb16.template bit_cast_view<bf16>().read();
         };
 
@@ -1775,7 +1805,7 @@ struct EsimdInt4SymGemm16x256DualKernel {
 // C9-4: Single-barrier BK=256 (128B W burst) Split-K INT4Sym 16x256 GEMM for narrow-N,
 // large-K shapes (e.g. mlp_down N=6656 K=19968 -> 52 WGs=40.6% occ, o_proj 52 WGs) that
 // under-fill DG2's 2048 HW threads. Strictly 7-arg struct matching L0 ABI.
-template <bool ScaleBf16, int SplitK>
+template <bool ScaleBf16, int SplitK, bool S4Ba = false>
 struct EsimdInt4SymGemm16x256SplitKKernel {
     const bf16* A;
     const uint8_t* W;
@@ -1881,8 +1911,14 @@ struct EsimdInt4SymGemm16x256SplitKKernel {
                 tr.template select<8, 1>(kp * 8) = raw.template select<8, 8>(kp).read();
             }
             esimd_simd<uint16_t, 128> sb16;
-            sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
-            sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            if constexpr (S4Ba) {
+                tr ^= uint8_t(0x88);
+                sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+                sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+            } else {
+                sb16.template select<64, 2>(0) = esimd::convert<uint16_t>(tr >> uint8_t(4)) | uint16_t(0x4300);
+                sb16.template select<64, 2>(1) = esimd::convert<uint16_t>(tr & uint8_t(0xF)) | uint16_t(0x4300);
+            }
             return sb16.template bit_cast_view<bf16>().read();
         };
 
@@ -1961,7 +1997,7 @@ struct EsimdInt4SymGemm16x256SplitKKernel {
     }
 };
 
-template <bool ScaleBf16, int SplitK>
+template <bool ScaleBf16, int SplitK, bool S4Ba = false>
 struct EsimdInt4SymGemm16x128FactoredSplitKKernel {
     const bf16* A;
     const uint8_t* W;
@@ -1977,7 +2013,7 @@ struct EsimdInt4SymGemm16x128FactoredSplitKKernel {
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        run_int4sym_16x128_factored<ScaleBf16, false, SplitK>(it, A, W, S, nullptr, M, N, K, Part);
+        run_int4sym_16x128_factored<ScaleBf16, false, SplitK, S4Ba>(it, A, W, S, nullptr, M, N, K, Part);
     }
 };
 
@@ -2154,10 +2190,11 @@ void dispatch_4bit_gemm_eager(Context& ctx,
         ((reinterpret_cast<uintptr_t>(w_packed) & 63u) == 0) &&
         ((reinterpret_cast<uintptr_t>(a) & 31u) == 0) &&
         ((reinterpret_cast<uintptr_t>(scales) & 15u) == 0) && c_aligned16) {
-        if constexpr (Kind == QuantKind::INT4Sym) {
+        if constexpr (Kind == QuantKind::INT4Sym || Kind == QuantKind::INT4SymS4Ba) {
+            constexpr bool kS4Ba = (Kind == QuantKind::INT4SymS4Ba);
             const int grid_n = (N + 127) / 128;
             auto ndr = sycl::nd_range<1>(static_cast<size_t>(grid_n) * 16u, 16u);
-            q.parallel_for(ndr, EsimdInt4SymGemm16x256Kernel<ScaleBf16>{a, w_packed, scales, c, M, N, K});
+            q.parallel_for(ndr, EsimdInt4SymGemm16x256Kernel<ScaleBf16, kS4Ba>{a, w_packed, scales, c, M, N, K});
             return;
         }
     }
@@ -2165,11 +2202,12 @@ void dispatch_4bit_gemm_eager(Context& ctx,
         ((reinterpret_cast<uintptr_t>(w_packed) & 63u) == 0) &&
         ((reinterpret_cast<uintptr_t>(a) & 31u) == 0) && c_aligned16) {
         const int grid_n = (N + 127) / 128;
-        if constexpr (Kind == QuantKind::INT4Sym) {
+        if constexpr (Kind == QuantKind::INT4Sym || Kind == QuantKind::INT4SymS4Ba) {
+            constexpr bool kS4Ba = (Kind == QuantKind::INT4SymS4Ba);
             // C1m: Single-barrier BK=256 (128B W burst) beats SplitK=4 by 1.24-1.50x on mlp_down/o_proj/qkv.
             if (((K & 255) == 0) && (K >= 256) && ((reinterpret_cast<uintptr_t>(scales) & 15u) == 0)) {
                 auto ndr = sycl::nd_range<1>(static_cast<size_t>(grid_n) * 16u, 16u);
-                q.parallel_for(ndr, EsimdInt4SymGemm16x256Kernel<ScaleBf16>{a, w_packed, scales, c, M, N, K});
+                q.parallel_for(ndr, EsimdInt4SymGemm16x256Kernel<ScaleBf16, kS4Ba>{a, w_packed, scales, c, M, N, K});
                 return;
             }
             // SplitK=4 fallback for K % 256 != 0 narrow-N, large-K shapes.
@@ -2178,11 +2216,11 @@ void dispatch_4bit_gemm_eager(Context& ctx,
                 const int tot = M * N;
                 auto* part = static_cast<float*>(ctx.scratch_buffer(static_cast<size_t>(4) * static_cast<size_t>(tot) * sizeof(float)));
                 auto ndr = sycl::nd_range<1>(static_cast<size_t>(grid_n * 4) * 16u, 16u);
-                q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredSplitKKernel<ScaleBf16, 4>{a, w_packed, scales, M, N, K, part});
+                q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredSplitKKernel<ScaleBf16, 4, kS4Ba>{a, w_packed, scales, M, N, K, part});
                 q.parallel_for(sycl::range<1>(static_cast<size_t>((tot + 7) / 8)), Int4SymSplitKReduceVec8Kernel<4>{part, c, tot});
             } else {
                 auto ndr = sycl::nd_range<1>(static_cast<size_t>(grid_n) * 16u, 16u);
-                q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, false>{a, w_packed, scales, c, M, N, K});
+                q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, false, kS4Ba>{a, w_packed, scales, c, M, N, K});
             }
         } else {
             auto ndr = sycl::nd_range<1>(static_cast<size_t>(grid_n) * 16u, 16u);
@@ -2203,7 +2241,7 @@ void dispatch_4bit_gemm_eager(Context& ctx,
         return;
     }
 
-    if constexpr (Kind == QuantKind::INT4Sym) {
+    if constexpr (Kind == QuantKind::INT4Sym || Kind == QuantKind::INT4SymS4Ba) {
         // C5-1: Split off tiny M % 128 tails onto the 16x256/64x128 kernels instead of
         // wasting a full 128-row 128x256 wave (mlp_down_262: 2.69->2.19ms, mlp_down_170: 1.82->1.58ms).
         if (M > 128 && (M % 128) != 0 && ((K & 255) == 0) && (K >= 256) && ((N & 7) == 0) &&
@@ -2271,14 +2309,15 @@ void dispatch_4bit_swiglu_gemm_eager(sycl::queue& q,
         ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
         const int wgs = (ff_dim + 127) / 128;
         auto ndr = sycl::nd_range<1>(static_cast<size_t>(wgs) * 16u, 16u);
-        if constexpr (Kind == QuantKind::INT4Sym) {
-            q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, true>{a, w_packed, scales, out, M, ff_dim, K});
+        if constexpr (Kind == QuantKind::INT4Sym || Kind == QuantKind::INT4SymS4Ba) {
+            constexpr bool kS4Ba = (Kind == QuantKind::INT4SymS4Ba);
+            q.parallel_for(ndr, EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, true, kS4Ba>{a, w_packed, scales, out, M, ff_dim, K});
         } else {
             q.parallel_for(ndr, Esimd4BitGemm16x128Kernel<Kind, ScaleBf16, true>{a, w_packed, scales, out, M, ff_dim, K});
         }
         return;
     }
-    if constexpr (Kind == QuantKind::INT4Sym) {
+    if constexpr (Kind == QuantKind::INT4Sym || Kind == QuantKind::INT4SymS4Ba) {
         // C5-1: Split off tiny M % 128 <= 16 tails onto 16x128 fused SwiGLU instead of
         // wasting a full 128-row wave (mlp_gu_262: 3.67->3.07ms).
         if (M > 128 && (M % 128) != 0 && ((K & 127) == 0) && ((ff_dim & 7) == 0) &&
@@ -2347,7 +2386,7 @@ static bool append_nf4_16x128_l0_impl(Context& ctx,
     return true;
 }
 
-template <bool ScaleBf16, bool FusedSwiglu>
+template <bool ScaleBf16, bool FusedSwiglu, bool S4Ba = false>
 static bool append_int4_16x128_l0_impl(Context& ctx,
                                        ze_command_list_handle_t cmd_list,
                                        const uint8_t* w_packed,
@@ -2359,8 +2398,10 @@ static bool append_int4_16x128_l0_impl(Context& ctx,
                                        int K) {
     if constexpr (!FusedSwiglu) {
         if (((K & 255) == 0) && (K >= 256) && ((reinterpret_cast<uintptr_t>(scales) & 15u) == 0)) {
-            const char* key256 = ScaleBf16 ? "int4_gemm_16x256_b256_bf16" : "int4_gemm_16x256_b256_f32";
-            using Kernel256T = EsimdInt4SymGemm16x256Kernel<ScaleBf16>;
+            const char* key256 = S4Ba
+                ? (ScaleBf16 ? "int4_gemm_16x256_b256_bf16_s4ba" : "int4_gemm_16x256_b256_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x256_b256_bf16" : "int4_gemm_16x256_b256_f32");
+            using Kernel256T = EsimdInt4SymGemm16x256Kernel<ScaleBf16, S4Ba>;
             if (false) {
                 ctx.sycl_queue().parallel_for(
                     sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
@@ -2387,9 +2428,11 @@ static bool append_int4_16x128_l0_impl(Context& ctx,
         }
     }
     const char* key = FusedSwiglu
-        ? (ScaleBf16 ? "int4_gemm_16x128_fact_sw_bf16" : "int4_gemm_16x128_fact_sw_f32")
-        : (ScaleBf16 ? "int4_gemm_16x128_fact_bf16" : "int4_gemm_16x128_fact_f32");
-    using KernelT = EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, FusedSwiglu>;
+        ? (S4Ba ? (ScaleBf16 ? "int4_gemm_16x128_fact_sw_bf16_s4ba" : "int4_gemm_16x128_fact_sw_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x128_fact_sw_bf16" : "int4_gemm_16x128_fact_sw_f32"))
+        : (S4Ba ? (ScaleBf16 ? "int4_gemm_16x128_fact_bf16_s4ba" : "int4_gemm_16x128_fact_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x128_fact_bf16" : "int4_gemm_16x128_fact_f32"));
+    using KernelT = EsimdInt4SymGemm16x128FactoredKernel<ScaleBf16, FusedSwiglu, S4Ba>;
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 7).ze_kernel;
     if (zeKernelSetArgumentValue(zk, 0, sizeof(a), &a) != ZE_RESULT_SUCCESS ||
         zeKernelSetArgumentValue(zk, 1, sizeof(w_packed), &w_packed) != ZE_RESULT_SUCCESS ||
@@ -2410,7 +2453,7 @@ static bool append_int4_16x128_l0_impl(Context& ctx,
     return true;
 }
 
-template <bool ScaleBf16, int SplitK>
+template <bool ScaleBf16, int SplitK, bool S4Ba = false>
 static bool append_int4_16x256_splitk_l0_impl(Context& ctx,
                                               ze_command_list_handle_t cmd_list,
                                               const uint8_t* w_packed,
@@ -2422,9 +2465,11 @@ static bool append_int4_16x256_splitk_l0_impl(Context& ctx,
                                               int N,
                                               int K) {
     const char* key = (SplitK == 2)
-        ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16" : "int4_gemm_16x256_b256_sk2_f32")
-        : (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16" : "int4_gemm_16x256_b256_sk4_f32");
-    using KernelT = EsimdInt4SymGemm16x256SplitKKernel<ScaleBf16, SplitK>;
+        ? (S4Ba ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16_s4ba" : "int4_gemm_16x256_b256_sk2_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16" : "int4_gemm_16x256_b256_sk2_f32"))
+        : (S4Ba ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16_s4ba" : "int4_gemm_16x256_b256_sk4_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16" : "int4_gemm_16x256_b256_sk4_f32"));
+    using KernelT = EsimdInt4SymGemm16x256SplitKKernel<ScaleBf16, SplitK, S4Ba>;
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
@@ -2476,7 +2521,7 @@ static bool append_int4_16x256_splitk_l0_impl(Context& ctx,
     return true;
 }
 
-template <bool ScaleBf16>
+template <bool ScaleBf16, bool S4Ba = false>
 static bool append_int4_16x128_splitk_l0_impl(Context& ctx,
                                               ze_command_list_handle_t cmd_list,
                                               const uint8_t* w_packed,
@@ -2487,8 +2532,10 @@ static bool append_int4_16x128_splitk_l0_impl(Context& ctx,
                                               int M,
                                               int N,
                                               int K) {
-    const char* key = ScaleBf16 ? "int4_gemm_16x128_fact_sk4_bf16" : "int4_gemm_16x128_fact_sk4_f32";
-    using KernelT = EsimdInt4SymGemm16x128FactoredSplitKKernel<ScaleBf16, 4>;
+    const char* key = S4Ba
+        ? (ScaleBf16 ? "int4_gemm_16x128_fact_sk4_bf16_s4ba" : "int4_gemm_16x128_fact_sk4_f32_s4ba")
+        : (ScaleBf16 ? "int4_gemm_16x128_fact_sk4_bf16" : "int4_gemm_16x128_fact_sk4_f32");
+    using KernelT = EsimdInt4SymGemm16x128FactoredSplitKKernel<ScaleBf16, 4, S4Ba>;
     ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<KernelT>(ctx, key, 7).ze_kernel;
     if (zeKernelSetArgumentValue(zk, 0, sizeof(a), &a) != ZE_RESULT_SUCCESS ||
         zeKernelSetArgumentValue(zk, 1, sizeof(w_packed), &w_packed) != ZE_RESULT_SUCCESS ||
@@ -2752,10 +2799,20 @@ void gemm_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
 
 void gemm_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
                                    const TensorView& W_packed, const TensorView& scales,
-                                   const TensorView& Out, int group_size) {
+                                   const TensorView& Out, int group_size, bool s4_ba) {
     int M = 0, ff_dim = 0, K = 0;
     validate_4bit_swiglu_gemm("gemm_int4_gate_up_swiglu_bf16", A, W_packed, scales, Out, group_size, M, ff_dim, K);
     auto& q = ctx.sycl_queue();
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            dispatch_4bit_swiglu_gemm_eager<QuantKind::INT4SymS4Ba, true>(
+                q, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), Out.ptr<bf16>(), M, ff_dim, K);
+        } else {
+            dispatch_4bit_swiglu_gemm_eager<QuantKind::INT4SymS4Ba, false>(
+                q, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), Out.ptr<bf16>(), M, ff_dim, K);
+        }
+        return;
+    }
     if (scales.dtype == DType::BF16) {
         dispatch_4bit_swiglu_gemm_eager<QuantKind::INT4Sym, true>(
             q, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), Out.ptr<bf16>(), M, ff_dim, K);
@@ -2837,7 +2894,7 @@ bool append_gemm_int4_16x128_l0(Context& ctx,
                                 const TensorView& scales,
                                 const TensorView& x,
                                 const TensorView& y,
-                                int group_size) {
+                                int group_size, bool s4_ba) {
     if (!cmd_list || group_size != 64 || !W_packed.valid() || !scales.valid() || !x.valid() || !y.valid()) return false;
     if (x.ndim != 2 || y.ndim != 2 || W_packed.ndim != 2) return false;
     const int M = static_cast<int>(x.shape[0]);
@@ -2853,6 +2910,15 @@ bool append_gemm_int4_16x128_l0(Context& ctx,
         ((reinterpret_cast<uintptr_t>(yp) & 15u) != 0)) {
         return false;
     }
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            return append_int4_16x128_l0_impl<true, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
+        }
+        if (scales.dtype == DType::F32) {
+            return append_int4_16x128_l0_impl<false, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
+        }
+        return false;
+    }
     if (scales.dtype == DType::BF16) {
         return append_int4_16x128_l0_impl<true, false>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
     }
@@ -2862,7 +2928,7 @@ bool append_gemm_int4_16x128_l0(Context& ctx,
     return false;
 }
 
-template <bool ScaleBf16, int SplitK>
+template <bool ScaleBf16, int SplitK, bool S4Ba = false>
 static bool append_int4_16x256_splitk_pnrnr_l0_impl(Context& ctx,
                                                     ze_command_list_handle_t cmd_list,
                                                     const uint8_t* w_packed,
@@ -2879,9 +2945,11 @@ static bool append_int4_16x256_splitk_pnrnr_l0_impl(Context& ctx,
                                                     int N,
                                                     int K) {
     const char* key = (SplitK == 2)
-        ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16" : "int4_gemm_16x256_b256_sk2_f32")
-        : (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16" : "int4_gemm_16x256_b256_sk4_f32");
-    using KernelT = EsimdInt4SymGemm16x256SplitKKernel<ScaleBf16, SplitK>;
+        ? (S4Ba ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16_s4ba" : "int4_gemm_16x256_b256_sk2_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x256_b256_sk2_bf16" : "int4_gemm_16x256_b256_sk2_f32"))
+        : (S4Ba ? (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16_s4ba" : "int4_gemm_16x256_b256_sk4_f32_s4ba")
+                : (ScaleBf16 ? "int4_gemm_16x256_b256_sk4_bf16" : "int4_gemm_16x256_b256_sk4_f32"));
+    using KernelT = EsimdInt4SymGemm16x256SplitKKernel<ScaleBf16, SplitK, S4Ba>;
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
@@ -2951,7 +3019,8 @@ bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(Context& ctx,
                                                      float next_eps,
                                                      float* part_scratch,
                                                      size_t part_scratch_bytes,
-                                                     int group_size) {
+                                                     int group_size,
+                                                     bool s4_ba) {
     if (!cmd_list || group_size != 64 || !W_packed.valid() || !scales.valid() || !x.valid() ||
         !hidden || !post_w || !next_w || !norm_out || !part_scratch) {
         return false;
@@ -2989,11 +3058,21 @@ bool append_gemm_int4_16x256_splitk_post_norm_rms_l0(Context& ctx,
         return false;
     }
     if (s_b256_sk == 2) {
-        if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 2>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-        if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 2>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        if (s4_ba) {
+            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 2, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 2, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        } else {
+            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 2, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 2, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        }
     } else {
-        if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 4>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
-        if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 4>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        if (s4_ba) {
+            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 4, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 4, true>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        } else {
+            if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_pnrnr_l0_impl<true, 4, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+            if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_pnrnr_l0_impl<false, 4, false>(ctx, cmd_list, wp, scales.data, xp, hidden, post_w, next_w, norm_out, post_eps, next_eps, part_scratch, M, N, K);
+        }
     }
     return false;
 }
@@ -3006,7 +3085,7 @@ bool append_gemm_int4_16x128_splitk_l0(Context& ctx,
                                        const TensorView& y,
                                        float* part_scratch,
                                        size_t part_scratch_bytes,
-                                       int group_size) {
+                                       int group_size, bool s4_ba) {
     if (!cmd_list || group_size != 64 || !W_packed.valid() || !scales.valid() || !x.valid() || !y.valid()) return false;
     if (x.ndim != 2 || y.ndim != 2 || W_packed.ndim != 2) return false;
     const int M = static_cast<int>(x.shape[0]);
@@ -3046,12 +3125,31 @@ bool append_gemm_int4_16x128_splitk_l0(Context& ctx,
         if (s_b256_sk > 1 && part_scratch && part_scratch_bytes >= need_sk &&
             grid_n_256 <= 64 && (K >= s_b256_sk_min_k) && (((M * N) & 7) == 0)) {
             if (s_b256_sk == 2) {
-                if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 2>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
-                if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 2>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                if (s4_ba) {
+                    if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 2, true>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                    if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 2, true>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                } else {
+                    if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 2, false>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                    if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 2, false>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                }
             } else {
-                if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 4>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
-                if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 4>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                if (s4_ba) {
+                    if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 4, true>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                    if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 4, true>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                } else {
+                    if (scales.dtype == DType::BF16) return append_int4_16x256_splitk_l0_impl<true, 4, false>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                    if (scales.dtype == DType::F32)  return append_int4_16x256_splitk_l0_impl<false, 4, false>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+                }
             }
+        }
+        if (s4_ba) {
+            if (scales.dtype == DType::BF16) {
+                return append_int4_16x128_l0_impl<true, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
+            }
+            if (scales.dtype == DType::F32) {
+                return append_int4_16x128_l0_impl<false, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
+            }
+            return false;
         }
         if (scales.dtype == DType::BF16) {
             return append_int4_16x128_l0_impl<true, false>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
@@ -3066,11 +3164,29 @@ bool append_gemm_int4_16x128_splitk_l0(Context& ctx,
     const bool use_sk4 = part_scratch && part_scratch_bytes >= need_bytes &&
                          (K >= 6144) && (grid_n <= 64) && ((K >> 7) >= 16) && (((M * N) & 7) == 0);
     if (use_sk4) {
+        if (s4_ba) {
+            if (scales.dtype == DType::BF16) {
+                return append_int4_16x128_splitk_l0_impl<true, true>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+            }
+            if (scales.dtype == DType::F32) {
+                return append_int4_16x128_splitk_l0_impl<false, true>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+            }
+            return false;
+        }
         if (scales.dtype == DType::BF16) {
             return append_int4_16x128_splitk_l0_impl<true>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
         }
         if (scales.dtype == DType::F32) {
             return append_int4_16x128_splitk_l0_impl<false>(ctx, cmd_list, wp, scales.data, xp, yp, part_scratch, M, N, K);
+        }
+        return false;
+    }
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            return append_int4_16x128_l0_impl<true, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
+        }
+        if (scales.dtype == DType::F32) {
+            return append_int4_16x128_l0_impl<false, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, M, N, K);
         }
         return false;
     }
@@ -3089,7 +3205,7 @@ bool append_gemm_int4_gate_up_swiglu_16x128_l0(Context& ctx,
                                                const TensorView& scales,
                                                const TensorView& x,
                                                const TensorView& y,
-                                               int group_size) {
+                                               int group_size, bool s4_ba) {
     if (!cmd_list || group_size != 64 || !W_packed.valid() || !scales.valid() || !x.valid() || !y.valid()) return false;
     if (x.ndim != 2 || y.ndim != 2 || W_packed.ndim != 2) return false;
     const int M = static_cast<int>(x.shape[0]);
@@ -3105,6 +3221,15 @@ bool append_gemm_int4_gate_up_swiglu_16x128_l0(Context& ctx,
     if (((reinterpret_cast<uintptr_t>(wp) & 63u) != 0) ||
         ((reinterpret_cast<uintptr_t>(xp) & 31u) != 0) ||
         ((reinterpret_cast<uintptr_t>(yp) & 15u) != 0)) {
+        return false;
+    }
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            return append_int4_16x128_l0_impl<true, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, M, ff_dim, K);
+        }
+        if (scales.dtype == DType::F32) {
+            return append_int4_16x128_l0_impl<false, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, M, ff_dim, K);
+        }
         return false;
     }
     if (scales.dtype == DType::BF16) {
@@ -3156,14 +3281,16 @@ bool append_swiglu_rows_bf16_l0(Context& ctx,
     return true;
 }
 
-template <bool ScaleBf16>
+template <bool ScaleBf16, bool S4Ba = false>
 static bool append_gemm_int4_dual_16x256_l0_impl(Context& ctx, ze_command_list_handle_t cmd_list,
                                                  const bf16* a,
                                                  const uint8_t* w0, const void* s0, bf16* c0, int N0,
                                                  const uint8_t* w1, const void* s1, bf16* c1, int N1,
                                                  int M, int K) {
-    const char* key = ScaleBf16 ? "int4_gemm_16x256_dual_bf16" : "int4_gemm_16x256_dual_f32";
-    using KernelT = EsimdInt4SymGemm16x256DualKernel<ScaleBf16>;
+    const char* key = S4Ba
+        ? (ScaleBf16 ? "int4_gemm_16x256_dual_bf16_s4ba" : "int4_gemm_16x256_dual_f32_s4ba")
+        : (ScaleBf16 ? "int4_gemm_16x256_dual_bf16" : "int4_gemm_16x256_dual_f32");
+    using KernelT = EsimdInt4SymGemm16x256DualKernel<ScaleBf16, S4Ba>;
     if (false) {
         ctx.sycl_queue().parallel_for(
             sycl::nd_range<1>(sycl::range<1>(16), sycl::range<1>(16)),
@@ -3199,7 +3326,7 @@ static bool append_gemm_int4_dual_16x256_l0_impl(Context& ctx, ze_command_list_h
 bool append_gemm_int4_dual_16x256_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& W0, const TensorView& S0, const TensorView& C0,
                                      const TensorView& W1, const TensorView& S1, const TensorView& C1,
-                                     const TensorView& x, int group_size) {
+                                     const TensorView& x, int group_size, bool s4_ba) {
     if (!cmd_list || group_size != 64 || !W0.valid() || !S0.valid() || !C0.valid() ||
         !W1.valid() || !S1.valid() || !C1.valid() || !x.valid()) return false;
     if (S0.dtype != S1.dtype) return false;
@@ -3222,6 +3349,15 @@ bool append_gemm_int4_dual_16x256_l0(Context& ctx, ze_command_list_handle_t cmd_
         ((reinterpret_cast<uintptr_t>(S1.data) & 15u) != 0) ||
         ((reinterpret_cast<uintptr_t>(c0) & 15u) != 0) ||
         ((reinterpret_cast<uintptr_t>(c1) & 15u) != 0)) {
+        return false;
+    }
+    if (s4_ba) {
+        if (S0.dtype == DType::BF16) {
+            return append_gemm_int4_dual_16x256_l0_impl<true, true>(ctx, cmd_list, a, w0, S0.data, c0, N0, w1, S1.data, c1, N1, M, K);
+        }
+        if (S0.dtype == DType::F32) {
+            return append_gemm_int4_dual_16x256_l0_impl<false, true>(ctx, cmd_list, a, w0, S0.data, c0, N0, w1, S1.data, c1, N1, M, K);
+        }
         return false;
     }
     if (S0.dtype == DType::BF16) {
@@ -3292,13 +3428,23 @@ std::string append_gemm_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
 
 bool try_esimd_int4_gemm_bf16(Context& ctx, const TensorView& A,
                               const TensorView& W_packed, const TensorView& scales,
-                              const TensorView& C, int group_size) {
+                              const TensorView& C, int group_size, bool s4_ba) {
     if (!nf4_esimd_gemm_eligible(A, W_packed, scales, C, group_size)) {
         return false;
     }
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(W_packed.shape[0]);
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            dispatch_4bit_gemm_eager<QuantKind::INT4SymS4Ba, true>(
+                ctx, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
+        } else {
+            dispatch_4bit_gemm_eager<QuantKind::INT4SymS4Ba, false>(
+                ctx, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
+        }
+        return true;
+    }
     if (scales.dtype == DType::BF16) {
         dispatch_4bit_gemm_eager<QuantKind::INT4Sym, true>(
             ctx, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
@@ -3312,13 +3458,23 @@ bool try_esimd_int4_gemm_bf16(Context& ctx, const TensorView& A,
 bool try_append_esimd_int4_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                         const TensorView& A, const TensorView& W_packed,
                                         const TensorView& scales, const TensorView& C,
-                                        int group_size, std::string& label_out) {
+                                        int group_size, std::string& label_out, bool s4_ba) {
     if (!nf4_esimd_gemm_eligible(A, W_packed, scales, C, group_size)) {
         return false;
     }
     const int M = static_cast<int>(A.shape[0]);
     const int K = static_cast<int>(A.shape[1]);
     const int N = static_cast<int>(W_packed.shape[0]);
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            label_out = dispatch_4bit_gemm_l0<QuantKind::INT4SymS4Ba, true>(
+                ctx, cmd_list, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
+        } else {
+            label_out = dispatch_4bit_gemm_l0<QuantKind::INT4SymS4Ba, false>(
+                ctx, cmd_list, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
+        }
+        return true;
+    }
     if (scales.dtype == DType::BF16) {
         label_out = dispatch_4bit_gemm_l0<QuantKind::INT4Sym, true>(
             ctx, cmd_list, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), C.ptr<bf16>(), M, N, K);
@@ -3332,9 +3488,17 @@ bool try_append_esimd_int4_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t c
 std::string append_gemm_int4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                                     const TensorView& A, const TensorView& W_packed,
                                                     const TensorView& scales, const TensorView& Out,
-                                                    int group_size) {
+                                                    int group_size, bool s4_ba) {
     int M = 0, ff_dim = 0, K = 0;
     validate_4bit_swiglu_gemm("gemm_int4_gate_up_swiglu_bf16", A, W_packed, scales, Out, group_size, M, ff_dim, K);
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            return dispatch_4bit_swiglu_gemm_l0<QuantKind::INT4SymS4Ba, true>(
+                ctx, cmd_list, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), Out.ptr<bf16>(), M, ff_dim, K);
+        }
+        return dispatch_4bit_swiglu_gemm_l0<QuantKind::INT4SymS4Ba, false>(
+            ctx, cmd_list, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), Out.ptr<bf16>(), M, ff_dim, K);
+    }
     if (scales.dtype == DType::BF16) {
         return dispatch_4bit_swiglu_gemm_l0<QuantKind::INT4Sym, true>(
             ctx, cmd_list, W_packed.ptr<uint8_t>(), scales.data, A.ptr<bf16>(), Out.ptr<bf16>(), M, ff_dim, K);

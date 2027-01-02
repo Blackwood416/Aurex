@@ -1991,7 +1991,7 @@ std::string dispatch_esimd_gate_up_l0_rows(Context& ctx, ze_command_list_handle_
 // Symmetric INT4 (q in [-8, 7], stored as q+8; high nibble=even, low=odd).
 // Eliminates the 256-entry SLM LUT and every slm_gather compared to NF4.
 
-template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ScaleBf16>
+template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ScaleBf16, bool S4Ba = false>
 SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gemv_body(
     sycl::nd_item<1> it,
     const uint8_t* W_packed,
@@ -2069,10 +2069,15 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gemv_body(
             const int k = k_base + (sub << 6);
             const float sc = scv[sub];
             esimd_simd<uint8_t, 32> raw = wb.template select<32, 1>(sub * 32).read();
-            esimd_simd<float, 32> we =
-                esimd::convert<float>(esimd::convert<int16_t>(raw >> uint8_t(4)) - int16_t(8));
-            esimd_simd<float, 32> wo =
-                esimd::convert<float>(esimd::convert<int16_t>(raw & uint8_t(0xF)) - int16_t(8));
+            esimd_simd<float, 32> we, wo;
+            if constexpr (S4Ba) {
+                raw ^= uint8_t(0x88);
+                we = esimd::convert<float>(esimd::convert<int16_t>(raw & uint8_t(0xF)) - int16_t(8));
+                wo = esimd::convert<float>(esimd::convert<int16_t>(raw >> uint8_t(4)) - int16_t(8));
+            } else {
+                we = esimd::convert<float>(esimd::convert<int16_t>(raw >> uint8_t(4)) - int16_t(8));
+                wo = esimd::convert<float>(esimd::convert<int16_t>(raw & uint8_t(0xF)) - int16_t(8));
+            }
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
                 esimd_simd<bf16, 64> x64 =
@@ -2181,7 +2186,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gemv_body(
     }
 }
 
-template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ScaleBf16>
+template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ScaleBf16, bool S4Ba = false>
 struct EsimdInt4SymGemvKernel {
     const uint8_t* W_packed;
     const void* scales;
@@ -2191,12 +2196,12 @@ struct EsimdInt4SymGemvKernel {
     int K;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        esimd_int4_sym_gemv_body<RowsPerWG, KSplit, BlockBytes, StaticRows, ScaleBf16>(
+        esimd_int4_sym_gemv_body<RowsPerWG, KSplit, BlockBytes, StaticRows, ScaleBf16, S4Ba>(
             it, W_packed, scales, X, Y, N, K);
     }
 };
 
-template <int RowsPerWG, int KSplit, int StaticRows, bool ScaleBf16>
+template <int RowsPerWG, int KSplit, int StaticRows, bool ScaleBf16, bool S4Ba = false>
 SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gate_up_swiglu_body(
     sycl::nd_item<1> it,
     const uint8_t* W_packed,
@@ -2279,14 +2284,20 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gate_up_swiglu_body(
             const float usc = uscv[sub];
             esimd_simd<uint8_t, 32> graw = gwb.template select<32, 1>(sub * 32).read();
             esimd_simd<uint8_t, 32> uraw = uwb.template select<32, 1>(sub * 32).read();
-            esimd_simd<float, 32> gwe =
-                esimd::convert<float>(esimd::convert<int16_t>(graw >> uint8_t(4)) - int16_t(8));
-            esimd_simd<float, 32> gwo =
-                esimd::convert<float>(esimd::convert<int16_t>(graw & uint8_t(0xF)) - int16_t(8));
-            esimd_simd<float, 32> uwe =
-                esimd::convert<float>(esimd::convert<int16_t>(uraw >> uint8_t(4)) - int16_t(8));
-            esimd_simd<float, 32> uwo =
-                esimd::convert<float>(esimd::convert<int16_t>(uraw & uint8_t(0xF)) - int16_t(8));
+            esimd_simd<float, 32> gwe, gwo, uwe, uwo;
+            if constexpr (S4Ba) {
+                graw ^= uint8_t(0x88);
+                uraw ^= uint8_t(0x88);
+                gwe = esimd::convert<float>(esimd::convert<int16_t>(graw & uint8_t(0xF)) - int16_t(8));
+                gwo = esimd::convert<float>(esimd::convert<int16_t>(graw >> uint8_t(4)) - int16_t(8));
+                uwe = esimd::convert<float>(esimd::convert<int16_t>(uraw & uint8_t(0xF)) - int16_t(8));
+                uwo = esimd::convert<float>(esimd::convert<int16_t>(uraw >> uint8_t(4)) - int16_t(8));
+            } else {
+                gwe = esimd::convert<float>(esimd::convert<int16_t>(graw >> uint8_t(4)) - int16_t(8));
+                gwo = esimd::convert<float>(esimd::convert<int16_t>(graw & uint8_t(0xF)) - int16_t(8));
+                uwe = esimd::convert<float>(esimd::convert<int16_t>(uraw >> uint8_t(4)) - int16_t(8));
+                uwo = esimd::convert<float>(esimd::convert<int16_t>(uraw & uint8_t(0xF)) - int16_t(8));
+            }
 #pragma unroll
             for (int r = 0; r < StaticRows; ++r) {
                 esimd_simd<bf16, 64> x64 =
@@ -2411,7 +2422,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_int4_sym_gate_up_swiglu_body(
     }
 }
 
-template <int RowsPerWG, int KSplit, int StaticRows, bool ScaleBf16>
+template <int RowsPerWG, int KSplit, int StaticRows, bool ScaleBf16, bool S4Ba = false>
 struct EsimdInt4SymGateUpSwigluKernel {
     const uint8_t* W_packed;
     const void* scales;
@@ -2421,67 +2432,67 @@ struct EsimdInt4SymGateUpSwigluKernel {
     int K;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        esimd_int4_sym_gate_up_swiglu_body<RowsPerWG, KSplit, StaticRows, ScaleBf16>(
+        esimd_int4_sym_gate_up_swiglu_body<RowsPerWG, KSplit, StaticRows, ScaleBf16, S4Ba>(
             it, W_packed, scales, X, Y, ff_dim, K);
     }
 };
 
-template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ScaleBf16>
+template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ScaleBf16, bool S4Ba = false>
 void launch_esimd_int4_gemv_eager(sycl::queue& q, const uint8_t* wp, const void* sp,
                                   const bf16* xp, bf16* yp, int N, int K) {
     constexpr int kWg = RowsPerWG * KSplit;
     const size_t wgs = static_cast<size_t>((N + RowsPerWG - 1) / RowsPerWG);
     q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(wgs * kWg), sycl::range<1>(kWg)),
-        EsimdInt4SymGemvKernel<RowsPerWG, KSplit, BlockBytes, StaticRows, ScaleBf16>{wp, sp, xp, yp, N, K});
+        EsimdInt4SymGemvKernel<RowsPerWG, KSplit, BlockBytes, StaticRows, ScaleBf16, S4Ba>{wp, sp, xp, yp, N, K});
 }
 
-template <int StaticRows, bool ScaleBf16>
+template <int StaticRows, bool ScaleBf16, bool S4Ba = false>
 void dispatch_esimd_int4_gemv_eager_rows(sycl::queue& q, const uint8_t* wp, const void* sp,
                                          const bf16* xp, bf16* yp, int N, int K) {
     if constexpr (StaticRows == 1) {
         if ((K & 511) == 0) {
             const int total_blks = K >> 9;
             if (N <= 8192 && K >= 10240 && total_blks >= 4) {
-                launch_esimd_int4_gemv_eager<8, 4, 256, 1, ScaleBf16>(q, wp, sp, xp, yp, N, K);
+                launch_esimd_int4_gemv_eager<8, 4, 256, 1, ScaleBf16, S4Ba>(q, wp, sp, xp, yp, N, K);
             } else if (N >= 12288 && K >= 4096 && total_blks >= 2) {
-                launch_esimd_int4_gemv_eager<16, 2, 256, 1, ScaleBf16>(q, wp, sp, xp, yp, N, K);
+                launch_esimd_int4_gemv_eager<16, 2, 256, 1, ScaleBf16, S4Ba>(q, wp, sp, xp, yp, N, K);
             } else if (K >= 4096 && total_blks >= 2) {
-                launch_esimd_int4_gemv_eager<32, 2, 256, 1, ScaleBf16>(q, wp, sp, xp, yp, N, K);
+                launch_esimd_int4_gemv_eager<32, 2, 256, 1, ScaleBf16, S4Ba>(q, wp, sp, xp, yp, N, K);
             } else {
-                launch_esimd_int4_gemv_eager<64, 1, 256, 1, ScaleBf16>(q, wp, sp, xp, yp, N, K);
+                launch_esimd_int4_gemv_eager<64, 1, 256, 1, ScaleBf16, S4Ba>(q, wp, sp, xp, yp, N, K);
             }
         } else {
             const int total_blks = K >> 8;
             if (K >= 4096 && total_blks >= 2) {
-                launch_esimd_int4_gemv_eager<32, 2, 128, 1, ScaleBf16>(q, wp, sp, xp, yp, N, K);
+                launch_esimd_int4_gemv_eager<32, 2, 128, 1, ScaleBf16, S4Ba>(q, wp, sp, xp, yp, N, K);
             } else {
-                launch_esimd_int4_gemv_eager<64, 1, 128, 1, ScaleBf16>(q, wp, sp, xp, yp, N, K);
+                launch_esimd_int4_gemv_eager<64, 1, 128, 1, ScaleBf16, S4Ba>(q, wp, sp, xp, yp, N, K);
             }
         }
     } else {
         const int total_blks = K >> 8;
         if (K >= 4096 && total_blks >= 2) {
-            launch_esimd_int4_gemv_eager<32, 2, 128, StaticRows, ScaleBf16>(q, wp, sp, xp, yp, N, K);
+            launch_esimd_int4_gemv_eager<32, 2, 128, StaticRows, ScaleBf16, S4Ba>(q, wp, sp, xp, yp, N, K);
         } else {
-            launch_esimd_int4_gemv_eager<64, 1, 128, StaticRows, ScaleBf16>(q, wp, sp, xp, yp, N, K);
+            launch_esimd_int4_gemv_eager<64, 1, 128, StaticRows, ScaleBf16, S4Ba>(q, wp, sp, xp, yp, N, K);
         }
     }
 }
 
-template <int StaticRows, bool ScaleBf16>
+template <int StaticRows, bool ScaleBf16, bool S4Ba = false>
 void dispatch_esimd_int4_gate_up_eager_rows(sycl::queue& q, const uint8_t* wp, const void* sp,
                                             const bf16* xp, bf16* yp, int ff_dim, int K) {
     if (ff_dim <= 1024 && (K >> 8) >= 4) {
         const size_t wgs = static_cast<size_t>((ff_dim + 7) / 8);
         q.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32)),
-            EsimdInt4SymGateUpSwigluKernel<8, 4, StaticRows, ScaleBf16>{wp, sp, xp, yp, ff_dim, K});
+            EsimdInt4SymGateUpSwigluKernel<8, 4, StaticRows, ScaleBf16, S4Ba>{wp, sp, xp, yp, ff_dim, K});
     } else {
         const size_t wgs = static_cast<size_t>((ff_dim + 63) / 64);
         q.parallel_for(
             sycl::nd_range<1>(sycl::range<1>(wgs * 64), sycl::range<1>(64)),
-            EsimdInt4SymGateUpSwigluKernel<64, 1, StaticRows, ScaleBf16>{wp, sp, xp, yp, ff_dim, K});
+            EsimdInt4SymGateUpSwigluKernel<64, 1, StaticRows, ScaleBf16, S4Ba>{wp, sp, xp, yp, ff_dim, K});
     }
 }
 
@@ -2507,20 +2518,20 @@ std::string append_esimd_int4_kernel_l0(Context& ctx, ze_command_list_handle_t c
     return key;
 }
 
-template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ScaleBf16>
+template <int RowsPerWG, int KSplit, int BlockBytes, int StaticRows, bool ScaleBf16, bool S4Ba = false>
 std::string launch_esimd_int4_gemv_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                       const uint8_t* wp, const void* sp,
                                       const bf16* xp, bf16* yp, int N, int K) {
     const std::string key =
         "esimd_int4sym_" + std::to_string(BlockBytes) + "_" + std::to_string(RowsPerWG) + "k" +
         std::to_string(KSplit) + "_r" + std::to_string(StaticRows) +
-        (ScaleBf16 ? "_bf16" : "_f32");
+        (ScaleBf16 ? "_bf16" : "_f32") + (S4Ba ? "_s4ba" : "");
     return append_esimd_int4_kernel_l0<
-        EsimdInt4SymGemvKernel<RowsPerWG, KSplit, BlockBytes, StaticRows, ScaleBf16>,
+        EsimdInt4SymGemvKernel<RowsPerWG, KSplit, BlockBytes, StaticRows, ScaleBf16, S4Ba>,
         RowsPerWG, KSplit>(ctx, cmd_list, key, wp, sp, xp, yp, N, K);
 }
 
-template <int StaticRows, bool ScaleBf16>
+template <int StaticRows, bool ScaleBf16, bool S4Ba = false>
 std::string dispatch_esimd_int4_gemv_l0_rows(Context& ctx, ze_command_list_handle_t cmd_list,
                                              const uint8_t* wp, const void* sp,
                                              const bf16* xp, bf16* yp, int N, int K) {
@@ -2528,42 +2539,43 @@ std::string dispatch_esimd_int4_gemv_l0_rows(Context& ctx, ze_command_list_handl
         if ((K & 511) == 0) {
             const int total_blks = K >> 9;
             if (N <= 8192 && K >= 10240 && total_blks >= 4) {
-                return launch_esimd_int4_gemv_l0<8, 4, 256, 1, ScaleBf16>(ctx, cmd_list, wp, sp, xp, yp, N, K);
+                return launch_esimd_int4_gemv_l0<8, 4, 256, 1, ScaleBf16, S4Ba>(ctx, cmd_list, wp, sp, xp, yp, N, K);
             }
             if (N >= 12288 && K >= 4096 && total_blks >= 2) {
-                return launch_esimd_int4_gemv_l0<16, 2, 256, 1, ScaleBf16>(ctx, cmd_list, wp, sp, xp, yp, N, K);
+                return launch_esimd_int4_gemv_l0<16, 2, 256, 1, ScaleBf16, S4Ba>(ctx, cmd_list, wp, sp, xp, yp, N, K);
             }
             if (K >= 4096 && total_blks >= 2) {
-                return launch_esimd_int4_gemv_l0<32, 2, 256, 1, ScaleBf16>(ctx, cmd_list, wp, sp, xp, yp, N, K);
+                return launch_esimd_int4_gemv_l0<32, 2, 256, 1, ScaleBf16, S4Ba>(ctx, cmd_list, wp, sp, xp, yp, N, K);
             }
-            return launch_esimd_int4_gemv_l0<64, 1, 256, 1, ScaleBf16>(ctx, cmd_list, wp, sp, xp, yp, N, K);
+            return launch_esimd_int4_gemv_l0<64, 1, 256, 1, ScaleBf16, S4Ba>(ctx, cmd_list, wp, sp, xp, yp, N, K);
         }
         const int total_blks = K >> 8;
         if (K >= 4096 && total_blks >= 2) {
-            return launch_esimd_int4_gemv_l0<32, 2, 128, 1, ScaleBf16>(ctx, cmd_list, wp, sp, xp, yp, N, K);
+            return launch_esimd_int4_gemv_l0<32, 2, 128, 1, ScaleBf16, S4Ba>(ctx, cmd_list, wp, sp, xp, yp, N, K);
         }
-        return launch_esimd_int4_gemv_l0<64, 1, 128, 1, ScaleBf16>(ctx, cmd_list, wp, sp, xp, yp, N, K);
+        return launch_esimd_int4_gemv_l0<64, 1, 128, 1, ScaleBf16, S4Ba>(ctx, cmd_list, wp, sp, xp, yp, N, K);
     } else {
         const int total_blks = K >> 8;
         if (K >= 4096 && total_blks >= 2) {
-            return launch_esimd_int4_gemv_l0<32, 2, 128, StaticRows, ScaleBf16>(ctx, cmd_list, wp, sp, xp, yp, N, K);
+            return launch_esimd_int4_gemv_l0<32, 2, 128, StaticRows, ScaleBf16, S4Ba>(ctx, cmd_list, wp, sp, xp, yp, N, K);
         }
-        return launch_esimd_int4_gemv_l0<64, 1, 128, StaticRows, ScaleBf16>(ctx, cmd_list, wp, sp, xp, yp, N, K);
+        return launch_esimd_int4_gemv_l0<64, 1, 128, StaticRows, ScaleBf16, S4Ba>(ctx, cmd_list, wp, sp, xp, yp, N, K);
     }
 }
 
-template <int StaticRows, bool ScaleBf16>
+template <int StaticRows, bool ScaleBf16, bool S4Ba = false>
 std::string dispatch_esimd_int4_gate_up_l0_rows(Context& ctx, ze_command_list_handle_t cmd_list,
                                                 const uint8_t* wp, const void* sp,
                                                 const bf16* xp, bf16* yp, int ff_dim, int K) {
-    const std::string r_suf = "_r" + std::to_string(StaticRows) + (ScaleBf16 ? "_bf16" : "_f32");
+    const std::string r_suf = "_r" + std::to_string(StaticRows) +
+                              (ScaleBf16 ? "_bf16" : "_f32") + (S4Ba ? "_s4ba" : "");
     if (ff_dim <= 1024 && (K >> 8) >= 4) {
         return append_esimd_int4_kernel_l0<
-            EsimdInt4SymGateUpSwigluKernel<8, 4, StaticRows, ScaleBf16>, 8, 4>(
+            EsimdInt4SymGateUpSwigluKernel<8, 4, StaticRows, ScaleBf16, S4Ba>, 8, 4>(
             ctx, cmd_list, "esimd_int4sym_gu_8k4" + r_suf, wp, sp, xp, yp, ff_dim, K);
     }
     return append_esimd_int4_kernel_l0<
-        EsimdInt4SymGateUpSwigluKernel<64, 1, StaticRows, ScaleBf16>, 64, 1>(
+        EsimdInt4SymGateUpSwigluKernel<64, 1, StaticRows, ScaleBf16, S4Ba>, 64, 1>(
         ctx, cmd_list, "esimd_int4sym_gu_k1" + r_suf, wp, sp, xp, yp, ff_dim, K);
 }
 
@@ -2877,7 +2889,7 @@ void gemv_nf4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, cons
 }
 
 void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
-                    const TensorView& x, const TensorView& y, int group_size) {
+                    const TensorView& x, const TensorView& y, int group_size, bool s4_ba) {
     int N = 0, K = 0, rows = 0;
     validate_4bit_weights(W_packed, scales, group_size, nullptr, true, false, "gemv_int4_bf16", N, K);
     validate_4bit_gemv_io(x, y, N, K, "gemv_int4_bf16", rows);
@@ -2886,6 +2898,20 @@ void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& 
         const bf16* xp = x.ptr<bf16>();
         bf16* yp = y.ptr<bf16>();
         auto& q = ctx.sycl_queue();
+        if (s4_ba) {
+            if (scales.dtype == DType::BF16) {
+                if (rows == 1) dispatch_esimd_int4_gemv_eager_rows<1, true, true>(q, wp, scales.data, xp, yp, N, K);
+                else if (rows == 2) dispatch_esimd_int4_gemv_eager_rows<2, true, true>(q, wp, scales.data, xp, yp, N, K);
+                else if (rows == 3) dispatch_esimd_int4_gemv_eager_rows<3, true, true>(q, wp, scales.data, xp, yp, N, K);
+                else dispatch_esimd_int4_gemv_eager_rows<4, true, true>(q, wp, scales.data, xp, yp, N, K);
+            } else {
+                if (rows == 1) dispatch_esimd_int4_gemv_eager_rows<1, false, true>(q, wp, scales.data, xp, yp, N, K);
+                else if (rows == 2) dispatch_esimd_int4_gemv_eager_rows<2, false, true>(q, wp, scales.data, xp, yp, N, K);
+                else if (rows == 3) dispatch_esimd_int4_gemv_eager_rows<3, false, true>(q, wp, scales.data, xp, yp, N, K);
+                else dispatch_esimd_int4_gemv_eager_rows<4, false, true>(q, wp, scales.data, xp, yp, N, K);
+            }
+            return;
+        }
         if (scales.dtype == DType::BF16) {
             if (rows == 1) dispatch_esimd_int4_gemv_eager_rows<1, true>(q, wp, scales.data, xp, yp, N, K);
             else if (rows == 2) dispatch_esimd_int4_gemv_eager_rows<2, true>(q, wp, scales.data, xp, yp, N, K);
@@ -2898,6 +2924,9 @@ void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& 
             else dispatch_esimd_int4_gemv_eager_rows<4, false>(q, wp, scales.data, xp, yp, N, K);
         }
         return;
+    }
+    if (s4_ba) {
+        throw AurexException("gemv_int4_bf16 with s4_ba=true requires group_size==64, K%256==0, rows in 1..4, aligned buffers");
     }
     if (scales.dtype != DType::F32) {
         throw AurexException("gemv_int4_bf16 with BF16 scales requires group_size==64, K%256==0, rows in 1..4, aligned buffers");
@@ -2930,7 +2959,7 @@ void gemv_int4_bf16(Context& ctx, const TensorView& W_packed, const TensorView& 
 }
 
 void gemv_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, const TensorView& scales,
-                                   const TensorView& x, const TensorView& y, int group_size) {
+                                   const TensorView& x, const TensorView& y, int group_size, bool s4_ba) {
     int N = 0, K = 0, rows = 0;
     validate_4bit_weights(W_packed, scales, group_size, nullptr, true, true, "gemv_int4_gate_up_swiglu_bf16", N, K);
     const int ff_dim = N / 2;
@@ -2939,6 +2968,20 @@ void gemv_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& W_packed, con
         throw AurexException("gemv_int4_gate_up_swiglu_bf16 requires group_size==64, K%256==0, rows in 1..4, aligned buffers");
     }
     auto& q = ctx.sycl_queue();
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            if (rows == 1) dispatch_esimd_int4_gate_up_eager_rows<1, true, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
+            else if (rows == 2) dispatch_esimd_int4_gate_up_eager_rows<2, true, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
+            else if (rows == 3) dispatch_esimd_int4_gate_up_eager_rows<3, true, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
+            else dispatch_esimd_int4_gate_up_eager_rows<4, true, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
+        } else {
+            if (rows == 1) dispatch_esimd_int4_gate_up_eager_rows<1, false, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
+            else if (rows == 2) dispatch_esimd_int4_gate_up_eager_rows<2, false, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
+            else if (rows == 3) dispatch_esimd_int4_gate_up_eager_rows<3, false, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
+            else dispatch_esimd_int4_gate_up_eager_rows<4, false, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
+        }
+        return;
+    }
     if (scales.dtype == DType::BF16) {
         if (rows == 1) dispatch_esimd_int4_gate_up_eager_rows<1, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
         else if (rows == 2) dispatch_esimd_int4_gate_up_eager_rows<2, true>(q, W_packed.ptr<uint8_t>(), scales.data, x.ptr<bf16>(), y.ptr<bf16>(), ff_dim, K);
@@ -2998,12 +3041,15 @@ void gemm_nf4_bf16(Context& ctx, const TensorView& A,
 
 void gemm_int4_bf16(Context& ctx, const TensorView& A,
                     const TensorView& W_packed, const TensorView& scales,
-                    const TensorView& C, int group_size) {
+                    const TensorView& C, int group_size, bool s4_ba) {
     int N = 0, K = 0, M = 0;
     validate_4bit_weights(W_packed, scales, group_size, nullptr, true, false, "gemm_int4_bf16", N, K);
     validate_4bit_gemm_io(A, C, N, K, "gemm_int4_bf16", M);
-    if (detail::try_esimd_int4_gemm_bf16(ctx, A, W_packed, scales, C, group_size)) {
+    if (detail::try_esimd_int4_gemm_bf16(ctx, A, W_packed, scales, C, group_size, s4_ba)) {
         return;
+    }
+    if (s4_ba) {
+        throw AurexException("gemm_int4_bf16 with s4_ba=true requires group_size==64, K%64==0, aligned A/W");
     }
     const bool fast_ptr_aligned =
         ((reinterpret_cast<uintptr_t>(A.data) & 63u) == 0) &&
@@ -3186,7 +3232,7 @@ std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list
 std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& W_packed, const TensorView& scales,
                                      const TensorView& x, const TensorView& y,
-                                     int group_size) {
+                                     int group_size, bool s4_ba) {
     if (!cmd_list) throw AurexException("append_gemv_int4_bf16_l0: null cmd_list");
     int N = 0, K = 0, rows = 0;
     validate_4bit_weights(W_packed, scales, group_size, nullptr, true, false, "append_gemv_int4_bf16_l0", N, K);
@@ -3195,6 +3241,18 @@ std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
         const uint8_t* wp = W_packed.ptr<uint8_t>();
         const bf16* xp = x.ptr<bf16>();
         bf16* yp = y.ptr<bf16>();
+        if (s4_ba) {
+            if (scales.dtype == DType::BF16) {
+                if (rows == 1) return dispatch_esimd_int4_gemv_l0_rows<1, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
+                if (rows == 2) return dispatch_esimd_int4_gemv_l0_rows<2, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
+                if (rows == 3) return dispatch_esimd_int4_gemv_l0_rows<3, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
+                return dispatch_esimd_int4_gemv_l0_rows<4, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
+            }
+            if (rows == 1) return dispatch_esimd_int4_gemv_l0_rows<1, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
+            if (rows == 2) return dispatch_esimd_int4_gemv_l0_rows<2, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
+            if (rows == 3) return dispatch_esimd_int4_gemv_l0_rows<3, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
+            return dispatch_esimd_int4_gemv_l0_rows<4, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
+        }
         if (scales.dtype == DType::BF16) {
             if (rows == 1) return dispatch_esimd_int4_gemv_l0_rows<1, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
             if (rows == 2) return dispatch_esimd_int4_gemv_l0_rows<2, true>(ctx, cmd_list, wp, scales.data, xp, yp, N, K);
@@ -3219,7 +3277,7 @@ std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_
 std::string append_gemv_int4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                                     const TensorView& W_packed, const TensorView& scales,
                                                     const TensorView& x, const TensorView& y,
-                                                    int group_size) {
+                                                    int group_size, bool s4_ba) {
     if (!cmd_list) throw AurexException("append_gemv_int4_gate_up_swiglu_bf16_l0: null cmd_list");
     int N = 0, K = 0, rows = 0;
     validate_4bit_weights(W_packed, scales, group_size, nullptr, true, true, "append_gemv_int4_gate_up_swiglu_bf16_l0", N, K);
@@ -3231,6 +3289,18 @@ std::string append_gemv_int4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_lis
     const uint8_t* wp = W_packed.ptr<uint8_t>();
     const bf16* xp = x.ptr<bf16>();
     bf16* yp = y.ptr<bf16>();
+    if (s4_ba) {
+        if (scales.dtype == DType::BF16) {
+            if (rows == 1) return dispatch_esimd_int4_gate_up_l0_rows<1, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
+            if (rows == 2) return dispatch_esimd_int4_gate_up_l0_rows<2, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
+            if (rows == 3) return dispatch_esimd_int4_gate_up_l0_rows<3, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
+            return dispatch_esimd_int4_gate_up_l0_rows<4, true, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
+        }
+        if (rows == 1) return dispatch_esimd_int4_gate_up_l0_rows<1, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
+        if (rows == 2) return dispatch_esimd_int4_gate_up_l0_rows<2, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
+        if (rows == 3) return dispatch_esimd_int4_gate_up_l0_rows<3, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
+        return dispatch_esimd_int4_gate_up_l0_rows<4, false, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
+    }
     if (scales.dtype == DType::BF16) {
         if (rows == 1) return dispatch_esimd_int4_gate_up_l0_rows<1, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
         if (rows == 2) return dispatch_esimd_int4_gate_up_l0_rows<2, true>(ctx, cmd_list, wp, scales.data, xp, yp, ff_dim, K);
@@ -3273,14 +3343,17 @@ std::string append_gemm_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_l
 std::string append_gemm_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                      const TensorView& A, const TensorView& W_packed,
                                      const TensorView& scales, const TensorView& C,
-                                     int group_size) {
+                                     int group_size, bool s4_ba) {
     if (!cmd_list) throw AurexException("append_gemm_int4_bf16_l0: null cmd_list");
     int N = 0, K = 0, M = 0;
     validate_4bit_weights(W_packed, scales, group_size, nullptr, true, false, "append_gemm_int4_bf16_l0", N, K);
     validate_4bit_gemm_io(A, C, N, K, "append_gemm_int4_bf16_l0", M);
     std::string label;
-    if (detail::try_append_esimd_int4_gemm_bf16_l0(ctx, cmd_list, A, W_packed, scales, C, group_size, label)) {
+    if (detail::try_append_esimd_int4_gemm_bf16_l0(ctx, cmd_list, A, W_packed, scales, C, group_size, label, s4_ba)) {
         return label;
+    }
+    if (s4_ba) {
+        throw AurexException("append_gemm_int4_bf16_l0 with s4_ba=true requires group_size==64, K%64==0, aligned A/W");
     }
     if (scales.dtype == DType::BF16) {
         return append_gemm_4bit_nomap_impl<QuantKind::INT4Sym, true>(ctx, cmd_list, A, W_packed, scales, C, group_size);
