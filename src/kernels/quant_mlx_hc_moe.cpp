@@ -1090,6 +1090,504 @@ sycl::event moe_mlx4_down_to_rank_routed_f32(
 }
 
 // =========================================================================
+// 6b. Native compressed-tensors AWQ W4A16 (INT4 g128 offset-binary) MoE
+//     Decode Kernels.  Dequantization is (q_store - 8) * scale, computed as
+//     q_store * scale + (-8 * scale) with float bias.
+// =========================================================================
+
+SYCL_ESIMD_FUNCTION inline float awq_g128_bias(float s) {
+    return -8.0f * s;
+}
+
+SYCL_ESIMD_FUNCTION inline void run_awq_g128_gate_up_row(
+    const MoeAwqG128SlotDesc& slot,
+    const bf16* token_x,
+    bf16* out_elem,
+    int row,
+    int hidden,
+    int intermediate) {
+    constexpr esimd::properties props_w64{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+    constexpr esimd::properties props_x64{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+    const uint8_t* gu_base = reinterpret_cast<const uint8_t*>(slot.gate_up_weight);
+    const int half_k = hidden >> 1;
+    const int groups_per_row = hidden >> 7;
+    const uint8_t* gw_row = gu_base + static_cast<size_t>(row) * half_k;
+    const uint8_t* uw_row = gu_base + static_cast<size_t>(row + intermediate) * half_k;
+    const bf16* gs_row = slot.gate_up_scales + static_cast<size_t>(row) * groups_per_row;
+    const bf16* us_row = slot.gate_up_scales + static_cast<size_t>(row + intermediate) * groups_per_row;
+
+    esimd_simd<float, 32> g_acc(0.0f);
+    esimd_simd<float, 32> u_acc(0.0f);
+
+    auto process_256 = [&](esimd_simd<uint8_t, 128> gwb,
+                           esimd_simd<uint8_t, 128> uwb,
+                           int k_base,
+                           float gs0, float gs1,
+                           float us0, float us1) SYCL_ESIMD_FUNCTION {
+        const float gb0 = awq_g128_bias(gs0);
+        const float gb1 = awq_g128_bias(gs1);
+        const float ub0 = awq_g128_bias(us0);
+        const float ub1 = awq_g128_bias(us1);
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+            const int k = k_base + (sub << 6);
+            const float gsc = (sub < 2) ? gs0 : gs1;
+            const float gbi = (sub < 2) ? gb0 : gb1;
+            const float usc = (sub < 2) ? us0 : us1;
+            const float ubi = (sub < 2) ? ub0 : ub1;
+
+            esimd_simd<bf16, 64> x64 = esimd::block_load<bf16, 64>(token_x + k, props_x64);
+            const esimd_simd<float, 32> xe = esimd::convert<float>(x64.template select<32, 2>(0).read());
+            const esimd_simd<float, 32> xo = esimd::convert<float>(x64.template select<32, 2>(1).read());
+
+            const esimd_simd<uint8_t, 32> gr = gwb.template select<32, 1>(sub * 32).read();
+            const esimd_simd<float, 32> gwe = esimd::convert<float>(gr & uint8_t(0x0F)) * gsc + gbi;
+            const esimd_simd<float, 32> gwo = esimd::convert<float>(gr >> uint8_t(4)) * gsc + gbi;
+            g_acc += gwe * xe + gwo * xo;
+
+            const esimd_simd<uint8_t, 32> ur = uwb.template select<32, 1>(sub * 32).read();
+            const esimd_simd<float, 32> uwe = esimd::convert<float>(ur & uint8_t(0x0F)) * usc + ubi;
+            const esimd_simd<float, 32> uwo = esimd::convert<float>(ur >> uint8_t(4)) * usc + ubi;
+            u_acc += uwe * xe + uwo * xo;
+        }
+    };
+
+    if ((hidden & 511) == 0) {
+        const int num_blks = hidden >> 9; // 512 weights = 256 B packed = 4 g128 scales
+        auto load_w256 = [&](const uint8_t* base, int blk) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, 256> {
+            auto u = esimd::block_load<uint32_t, 64>(
+                reinterpret_cast<const uint32_t*>(base + (blk << 8)), props_w64);
+            return u.template bit_cast_view<uint8_t>().read();
+        };
+        for (int b = 0; b < num_blks; ++b) {
+            auto gw_cur = load_w256(gw_row, b);
+            auto uw_cur = load_w256(uw_row, b);
+            const int g0 = b << 2;
+            const float gs0 = static_cast<float>(gs_row[g0 + 0]);
+            const float gs1 = static_cast<float>(gs_row[g0 + 1]);
+            const float gs2 = static_cast<float>(gs_row[g0 + 2]);
+            const float gs3 = static_cast<float>(gs_row[g0 + 3]);
+            const float us0 = static_cast<float>(us_row[g0 + 0]);
+            const float us1 = static_cast<float>(us_row[g0 + 1]);
+            const float us2 = static_cast<float>(us_row[g0 + 2]);
+            const float us3 = static_cast<float>(us_row[g0 + 3]);
+            process_256(gw_cur.template select<128, 1>(0).read(),
+                        uw_cur.template select<128, 1>(0).read(), b << 9,
+                        gs0, gs1, us0, us1);
+            process_256(gw_cur.template select<128, 1>(128).read(),
+                        uw_cur.template select<128, 1>(128).read(), (b << 9) + 256,
+                        gs2, gs3, us2, us3);
+        }
+    } else {
+        const int num_blks = hidden >> 8; // 256 weights = 128 B packed = 2 g128 scales
+        auto load_w128 = [&](const uint8_t* base, int blk) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, 128> {
+            auto u = esimd::block_load<uint32_t, 32>(
+                reinterpret_cast<const uint32_t*>(base + (blk << 7)), props_w64);
+            return u.template bit_cast_view<uint8_t>().read();
+        };
+        for (int b = 0; b < num_blks; ++b) {
+            auto gw_cur = load_w128(gw_row, b);
+            auto uw_cur = load_w128(uw_row, b);
+            const int g0 = b << 1;
+            process_256(gw_cur, uw_cur, b << 8,
+                        static_cast<float>(gs_row[g0 + 0]),
+                        static_cast<float>(gs_row[g0 + 1]),
+                        static_cast<float>(us_row[g0 + 0]),
+                        static_cast<float>(us_row[g0 + 1]));
+        }
+    }
+
+    const float gsum = reduce_simd32(g_acc);
+    const float usum = reduce_simd32(u_acc);
+    const float sig = 1.0f / (1.0f + esimd::exp(-gsum));
+    *out_elem = bf16((gsum * sig) * usum);
+}
+
+SYCL_ESIMD_FUNCTION inline void run_awq_g128_down_quad(
+    const MoeAwqG128SlotDesc& slot,
+    const bf16* in_h,
+    float* out_dst,
+    int row0,
+    int intermediate) {
+    constexpr esimd::properties props_w64{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+        esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+    constexpr esimd::properties props_x64{
+        esimd::alignment<64>,
+        esimd::cache_hint_L1<esimd::cache_hint::cached>,
+        esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+    const uint8_t* dw_base = reinterpret_cast<const uint8_t*>(slot.down_weight) +
+                             static_cast<size_t>(row0) * (intermediate >> 1);
+    const int half_k = intermediate >> 1;
+    const int scale_groups_per_row = intermediate >> 7;
+    const bf16* ds_base = slot.down_scales + static_cast<size_t>(row0) * scale_groups_per_row;
+
+    if (intermediate == 512) {
+        auto load_h128 = [&](int off) SYCL_ESIMD_FUNCTION -> esimd_simd<bf16, 128> {
+            auto u = esimd::block_load<uint32_t, 64>(
+                reinterpret_cast<const uint32_t*>(in_h + off), props_x64);
+            return u.template bit_cast_view<bf16>().read();
+        };
+        esimd_simd<bf16, 128> h0 = load_h128(0);
+        esimd_simd<bf16, 128> h1 = load_h128(128);
+        esimd_simd<bf16, 128> h2 = load_h128(256);
+        esimd_simd<bf16, 128> h3 = load_h128(384);
+
+        auto load_row256 = [&](int r) SYCL_ESIMD_FUNCTION -> esimd_simd<uint8_t, 256> {
+            auto u = esimd::block_load<uint32_t, 64>(
+                reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(r) * 256), props_w64);
+            return u.template bit_cast_view<uint8_t>().read();
+        };
+
+        auto eval_row = [&](esimd_simd<uint8_t, 256>& wr, int r) SYCL_ESIMD_FUNCTION -> float {
+            const bf16* sr = ds_base + r * scale_groups_per_row;
+            esimd_simd<float, 32> acc(0.0f);
+            auto step128 = [&](esimd_simd<bf16, 128>& hx, int pair_idx, float s) SYCL_ESIMD_FUNCTION {
+                const float z = awq_g128_bias(s);
+                const int boff = pair_idx * 64;
+                esimd_simd<uint8_t, 32> b0 = wr.template select<32, 1>(boff).read();
+                esimd_simd<uint8_t, 32> b1 = wr.template select<32, 1>(boff + 32).read();
+                acc += (esimd::convert<float>(b0 & uint8_t(0x0F)) * s + z) *
+                           esimd::convert<float>(hx.template select<32, 2>(0).read()) +
+                       (esimd::convert<float>(b0 >> uint8_t(4)) * s + z) *
+                           esimd::convert<float>(hx.template select<32, 2>(1).read());
+                acc += (esimd::convert<float>(b1 & uint8_t(0x0F)) * s + z) *
+                           esimd::convert<float>(hx.template select<32, 2>(64).read()) +
+                       (esimd::convert<float>(b1 >> uint8_t(4)) * s + z) *
+                           esimd::convert<float>(hx.template select<32, 2>(65).read());
+            };
+            step128(h0, 0, static_cast<float>(sr[0]));
+            step128(h1, 1, static_cast<float>(sr[1]));
+            step128(h2, 2, static_cast<float>(sr[2]));
+            step128(h3, 3, static_cast<float>(sr[3]));
+            return reduce_simd32(acc);
+        };
+
+        esimd_simd<float, 4> out4;
+        auto w_cur = load_row256(0);
+        auto w_nxt = load_row256(1);
+        out4[0] = eval_row(w_cur, 0);
+        w_cur = load_row256(2);
+        out4[1] = eval_row(w_nxt, 1);
+        w_nxt = load_row256(3);
+        out4[2] = eval_row(w_cur, 2);
+        out4[3] = eval_row(w_nxt, 3);
+        esimd::block_store<float, 4>(out_dst, out4);
+        return;
+    }
+
+    esimd_simd<float, 32> acc0(0.0f), acc1(0.0f), acc2(0.0f), acc3(0.0f);
+    const int num_steps = intermediate >> 7;
+    for (int s = 0; s < num_steps; ++s) {
+        const int k_base = s << 7;
+        esimd_simd<bf16, 64> x0_64 = esimd::block_load<bf16, 64>(in_h + k_base, props_x64);
+        esimd_simd<bf16, 64> x1_64 = esimd::block_load<bf16, 64>(in_h + k_base + 64, props_x64);
+        const esimd_simd<float, 32> x0e = esimd::convert<float>(x0_64.template select<32, 2>(0).read());
+        const esimd_simd<float, 32> x0o = esimd::convert<float>(x0_64.template select<32, 2>(1).read());
+        const esimd_simd<float, 32> x1e = esimd::convert<float>(x1_64.template select<32, 2>(0).read());
+        const esimd_simd<float, 32> x1o = esimd::convert<float>(x1_64.template select<32, 2>(1).read());
+
+        auto wu0 = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(0) * half_k + (k_base >> 1)), props_w64);
+        auto wu1 = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(1) * half_k + (k_base >> 1)), props_w64);
+        auto wu2 = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(2) * half_k + (k_base >> 1)), props_w64);
+        auto wu3 = esimd::block_load<uint32_t, 16>(reinterpret_cast<const uint32_t*>(dw_base + static_cast<size_t>(3) * half_k + (k_base >> 1)), props_w64);
+
+        auto step_row = [&](esimd_simd<float, 32> cur_acc, size_t soff,
+                            esimd_simd<uint32_t, 16> wu) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 32> {
+            const float sc = static_cast<float>(ds_base[soff]);
+            const float bi = awq_g128_bias(sc);
+            esimd_simd<uint8_t, 64> wb = wu.template bit_cast_view<uint8_t>().read();
+            const esimd_simd<uint8_t, 32> b0 = wb.template select<32, 1>(0).read();
+            const esimd_simd<uint8_t, 32> b1 = wb.template select<32, 1>(32).read();
+            cur_acc += (esimd::convert<float>(b0 & uint8_t(0x0F)) * sc + bi) * x0e +
+                       (esimd::convert<float>(b0 >> uint8_t(4)) * sc + bi) * x0o;
+            cur_acc += (esimd::convert<float>(b1 & uint8_t(0x0F)) * sc + bi) * x1e +
+                       (esimd::convert<float>(b1 >> uint8_t(4)) * sc + bi) * x1o;
+            return cur_acc;
+        };
+
+        acc0 = step_row(acc0, static_cast<size_t>(0) * scale_groups_per_row + s, wu0);
+        acc1 = step_row(acc1, static_cast<size_t>(1) * scale_groups_per_row + s, wu1);
+        acc2 = step_row(acc2, static_cast<size_t>(2) * scale_groups_per_row + s, wu2);
+        acc3 = step_row(acc3, static_cast<size_t>(3) * scale_groups_per_row + s, wu3);
+    }
+
+    esimd_simd<float, 4> out4;
+    out4[0] = reduce_simd32(acc0);
+    out4[1] = reduce_simd32(acc1);
+    out4[2] = reduce_simd32(acc2);
+    out4[3] = reduce_simd32(acc3);
+    esimd::block_store<float, 4>(out_dst, out4);
+}
+
+struct EsimdMoeAwqGateUpSwigluKernel {
+    static constexpr int kWg = 32;
+
+    const MoeAwqG128SlotDesc* slots;
+    const int* selected;
+    const int* token_ids;
+    const bf16* x;
+    bf16* h;
+    int num_experts;
+    int hidden;
+    int intermediate;
+    int slot_capacity;
+    int max_tokens;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int global_row = static_cast<int>(it.get_global_linear_id());
+        const int total_rows = num_experts * intermediate;
+        if (global_row >= total_rows) return;
+        const int expert_idx = global_row / intermediate;
+        const int row = global_row % intermediate;
+        const int slot_idx = selected ? selected[expert_idx] : expert_idx;
+        if (slot_idx < 0 || (slot_capacity > 0 && slot_idx >= slot_capacity)) return;
+        const int token = token_ids ? token_ids[expert_idx] : 0;
+        if (token < 0 || (max_tokens > 0 && token >= max_tokens)) return;
+        const MoeAwqG128SlotDesc slot = slots[slot_idx];
+        if (!slot.gate_up_weight || !slot.gate_up_scales) return;
+        run_awq_g128_gate_up_row(slot, x + static_cast<size_t>(token) * hidden,
+                                 h + static_cast<size_t>(global_row), row, hidden, intermediate);
+    }
+};
+
+struct EsimdMoeAwqDownToRankF32Kernel {
+    static constexpr int kWg = 32;
+
+    const MoeAwqG128SlotDesc* slots;
+    const int* selected;
+    const int* ranks;
+    const int* token_ids;
+    const bf16* h;
+    float* down_acc;
+    int num_experts;
+    int top_k;
+    int intermediate;
+    int hidden;
+    int slot_capacity;
+    int max_tokens;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int row_quads_per_exp = hidden >> 2;
+        const int global_quad = static_cast<int>(it.get_global_linear_id());
+        if (global_quad >= num_experts * row_quads_per_exp) return;
+        const int expert_idx = global_quad / row_quads_per_exp;
+        const int row0 = (global_quad % row_quads_per_exp) << 2;
+        const int slot_idx = selected ? selected[expert_idx] : expert_idx;
+        if (slot_idx < 0 || (slot_capacity > 0 && slot_idx >= slot_capacity)) return;
+        const int token = token_ids ? token_ids[expert_idx] : 0;
+        if (token < 0 || (max_tokens > 0 && token >= max_tokens)) return;
+        const int rank = ranks ? ranks[expert_idx] : expert_idx;
+        if (rank < 0 || rank >= top_k) return;
+        const MoeAwqG128SlotDesc slot = slots[slot_idx];
+        if (!slot.down_weight || !slot.down_scales) return;
+        float* dst = down_acc + (static_cast<size_t>(token) * top_k + rank) * hidden + row0;
+        run_awq_g128_down_quad(slot, h + static_cast<size_t>(expert_idx) * intermediate,
+                               dst, row0, intermediate);
+    }
+};
+
+struct EsimdMoeAwqGateUpSwigluRoutedKernel {
+    static constexpr int kWg = 32;
+
+    const MoeAwqG128SlotDesc* resident_slots;
+    const int* layer_slot_map;
+    const int* router_ids;
+    const bf16* x;
+    bf16* h;
+    int num_tokens;
+    int top_k;
+    int hidden;
+    int intermediate;
+    int total_experts;
+    int slot_capacity;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        const int wg_row0 = static_cast<int>(it.get_group(0)) * kWg;
+        const int global_row = wg_row0 + lid;
+        const int total_slots = num_tokens * top_k;
+        const bool aligned_exp = ((intermediate & (kWg - 1)) == 0);
+        const int expert_idx = aligned_exp ? (wg_row0 / intermediate) : (global_row / intermediate);
+        if (expert_idx >= total_slots) return;
+        const int exp_id = router_ids[expert_idx];
+        if (exp_id < 0 || (total_experts > 0 && exp_id >= total_experts)) return;
+        const int slot_idx = layer_slot_map[exp_id];
+        if (slot_idx < 0 || (slot_capacity > 0 && slot_idx >= slot_capacity)) return;
+        const int row = global_row - expert_idx * intermediate;
+        const int token = expert_idx / top_k;
+        const MoeAwqG128SlotDesc slot = resident_slots[slot_idx];
+        if (!slot.gate_up_weight || !slot.gate_up_scales) return;
+        run_awq_g128_gate_up_row(slot, x + static_cast<size_t>(token) * hidden,
+                                 h + static_cast<size_t>(global_row), row, hidden, intermediate);
+    }
+};
+
+struct EsimdMoeAwqDownToRankRoutedF32Kernel {
+    static constexpr int kWg = 32;
+
+    const MoeAwqG128SlotDesc* resident_slots;
+    const int* layer_slot_map;
+    const int* router_ids;
+    const bf16* h;
+    float* down_acc;
+    int num_tokens;
+    int top_k;
+    int intermediate;
+    int hidden;
+    int total_experts;
+    int slot_capacity;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int row_quads_per_exp = hidden >> 2;
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        const int wg_quad0 = static_cast<int>(it.get_group(0)) * kWg;
+        const int global_quad = wg_quad0 + lid;
+        const int total_slots = num_tokens * top_k;
+        const bool aligned_exp = ((row_quads_per_exp & (kWg - 1)) == 0);
+        const int expert_idx = aligned_exp ? (wg_quad0 / row_quads_per_exp) : (global_quad / row_quads_per_exp);
+        if (expert_idx >= total_slots) return;
+        const int exp_id = router_ids[expert_idx];
+        if (exp_id < 0 || (total_experts > 0 && exp_id >= total_experts)) return;
+        const int slot_idx = layer_slot_map[exp_id];
+        if (slot_idx < 0 || (slot_capacity > 0 && slot_idx >= slot_capacity)) return;
+        const int row0 = (global_quad - expert_idx * row_quads_per_exp) << 2;
+        const MoeAwqG128SlotDesc slot = resident_slots[slot_idx];
+        if (!slot.down_weight || !slot.down_scales) return;
+        float* dst = down_acc + static_cast<size_t>(expert_idx) * hidden + row0;
+        run_awq_g128_down_quad(slot, h + static_cast<size_t>(expert_idx) * intermediate,
+                               dst, row0, intermediate);
+    }
+};
+
+sycl::event moe_awq_gate_up_swiglu_bf16(
+    Context& ctx,
+    const MoeAwqG128SlotDesc* slots,
+    const int* selected,
+    const int* token_ids,
+    const bf16* x,
+    bf16* h,
+    int num_experts,
+    int hidden,
+    int intermediate,
+    const sycl::event* dep_event,
+    int slot_capacity,
+    int max_tokens) {
+    if (!slots || !x || !h || num_experts <= 0 || hidden <= 0 || intermediate <= 0 ||
+        (hidden % 256) != 0 || (intermediate % 32) != 0 ||
+        (hidden % 128) != 0 || (intermediate % 128) != 0 ||
+        slot_capacity < 0 || max_tokens < 0 ||
+        ((reinterpret_cast<uintptr_t>(x) & 63u) != 0)) {
+        throw AurexException("moe_awq_gate_up_swiglu_bf16: invalid args or alignment");
+    }
+    const size_t total_rows = static_cast<size_t>(num_experts) * intermediate;
+    const size_t wgs = (total_rows + 31) / 32;
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32));
+    return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
+        if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
+        cgh.parallel_for(ndr, EsimdMoeAwqGateUpSwigluKernel{
+            slots, selected, token_ids, x, h, num_experts, hidden, intermediate, slot_capacity, max_tokens});
+    });
+}
+
+sycl::event moe_awq_down_to_rank_f32(
+    Context& ctx,
+    const MoeAwqG128SlotDesc* slots,
+    const int* selected,
+    const int* ranks,
+    const int* token_ids,
+    const bf16* h,
+    float* down_acc,
+    int num_experts,
+    int top_k,
+    int intermediate,
+    int hidden,
+    const sycl::event* dep_event,
+    int slot_capacity,
+    int max_tokens) {
+    if (!slots || !h || !down_acc || num_experts <= 0 || top_k <= 0 ||
+        intermediate <= 0 || hidden <= 0 || (intermediate % 128) != 0 || (hidden % 128) != 0 ||
+        slot_capacity < 0 || max_tokens < 0 ||
+        ((reinterpret_cast<uintptr_t>(h) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(down_acc) & 15u) != 0)) {
+        throw AurexException("moe_awq_down_to_rank_f32: invalid args or alignment");
+    }
+    const size_t total_quads = static_cast<size_t>(num_experts) * (hidden >> 2);
+    const size_t wgs = (total_quads + 31) / 32;
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32));
+    return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
+        if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
+        cgh.parallel_for(ndr, EsimdMoeAwqDownToRankF32Kernel{
+            slots, selected, ranks, token_ids, h, down_acc, num_experts, top_k, intermediate, hidden, slot_capacity, max_tokens});
+    });
+}
+
+sycl::event moe_awq_gate_up_swiglu_routed_bf16(
+    Context& ctx,
+    const MoeAwqG128SlotDesc* resident_slots,
+    const int* layer_slot_map,
+    const int* router_ids,
+    const bf16* x,
+    bf16* h,
+    int num_tokens,
+    int top_k,
+    int hidden,
+    int intermediate,
+    int total_experts,
+    int slot_capacity) {
+    if (!resident_slots || !layer_slot_map || !router_ids || !x || !h ||
+        num_tokens <= 0 || top_k <= 0 || hidden <= 0 || intermediate <= 0 ||
+        (hidden % 256) != 0 || (intermediate % 32) != 0 ||
+        (hidden % 128) != 0 || (intermediate % 128) != 0 ||
+        total_experts < 0 || slot_capacity < 0 ||
+        ((reinterpret_cast<uintptr_t>(x) & 63u) != 0)) {
+        throw AurexException("moe_awq_gate_up_swiglu_routed_bf16: invalid args or alignment");
+    }
+    const size_t total_rows = static_cast<size_t>(num_tokens) * top_k * intermediate;
+    const size_t wgs = (total_rows + 31) / 32;
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32));
+    return ctx.sycl_queue().parallel_for(ndr, EsimdMoeAwqGateUpSwigluRoutedKernel{
+        resident_slots, layer_slot_map, router_ids, x, h, num_tokens, top_k, hidden, intermediate, total_experts, slot_capacity});
+}
+
+sycl::event moe_awq_down_to_rank_routed_f32(
+    Context& ctx,
+    const MoeAwqG128SlotDesc* resident_slots,
+    const int* layer_slot_map,
+    const int* router_ids,
+    const bf16* h,
+    float* down_acc,
+    int num_tokens,
+    int top_k,
+    int intermediate,
+    int hidden,
+    int total_experts,
+    int slot_capacity) {
+    if (!resident_slots || !layer_slot_map || !router_ids || !h || !down_acc ||
+        num_tokens <= 0 || top_k <= 0 || intermediate <= 0 || hidden <= 0 ||
+        (intermediate % 128) != 0 || (hidden % 128) != 0 ||
+        total_experts < 0 || slot_capacity < 0 ||
+        ((reinterpret_cast<uintptr_t>(h) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(down_acc) & 15u) != 0)) {
+        throw AurexException("moe_awq_down_to_rank_routed_f32: invalid args or alignment");
+    }
+    const size_t total_quads = static_cast<size_t>(num_tokens) * top_k * (hidden >> 2);
+    const size_t wgs = (total_quads + 31) / 32;
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * 32), sycl::range<1>(32));
+    return ctx.sycl_queue().parallel_for(ndr, EsimdMoeAwqDownToRankRoutedF32Kernel{
+        resident_slots, layer_slot_map, router_ids, h, down_acc, num_tokens, top_k, intermediate, hidden, total_experts, slot_capacity});
+}
+
+// =========================================================================
 // 7. Online-Dequant MLX 4-bit Grouped XMX Prefill MoE Kernels (GRF256, 12 KB SLM)
 //    Zero BF16 dequantization buffer: reads packed MLX4 weights + BF16 scales/biases
 //    directly from MoeMlx4SlotDesc[num_experts] and stages VNNI BF16 into 12 KB SLM.
@@ -1098,11 +1596,11 @@ sycl::event moe_mlx4_down_to_rank_routed_f32(
 // Shared online-dequant MLX4 grouped XMX body:
 //   - IsSwiglu == true : BM=64, OutBN=64 (64 Gate + 64 Up = 128 cols), BK=64, BF16 SwiGLU Out[rows, I]
 //   - IsSwiglu == false: BM=64, BN=128 (Down projection), BK=64, F32 Out[rows, N]
-template <bool IsSwiglu>
+template <bool IsSwiglu, bool AwqG128, typename SlotT>
 SYCL_ESIMD_FUNCTION inline void esimd_grouped_mlx4_xmx_body(
     sycl::nd_item<1> it,
     const bf16* A,
-    const MoeMlx4SlotDesc* slots,
+    const SlotT* slots,
     const int32_t* offsets,
     void* Out_ptr,
     int num_experts,
@@ -1156,13 +1654,16 @@ SYCL_ESIMD_FUNCTION inline void esimd_grouped_mlx4_xmx_body(
 
     const int row_base = e_start + local_bm * kBM;
     const int n_base = bn * kTileOut;
-    const int nk = K >> 6; // group_size == 64
+    const int nk = K >> 6; // 64-element XMX K tile
 
-    const MoeMlx4SlotDesc slot = slots[expert_id];
+    const SlotT slot = slots[expert_id];
     const uint32_t* w_base = IsSwiglu ? slot.gate_up_weight : slot.down_weight;
     const bf16* s_base = IsSwiglu ? slot.gate_up_scales : slot.down_scales;
-    const bf16* b_base = IsSwiglu ? slot.gate_up_biases : slot.down_biases;
-    if (!w_base || !s_base || !b_base) return;
+    const bf16* b_base = nullptr;
+    if constexpr (!AwqG128) {
+        b_base = IsSwiglu ? slot.gate_up_biases : slot.down_biases;
+    }
+    if (!w_base || !s_base || (!AwqG128 && !b_base)) return;
 
     const int tid_m = tid >> 3;    // 0..3 (each owns 16 rows = 2 M-blocks)
     const int tid_n = tid & 7;     // 0..7
@@ -1184,7 +1685,7 @@ SYCL_ESIMD_FUNCTION inline void esimd_grouped_mlx4_xmx_body(
 
     const size_t k_stride = static_cast<size_t>(K);
     const size_t w_word_stride = static_cast<size_t>(K >> 3); // 4-bit: K/8 u32 per row
-    const size_t num_groups = static_cast<size_t>(nk);
+    const size_t num_groups = static_cast<size_t>(AwqG128 ? (K >> 7) : nk);
 
     const uint16_t* a_u16 = reinterpret_cast<const uint16_t*>(A);
     const int r0 = row_base + tid * 2;
@@ -1234,14 +1735,22 @@ SYCL_ESIMD_FUNCTION inline void esimd_grouped_mlx4_xmx_body(
         d1 = esimd::block_load<uint32_t, 8>(w_ptr1 + w_off, props_w32);
         d2 = esimd::block_load<uint32_t, 8>(w_ptr2 + w_off, props_w32);
         d3 = esimd::block_load<uint32_t, 8>(w_ptr3 + w_off, props_w32);
-        c0 = static_cast<float>(s_base[p_row0 + kt]);
-        c1 = static_cast<float>(s_base[p_row1 + kt]);
-        c2 = static_cast<float>(s_base[p_row2 + kt]);
-        c3 = static_cast<float>(s_base[p_row3 + kt]);
-        z0 = static_cast<float>(b_base[p_row0 + kt]);
-        z1 = static_cast<float>(b_base[p_row1 + kt]);
-        z2 = static_cast<float>(b_base[p_row2 + kt]);
-        z3 = static_cast<float>(b_base[p_row3 + kt]);
+        const int sg = AwqG128 ? (kt >> 1) : kt;
+        c0 = static_cast<float>(s_base[p_row0 + sg]);
+        c1 = static_cast<float>(s_base[p_row1 + sg]);
+        c2 = static_cast<float>(s_base[p_row2 + sg]);
+        c3 = static_cast<float>(s_base[p_row3 + sg]);
+        if constexpr (AwqG128) {
+            z0 = awq_g128_bias(c0);
+            z1 = awq_g128_bias(c1);
+            z2 = awq_g128_bias(c2);
+            z3 = awq_g128_bias(c3);
+        } else {
+            z0 = static_cast<float>(b_base[p_row0 + kt]);
+            z1 = static_cast<float>(b_base[p_row1 + kt]);
+            z2 = static_cast<float>(b_base[p_row2 + kt]);
+            z3 = static_cast<float>(b_base[p_row3 + kt]);
+        }
     };
 
     auto store_k16 = [&](int buf, auto ks_c) SYCL_ESIMD_FUNCTION {
@@ -1409,7 +1918,7 @@ struct EsimdGroupedSwigluGemmMlx4Kernel {
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        esimd_grouped_mlx4_xmx_body<true>(it, A, slots, offsets, Out, num_experts, total_tokens, I, K);
+        esimd_grouped_mlx4_xmx_body<true, false, MoeMlx4SlotDesc>(it, A, slots, offsets, Out, num_experts, total_tokens, I, K);
     }
 };
 
@@ -1429,7 +1938,7 @@ struct EsimdGroupedGemmMlx4DownF32Kernel {
     }
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
-        esimd_grouped_mlx4_xmx_body<false>(it, A, slots, offsets, Out, num_experts, total_tokens, N, K);
+        esimd_grouped_mlx4_xmx_body<false, false, MoeMlx4SlotDesc>(it, A, slots, offsets, Out, num_experts, total_tokens, N, K);
     }
 };
 
@@ -1483,6 +1992,102 @@ sycl::event grouped_gemm_mlx4_down_f32(
     return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
         if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
         cgh.parallel_for(ndr, EsimdGroupedGemmMlx4DownF32Kernel{
+            A, slots, offsets, Out, num_experts, total_tokens, N, K});
+    });
+}
+
+struct EsimdGroupedSwigluGemmAwqKernel {
+    const bf16* A;
+    const MoeAwqG128SlotDesc* slots;
+    const int32_t* offsets;
+    bf16* Out;
+    int num_experts;
+    int total_tokens;
+    int I;
+    int K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd_grouped_mlx4_xmx_body<true, true, MoeAwqG128SlotDesc>(
+            it, A, slots, offsets, Out, num_experts, total_tokens, I, K);
+    }
+};
+
+struct EsimdGroupedGemmAwqDownF32Kernel {
+    const bf16* A;
+    const MoeAwqG128SlotDesc* slots;
+    const int32_t* offsets;
+    float* Out;
+    int num_experts;
+    int total_tokens;
+    int N;
+    int K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd_grouped_mlx4_xmx_body<false, true, MoeAwqG128SlotDesc>(
+            it, A, slots, offsets, Out, num_experts, total_tokens, N, K);
+    }
+};
+
+sycl::event grouped_swiglu_gemm_awq_g128_bf16(
+    Context& ctx,
+    const bf16* A,
+    const MoeAwqG128SlotDesc* slots,
+    const int32_t* offsets,
+    bf16* Out,
+    int num_experts,
+    int total_tokens,
+    int I,
+    int K,
+    const sycl::event* dep_event) {
+    if (!A || !slots || !offsets || !Out || num_experts <= 0 || total_tokens <= 0 ||
+        I <= 0 || (I & 63) != 0 || K <= 0 || (K & 127) != 0 ||
+        ((reinterpret_cast<uintptr_t>(A) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(Out) & 15u) != 0)) {
+        throw AurexException("grouped_swiglu_gemm_awq_g128_bf16: invalid args or alignment");
+    }
+    const size_t grid_n = static_cast<size_t>(I / 64);
+    const size_t max_m_tiles = static_cast<size_t>(total_tokens / 64) + static_cast<size_t>(num_experts);
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(max_m_tiles * grid_n * 32), sycl::range<1>(32));
+    return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
+        if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
+        cgh.parallel_for(ndr, EsimdGroupedSwigluGemmAwqKernel{
+            A, slots, offsets, Out, num_experts, total_tokens, I, K});
+    });
+}
+
+sycl::event grouped_gemm_awq_g128_down_f32(
+    Context& ctx,
+    const bf16* A,
+    const MoeAwqG128SlotDesc* slots,
+    const int32_t* offsets,
+    float* Out,
+    int num_experts,
+    int total_tokens,
+    int N,
+    int K,
+    const sycl::event* dep_event) {
+    if (!A || !slots || !offsets || !Out || num_experts <= 0 || total_tokens <= 0 ||
+        N <= 0 || (N & 127) != 0 || K <= 0 || (K & 127) != 0 ||
+        ((reinterpret_cast<uintptr_t>(A) & 15u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(Out) & 63u) != 0)) {
+        throw AurexException("grouped_gemm_awq_g128_down_f32: invalid args or alignment");
+    }
+    const size_t grid_n = static_cast<size_t>(N / 128);
+    const size_t max_m_tiles = static_cast<size_t>(total_tokens / 64) + static_cast<size_t>(num_experts);
+    auto ndr = sycl::nd_range<1>(sycl::range<1>(max_m_tiles * grid_n * 32), sycl::range<1>(32));
+    return ctx.sycl_queue().submit([&](sycl::handler& cgh) {
+        if (dep_event && *dep_event != sycl::event{}) cgh.depends_on(*dep_event);
+        cgh.parallel_for(ndr, EsimdGroupedGemmAwqDownF32Kernel{
             A, slots, offsets, Out, num_experts, total_tokens, N, K});
     });
 }
@@ -1599,6 +2204,58 @@ std::string append_moe_mlx4_down_to_rank_routed_f32_l0(
     ze_group_count_t d{wgs, 1, 1};
     ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
              "append(moe_mlx4_down)");
+    return key;
+}
+
+std::string append_moe_awq_gate_up_swiglu_routed_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeAwqG128SlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const bf16* x, bf16* h,
+    int num_tokens, int top_k, int hidden, int intermediate,
+    int total_experts, int slot_capacity) {
+    if (!cmd_list || !resident_slots || !layer_slot_map || !router_ids || !x || !h ||
+        num_tokens <= 0 || top_k <= 0 || hidden <= 0 || intermediate <= 0 ||
+        (hidden % 256) != 0 || (intermediate % 32) != 0 ||
+        (hidden % 128) != 0 || (intermediate % 128) != 0 ||
+        total_experts < 0 || slot_capacity < 0 ||
+        ((reinterpret_cast<uintptr_t>(x) & 63u) != 0)) {
+        throw AurexException("append_moe_awq_gate_up_swiglu_routed_bf16_l0: invalid args or alignment");
+    }
+    using K = EsimdMoeAwqGateUpSwigluRoutedKernel;
+    const std::string key = "esimd_moe_awq_g128_gu_routed_bf16";
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 11).ze_kernel;
+    aurex::internal::set_ze_args(zk, "moe_awq_gu arg0", resident_slots, layer_slot_map, router_ids, x, h, num_tokens, top_k, hidden, intermediate, total_experts, slot_capacity);
+    ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_awq_gu)");
+    const uint32_t wgs = static_cast<uint32_t>((static_cast<size_t>(num_tokens) * top_k * intermediate + 31) / 32);
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(moe_awq_gu)");
+    return key;
+}
+
+std::string append_moe_awq_down_to_rank_routed_f32_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const MoeAwqG128SlotDesc* resident_slots, const int* layer_slot_map,
+    const int* router_ids, const bf16* h, float* down_acc,
+    int num_tokens, int top_k, int intermediate, int hidden,
+    int total_experts, int slot_capacity) {
+    if (!cmd_list || !resident_slots || !layer_slot_map || !router_ids || !h || !down_acc ||
+        num_tokens <= 0 || top_k <= 0 || intermediate <= 0 || hidden <= 0 ||
+        (intermediate % 128) != 0 || (hidden % 128) != 0 ||
+        total_experts < 0 || slot_capacity < 0 ||
+        ((reinterpret_cast<uintptr_t>(h) & 63u) != 0) ||
+        ((reinterpret_cast<uintptr_t>(down_acc) & 15u) != 0)) {
+        throw AurexException("append_moe_awq_down_to_rank_routed_f32_l0: invalid args or alignment");
+    }
+    using K = EsimdMoeAwqDownToRankRoutedF32Kernel;
+    const std::string key = "esimd_moe_awq_g128_down_routed_f32";
+    ze_kernel_handle_t zk = ctx.kernel_registry().get_or_load<K>(ctx, key, 11).ze_kernel;
+    aurex::internal::set_ze_args(zk, "moe_awq_down arg0", resident_slots, layer_slot_map, router_ids, h, down_acc, num_tokens, top_k, intermediate, hidden, total_experts, slot_capacity);
+    ze_check(zeKernelSetGroupSize(zk, K::kWg, 1, 1), "setGroupSize(moe_awq_down)");
+    const uint32_t wgs = static_cast<uint32_t>((static_cast<size_t>(num_tokens) * top_k * (hidden >> 2) + 31) / 32);
+    ze_group_count_t d{wgs, 1, 1};
+    ze_check(zeCommandListAppendLaunchKernel(cmd_list, zk, &d, nullptr, 0, nullptr),
+             "append(moe_awq_down)");
     return key;
 }
 

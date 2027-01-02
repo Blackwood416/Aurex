@@ -581,6 +581,272 @@ void run_moe_mlx4_test(Context& ctx, int num_tokens, int top_k, int hidden, int 
     }
 }
 
+
+void quant_awq_g128_host(int N, int K, uint32_t seed,
+                         std::vector<uint32_t>& packed,
+                         std::vector<bf16>& scales,
+                         std::vector<float>& deq_ref) {
+    const int words_per_row = K / 8;
+    const int ng = K / 128;
+    packed.assign(static_cast<size_t>(N) * words_per_row, 0u);
+    scales.resize(static_cast<size_t>(N) * ng);
+    deq_ref.resize(static_cast<size_t>(N) * K);
+    for (int n = 0; n < N; ++n) {
+        uint32_t* p_row = packed.data() + static_cast<size_t>(n) * words_per_row;
+        for (int g = 0; g < ng; ++g) {
+            const bf16 sb = bf16(0.004f + 0.001f * static_cast<float>((n * 3 + g + seed) % 7));
+            scales[static_cast<size_t>(n) * ng + g] = sb;
+            const float sc = static_cast<float>(sb);
+            const float bi = -8.0f * sc;
+            for (int j = 0; j < 128; ++j) {
+                const int k = g * 128 + j;
+                const uint32_t q = static_cast<uint32_t>((n * 13 + k * 7 + g * 3 + static_cast<int>(seed)) & 15);
+                const size_t bit_pos = static_cast<size_t>(k) * 4u;
+                const size_t w_idx = bit_pos >> 5;
+                const uint32_t b_off = static_cast<uint32_t>(bit_pos & 31u);
+                p_row[w_idx] |= (q << b_off);
+                if (b_off + 4u > 32u) p_row[w_idx + 1] |= (q >> (32u - b_off));
+                deq_ref[static_cast<size_t>(n) * K + k] = static_cast<float>(q) * sc + bi;
+            }
+        }
+    }
+}
+
+void run_moe_awq_g128_test(Context& ctx, int num_tokens, int top_k, int hidden, int intermediate, const char* tag) {
+    constexpr int kNumResSlots = 4;
+    constexpr int kNumTotalExperts = 16;
+    std::mt19937 rng(9876543u ^ static_cast<uint32_t>(hidden + num_tokens * 19 + intermediate));
+    std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+
+    std::vector<bf16> h_x(static_cast<size_t>(num_tokens) * hidden);
+    for (auto& v : h_x) v = bf16(dist(rng));
+
+    DeviceArena arena(ctx, 128 * 1024 * 1024);
+    std::vector<MoeAwqG128SlotDesc> h_slots(kNumResSlots);
+    std::vector<std::vector<float>> gu_refs(kNumResSlots), dn_refs(kNumResSlots);
+
+    for (int sl = 0; sl < kNumResSlots; ++sl) {
+        std::vector<uint32_t> gup, dnp;
+        std::vector<bf16> gus_b, dns_b;
+        quant_awq_g128_host(2 * intermediate, hidden, static_cast<uint32_t>(100 + sl), gup, gus_b, gu_refs[sl]);
+        quant_awq_g128_host(hidden, intermediate, static_cast<uint32_t>(200 + sl), dnp, dns_b, dn_refs[sl]);
+        auto* d_guw = static_cast<uint32_t*>(arena.allocate(gup.size() * sizeof(uint32_t), 64));
+        auto* d_gus = static_cast<bf16*>(arena.allocate(gus_b.size() * sizeof(bf16), 64));
+        auto* d_dnw = static_cast<uint32_t*>(arena.allocate(dnp.size() * sizeof(uint32_t), 64));
+        auto* d_dns = static_cast<bf16*>(arena.allocate(dns_b.size() * sizeof(bf16), 64));
+        ctx.copy_sync(d_guw, gup.data(), gup.size() * sizeof(uint32_t));
+        ctx.copy_sync(d_gus, gus_b.data(), gus_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_dnw, dnp.data(), dnp.size() * sizeof(uint32_t));
+        ctx.copy_sync(d_dns, dns_b.data(), dns_b.size() * sizeof(bf16));
+        h_slots[sl] = MoeAwqG128SlotDesc{d_guw, d_gus, d_dnw, d_dns};
+    }
+
+    std::vector<int> h_slot_map(kNumTotalExperts, -1);
+    h_slot_map[1] = 0; h_slot_map[4] = 1; h_slot_map[7] = 2; h_slot_map[11] = 3;
+    std::vector<int> h_router_ids(static_cast<size_t>(num_tokens) * top_k);
+    for (int i = 0; i < num_tokens * top_k; ++i) {
+        static constexpr int pattern[8] = {1, 2, 4, 5, 7, 9, 11, 13};
+        h_router_ids[i] = pattern[i % 8];
+    }
+
+    const int total_slots = num_tokens * top_k;
+    std::vector<float> h_ref(static_cast<size_t>(total_slots) * intermediate, 0.0f);
+    std::vector<float> down_ref(static_cast<size_t>(total_slots) * hidden, -7.25f);
+    for (int idx = 0; idx < total_slots; ++idx) {
+        const int slot = h_slot_map[h_router_ids[idx]];
+        if (slot < 0) continue;
+        const int tok = idx / top_k;
+        for (int r = 0; r < intermediate; ++r) {
+            float g = 0.0f, u = 0.0f;
+            for (int k = 0; k < hidden; ++k) {
+                const float xv = static_cast<float>(h_x[static_cast<size_t>(tok) * hidden + k]);
+                g += gu_refs[slot][static_cast<size_t>(r) * hidden + k] * xv;
+                u += gu_refs[slot][static_cast<size_t>(r + intermediate) * hidden + k] * xv;
+            }
+            const float sw = (g / (1.0f + std::exp(-g))) * u;
+            h_ref[static_cast<size_t>(idx) * intermediate + r] = static_cast<float>(bf16(sw));
+        }
+        for (int o = 0; o < hidden; ++o) {
+            float acc = 0.0f;
+            for (int r = 0; r < intermediate; ++r) {
+                acc += dn_refs[slot][static_cast<size_t>(o) * intermediate + r] *
+                       h_ref[static_cast<size_t>(idx) * intermediate + r];
+            }
+            down_ref[static_cast<size_t>(idx) * hidden + o] = acc;
+        }
+    }
+
+    auto* d_slots = static_cast<MoeAwqG128SlotDesc*>(arena.allocate(h_slots.size() * sizeof(MoeAwqG128SlotDesc), 64));
+    auto* d_map = static_cast<int*>(arena.allocate(h_slot_map.size() * sizeof(int), 64));
+    auto* d_rids = static_cast<int*>(arena.allocate(h_router_ids.size() * sizeof(int), 64));
+    auto* d_x = static_cast<bf16*>(arena.allocate(h_x.size() * sizeof(bf16), 64));
+    auto* d_h = static_cast<bf16*>(arena.allocate(h_ref.size() * sizeof(bf16), 64));
+    auto* d_down = static_cast<float*>(arena.allocate(down_ref.size() * sizeof(float), 64));
+    ctx.copy_sync(d_slots, h_slots.data(), h_slots.size() * sizeof(MoeAwqG128SlotDesc));
+    ctx.copy_sync(d_map, h_slot_map.data(), h_slot_map.size() * sizeof(int));
+    ctx.copy_sync(d_rids, h_router_ids.data(), h_router_ids.size() * sizeof(int));
+    ctx.copy_sync(d_x, h_x.data(), h_x.size() * sizeof(bf16));
+    std::vector<float> init_down(down_ref.size(), -7.25f);
+    ctx.copy_sync(d_down, init_down.data(), init_down.size() * sizeof(float));
+
+    ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
+    ze_command_list_handle_t cl = nullptr;
+    zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl);
+    l0::append_moe_awq_gate_up_swiglu_routed_bf16_l0(ctx, cl, d_slots, d_map, d_rids, d_x, d_h, num_tokens, top_k, hidden, intermediate);
+    zeCommandListAppendBarrier(cl, nullptr, 0, nullptr);
+    l0::append_moe_awq_down_to_rank_routed_f32_l0(ctx, cl, d_slots, d_map, d_rids, d_h, d_down, num_tokens, top_k, intermediate, hidden);
+    zeCommandListClose(cl);
+    zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr);
+    ctx.sync_compute();
+    zeCommandListDestroy(cl);
+
+    std::vector<float> got_down(down_ref.size());
+    ctx.copy_sync(got_down.data(), d_down, got_down.size() * sizeof(float));
+    float max_diff = 0.0f;
+    int bad = 0;
+    for (size_t i = 0; i < down_ref.size(); ++i) {
+        const float d = std::fabs(got_down[i] - down_ref[i]);
+        if (d > max_diff) max_diff = d;
+        if (d > 4e-2f + 2e-2f * std::fabs(down_ref[i])) ++bad;
+    }
+    if (bad == 0) {
+        std::printf("[PASS] %s_routed_l0 (max_diff=%.5f)\n", tag, max_diff);
+    } else {
+        std::printf("[FAIL] %s_routed_l0 (bad=%d max_diff=%.5f)\n", tag, bad, max_diff);
+        ++g_failures;
+    }
+
+    std::vector<int> h_sel, h_toks, h_ranks;
+    for (int idx = 0; idx < total_slots; ++idx) {
+        const int sl = h_slot_map[h_router_ids[idx]];
+        if (sl >= 0) {
+            h_sel.push_back(sl);
+            h_toks.push_back(idx / top_k);
+            h_ranks.push_back(idx % top_k);
+        }
+    }
+    auto* d_sel = static_cast<int*>(arena.allocate(h_sel.size() * sizeof(int), 64));
+    auto* d_toks = static_cast<int*>(arena.allocate(h_toks.size() * sizeof(int), 64));
+    auto* d_ranks = static_cast<int*>(arena.allocate(h_ranks.size() * sizeof(int), 64));
+    ctx.copy_sync(d_sel, h_sel.data(), h_sel.size() * sizeof(int));
+    ctx.copy_sync(d_toks, h_toks.data(), h_toks.size() * sizeof(int));
+    ctx.copy_sync(d_ranks, h_ranks.data(), h_ranks.size() * sizeof(int));
+    ctx.copy_sync(d_down, init_down.data(), init_down.size() * sizeof(float));
+
+    auto ev = moe_awq_gate_up_swiglu_bf16(ctx, d_slots, d_sel, d_toks, d_x, d_h,
+                                          static_cast<int>(h_sel.size()), hidden, intermediate);
+    moe_awq_down_to_rank_f32(ctx, d_slots, d_sel, d_ranks, d_toks, d_h, d_down,
+                             static_cast<int>(h_sel.size()), top_k, intermediate, hidden, &ev);
+    ctx.sync_compute();
+    ctx.copy_sync(got_down.data(), d_down, got_down.size() * sizeof(float));
+    max_diff = 0.0f; bad = 0;
+    for (size_t i = 0; i < down_ref.size(); ++i) {
+        const float d = std::fabs(got_down[i] - down_ref[i]);
+        if (d > max_diff) max_diff = d;
+        if (d > 4e-2f + 2e-2f * std::fabs(down_ref[i])) ++bad;
+    }
+    if (bad == 0) {
+        std::printf("[PASS] %s_explicit_eager (max_diff=%.5f)\n", tag, max_diff);
+    } else {
+        std::printf("[FAIL] %s_explicit_eager (bad=%d max_diff=%.5f)\n", tag, bad, max_diff);
+        ++g_failures;
+    }
+}
+
+void run_grouped_awq_g128_prefill_test(Context& ctx, int hidden, int intermediate, const char* tag) {
+    const std::vector<int> counts = {19, 0, 73, 64, 5, 131};
+    const int num_experts = static_cast<int>(counts.size());
+    std::vector<int32_t> h_offsets(num_experts + 1, 0);
+    for (int e = 0; e < num_experts; ++e) h_offsets[e + 1] = h_offsets[e] + counts[e];
+    const int total_tokens = h_offsets.back();
+    std::mt19937 rng(777 + hidden + intermediate);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    std::vector<bf16> h_x(static_cast<size_t>(total_tokens) * hidden);
+    for (auto& v : h_x) v = bf16(dist(rng));
+
+    DeviceArena arena(ctx, 128 * 1024 * 1024);
+    std::vector<MoeAwqG128SlotDesc> h_slots(num_experts);
+    std::vector<std::vector<float>> gu_refs(num_experts), dn_refs(num_experts);
+    for (int e = 0; e < num_experts; ++e) {
+        std::vector<uint32_t> gup, dnp;
+        std::vector<bf16> gus_b, dns_b;
+        quant_awq_g128_host(2 * intermediate, hidden, static_cast<uint32_t>(300 + e), gup, gus_b, gu_refs[e]);
+        quant_awq_g128_host(hidden, intermediate, static_cast<uint32_t>(400 + e), dnp, dns_b, dn_refs[e]);
+        auto* d_guw = static_cast<uint32_t*>(arena.allocate(gup.size() * sizeof(uint32_t), 64));
+        auto* d_gus = static_cast<bf16*>(arena.allocate(gus_b.size() * sizeof(bf16), 64));
+        auto* d_dnw = static_cast<uint32_t*>(arena.allocate(dnp.size() * sizeof(uint32_t), 64));
+        auto* d_dns = static_cast<bf16*>(arena.allocate(dns_b.size() * sizeof(bf16), 64));
+        ctx.copy_sync(d_guw, gup.data(), gup.size() * sizeof(uint32_t));
+        ctx.copy_sync(d_gus, gus_b.data(), gus_b.size() * sizeof(bf16));
+        ctx.copy_sync(d_dnw, dnp.data(), dnp.size() * sizeof(uint32_t));
+        ctx.copy_sync(d_dns, dns_b.data(), dns_b.size() * sizeof(bf16));
+        h_slots[e] = MoeAwqG128SlotDesc{d_guw, d_gus, d_dnw, d_dns};
+    }
+
+    auto* d_slots = static_cast<MoeAwqG128SlotDesc*>(arena.allocate(h_slots.size() * sizeof(MoeAwqG128SlotDesc), 64));
+    auto* d_off = static_cast<int32_t*>(arena.allocate(h_offsets.size() * sizeof(int32_t), 64));
+    auto* d_x = static_cast<bf16*>(arena.allocate(h_x.size() * sizeof(bf16), 64));
+    auto* d_h = static_cast<bf16*>(arena.allocate(static_cast<size_t>(total_tokens) * intermediate * sizeof(bf16), 64));
+    auto* d_out = static_cast<float*>(arena.allocate(static_cast<size_t>(total_tokens) * hidden * sizeof(float), 64));
+    ctx.copy_sync(d_slots, h_slots.data(), h_slots.size() * sizeof(MoeAwqG128SlotDesc));
+    ctx.copy_sync(d_off, h_offsets.data(), h_offsets.size() * sizeof(int32_t));
+    ctx.copy_sync(d_x, h_x.data(), h_x.size() * sizeof(bf16));
+
+    auto ev_gu = grouped_swiglu_gemm_awq_g128_bf16(
+        ctx, d_x, d_slots, d_off, d_h, num_experts, total_tokens, intermediate, hidden);
+    (void)grouped_gemm_awq_g128_down_f32(
+        ctx, d_h, d_slots, d_off, d_out, num_experts, total_tokens, hidden, intermediate, &ev_gu);
+    ctx.sync_compute();
+
+    std::vector<bf16> got_h(static_cast<size_t>(total_tokens) * intermediate);
+    std::vector<float> got_out(static_cast<size_t>(total_tokens) * hidden);
+    ctx.copy_sync(got_h.data(), d_h, got_h.size() * sizeof(bf16));
+    ctx.copy_sync(got_out.data(), d_out, got_out.size() * sizeof(float));
+
+    std::vector<float> ref_h(got_h.size(), 0.0f);
+    std::vector<float> ref_out(got_out.size(), 0.0f);
+    for (int e = 0; e < num_experts; ++e) {
+        for (int r = h_offsets[e]; r < h_offsets[e + 1]; ++r) {
+            for (int i = 0; i < intermediate; ++i) {
+                float g = 0.0f, u = 0.0f;
+                for (int k = 0; k < hidden; ++k) {
+                    const float xv = static_cast<float>(h_x[static_cast<size_t>(r) * hidden + k]);
+                    g += xv * gu_refs[e][static_cast<size_t>(i) * hidden + k];
+                    u += xv * gu_refs[e][static_cast<size_t>(i + intermediate) * hidden + k];
+                }
+                ref_h[static_cast<size_t>(r) * intermediate + i] =
+                    static_cast<float>(bf16((g / (1.0f + std::exp(-g))) * u));
+            }
+            for (int n = 0; n < hidden; ++n) {
+                float acc = 0.0f;
+                for (int i = 0; i < intermediate; ++i) {
+                    acc += ref_h[static_cast<size_t>(r) * intermediate + i] *
+                           dn_refs[e][static_cast<size_t>(n) * intermediate + i];
+                }
+                ref_out[static_cast<size_t>(r) * hidden + n] = acc;
+            }
+        }
+    }
+    float max_dh = 0.0f, max_do = 0.0f;
+    int bad_h = 0, bad_o = 0;
+    for (size_t i = 0; i < got_h.size(); ++i) {
+        const float d = std::fabs(static_cast<float>(got_h[i]) - ref_h[i]);
+        if (d > max_dh) max_dh = d;
+        if (d > 4e-2f + 2e-2f * std::fabs(ref_h[i])) ++bad_h;
+    }
+    for (size_t i = 0; i < got_out.size(); ++i) {
+        const float d = std::fabs(got_out[i] - ref_out[i]);
+        if (d > max_do) max_do = d;
+        if (d > 8e-2f + 3e-2f * std::fabs(ref_out[i])) ++bad_o;
+    }
+    if (bad_h == 0 && bad_o == 0) {
+        std::printf("[PASS] %s (max_dh=%.5f max_do=%.5f)\n", tag, max_dh, max_do);
+    } else {
+        std::printf("[FAIL] %s (bad_h=%d bad_o=%d max_dh=%.5f max_do=%.5f)\n", tag, bad_h, bad_o, max_dh, max_do);
+        ++g_failures;
+    }
+}
+
 void run_grouped_mlx4_prefill_test(Context& ctx, int hidden, int intermediate, const char* tag) {
     // Variable token counts across 6 experts including 0-token, <64, ==64, and >64 (>1 M-tile).
     const std::vector<int> counts = {19, 0, 73, 64, 5, 131};
@@ -1299,6 +1565,14 @@ int main(int argc, char** argv) {
     run_hc_mlx4_test(ctx, 1, 2048, 256, "hc_mlx4_35b_r1");
     run_hc_mlx4_test(ctx, 2, 2048, 256, "hc_mlx4_35b_r2");
     run_hc_mlx4_test(ctx, 1, 2560, 320, "hc_mlx4_38_r1");
+    run_moe_awq_g128_test(ctx, 1, 8, 512, 128, "moe_awq_512x128_t1");
+    run_moe_awq_g128_test(ctx, 1, 8, 768, 256, "moe_awq_768x256_t1");
+    run_moe_awq_g128_test(ctx, 1, 8, 2048, 512, "moe_awq_35b_t1");
+    run_moe_awq_g128_test(ctx, 2, 8, 2048, 512, "moe_awq_35b_t2");
+    run_moe_awq_g128_test(ctx, 1, 8, 2560, 640, "moe_awq_38_t1");
+    run_grouped_awq_g128_prefill_test(ctx, 256, 128, "grouped_awq_256x128");
+    run_grouped_awq_g128_prefill_test(ctx, 512, 256, "grouped_awq_512x256");
+    run_grouped_awq_g128_prefill_test(ctx, 768, 256, "grouped_awq_768x256");
     run_moe_mlx4_test(ctx, 1, 8, 2048, 512, "moe_mlx4_35b_t1");
     run_moe_mlx4_test(ctx, 2, 8, 2048, 512, "moe_mlx4_35b_t2");
     run_moe_mlx4_test(ctx, 1, 8, 2560, 640, "moe_mlx4_38_t1");
