@@ -112,6 +112,13 @@ public:
     // so any pre-recorded L0 command list referencing an earlier pointer stays valid.
     void* scratch_buffer(size_t bytes);
 
+    // Synchronizes compute & copy work and releases all active and retired scratch buffers
+    // while keeping external scratch hooks intact so subsequent scratch_buffer() calls lazily
+    // reallocate. Caller must ensure no pre-recorded L0 command lists referencing prior
+    // scratch pointers will be replayed afterward (e.g. Level 1 VRAM Yield after session teardown).
+    // Returns the total usable scratch bytes released.
+    size_t trim_scratch();
+
     // Synchronizes compute work, releases all externally allocated scratch buffers via the
     // external free hook, and clears external scratch hooks so subsequent ~Context() will
     // never invoke dangling caller callbacks. Safe to call multiple times (idempotent).
