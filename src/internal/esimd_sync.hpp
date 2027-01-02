@@ -4,7 +4,16 @@
 
 namespace aurex::internal {
 
+SYCL_ESIMD_FUNCTION inline void esimd_slm_fence_group() {
+    namespace esimd = sycl::ext::intel::esimd;
+    esimd::fence<esimd::memory_kind::local, esimd::fence_flush_op::none,
+                 esimd::fence_scope::group>();
+}
+
 SYCL_ESIMD_FUNCTION inline void esimd_split_barrier_signal() {
+    // DG2/oneAPI 2026.3: split_barrier<signal> does not emit an implicit SLM fence,
+    // causing non-deterministic stale SLM reads across threads without this fence.
+    esimd_slm_fence_group();
     sycl::ext::intel::experimental::esimd::split_barrier<
         sycl::ext::intel::experimental::esimd::split_barrier_action::signal>();
 }
@@ -12,12 +21,6 @@ SYCL_ESIMD_FUNCTION inline void esimd_split_barrier_signal() {
 SYCL_ESIMD_FUNCTION inline void esimd_split_barrier_wait() {
     sycl::ext::intel::experimental::esimd::split_barrier<
         sycl::ext::intel::experimental::esimd::split_barrier_action::wait>();
-}
-
-SYCL_ESIMD_FUNCTION inline void esimd_slm_fence_group() {
-    namespace esimd = sycl::ext::intel::esimd;
-    esimd::fence<esimd::memory_kind::local, esimd::fence_flush_op::none,
-                 esimd::fence_scope::group>();
 }
 
 SYCL_ESIMD_FUNCTION inline float reduce_simd32(sycl::ext::intel::esimd::simd<float, 32> v) {
