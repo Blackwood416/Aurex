@@ -1428,7 +1428,14 @@ std::string dispatch_gemm_w4a8(
 
     const bool scale_bf16 = (W_scales.dtype == DType::BF16);
 
-    if (M <= 80) {
+    // For wide matrices (N >= 4096), 16x32 re-reads the entire W matrix ceil(M/16) times
+    // (2x..5x DRAM traffic at M=17..80). The GRF=256 128x128 tile streams W exactly once,
+    // beating 16x32 by 1.15x-2.8x across M=22..80 while staying bit-identical W4A8.
+    // Keep 16x32 for M <= 16 (single weight pass) and narrow N < 4096 (e.g. df_conv N=1664).
+    const bool use_low_m = FusedSwiglu
+        ? (M <= 16 || (M <= 80 && N < 2048))
+        : (M <= 16 || (M <= 32 && N < 8192) || (M <= 80 && N < 4096));
+    if (use_low_m) {
         if constexpr (!FusedSwiglu) {
             if (K >= 128 && (K % 128) == 0) {
                 const int half_nk = K >> 7;
