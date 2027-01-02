@@ -256,6 +256,34 @@ void gemm_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A,
                                    const TensorView& W_packed, const TensorView& scales,
                                    const TensorView& Out, int group_size = 64, bool s4_ba = false);
 
+// Single-pass GRF-cached dynamic per-row BF16 -> symmetric INT8 quantization:
+//   scale = row_max > 0 ? row_max / 127.0f : 1.0f; dst_s8 = clamp(rnde(src / scale), -127, 127).
+// Supports arbitrary K % 8 == 0 (single-read GRF-cached path for K % 64 == 0 && K <= 32768).
+void quantize_bf16_to_s8_per_row(Context& ctx, const TensorView& src_bf16,
+                                 const TensorView& dst_s8,
+                                 const TensorView& row_scales_f32);
+
+// Native W4A8 (s8 x s4) ESIMD XMX Prefill GEMM:
+//   C_bf16[M, N] = (A_s8[M, K] @ W_int4[N, K/2]^T) * W_scales[N, K/group_size] * A_row_scales_f32[M].
+// Supports group_size == 64 (K % 64 == 0), BF16 or F32 W_scales, and both native Aurex INT4Sym
+// (s4_ba=false) and two's-complement s4 format_tag::ba (s4_ba=true) layouts without extra copies.
+void gemm_w4a8_int4_bf16(Context& ctx, const TensorView& A_s8,
+                         const TensorView& A_row_scales_f32,
+                         const TensorView& W_packed_u8,
+                         const TensorView& W_scales,
+                         const TensorView& C_bf16,
+                         int group_size = 64, bool s4_ba = false);
+
+// Fused W4A8 (s8 x s4) Gate+Up+SwiGLU ESIMD XMX Prefill GEMM:
+//   Out_bf16[M, N] = SiLU(A_s8 @ W_gate^T * S_gate * A_row_scales) * (A_s8 @ W_up^T * S_up * A_row_scales)
+// where W_gate_up_packed_u8 is [2*N, K/2] and S_gate_up is [2*N, K/group_size] (BF16 or F32).
+void gemm_w4a8_int4_gate_up_swiglu_bf16(Context& ctx, const TensorView& A_s8,
+                                        const TensorView& A_row_scales_f32,
+                                        const TensorView& W_gate_up_packed_u8,
+                                        const TensorView& S_gate_up,
+                                        const TensorView& Out_bf16,
+                                        int group_size = 64, bool s4_ba = false);
+
 // --- Domain-I f32 & bf16 Base Operators ---
 void rmsnorm_f32(Context& ctx, const TensorView& x, const TensorView& weight,
                  const TensorView& out, float eps = 1e-5f);
@@ -312,6 +340,23 @@ std::string append_sdpa_gqa_splitk_bf16_ctrl_l0(
     float scale = 0.0f, int sliding_window = 0,
     const TensorView* gate = nullptr,
     void* scratch_ptr = nullptr);
+
+std::string append_quantize_bf16_to_s8_per_row_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& src_bf16, const TensorView& dst_s8,
+    const TensorView& row_scales_f32);
+
+std::string append_gemm_w4a8_int4_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& A_s8, const TensorView& A_row_scales_f32,
+    const TensorView& W_packed_u8, const TensorView& W_scales,
+    const TensorView& C_bf16, int group_size = 64, bool s4_ba = false);
+
+std::string append_gemm_w4a8_int4_gate_up_swiglu_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& A_s8, const TensorView& A_row_scales_f32,
+    const TensorView& W_gate_up_packed_u8, const TensorView& S_gate_up,
+    const TensorView& Out_bf16, int group_size = 64, bool s4_ba = false);
 } // namespace l0
 
 #ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
@@ -319,6 +364,9 @@ namespace detail {
 using ::aurex::l0::sdpa_gqa_splitk_num_splits;
 using ::aurex::l0::sdpa_gqa_splitk_scratch_bytes;
 using ::aurex::l0::append_sdpa_gqa_splitk_bf16_ctrl_l0;
+using ::aurex::l0::append_quantize_bf16_to_s8_per_row_l0;
+using ::aurex::l0::append_gemm_w4a8_int4_bf16_l0;
+using ::aurex::l0::append_gemm_w4a8_int4_gate_up_swiglu_bf16_l0;
 } // namespace detail
 #endif
 

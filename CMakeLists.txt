@@ -105,6 +105,7 @@ add_library(aurex STATIC
     src/kernels/sdpa_bf16.cpp
     src/kernels/quant_int4_nf4.cpp
     src/kernels/quant_nf4_gemm.cpp
+    src/kernels/quant_w4a8_gemm.cpp
     src/kernels/quant_mlx_affine.cpp
     src/kernels/quant_mlx_hc_moe.cpp
     src/kernels/quant_mxfp4.cpp

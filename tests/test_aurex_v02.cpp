@@ -1068,6 +1068,255 @@ void test_a4_int4_nf4(Context& ctx) {
                        std::abs(y1 - ym) < 16.0f,
                    "quantize_bf16_to_int4_sym_64 + gemv/gemm_int4_gate_up_swiglu_bf16 match");
     }
+    // Verify native W4A8 (s8 x s4) ESIMD XMX Prefill GEMM family + per-row BF16->s8 quantization (eager + L0)
+    {
+        // 1. quantize_bf16_to_s8_per_row: exact CPU reference across all 5 kernel paths + edge cases + L0
+        auto run_quant_case = [&](int M, int K, bool use_l0) {
+            arena.reset();
+            std::vector<bf16> hSrc(size_t(M) * K);
+            for (int m = 0; m < M; ++m) {
+                for (int k = 0; k < K; ++k) {
+                    if (m == 0) {
+                        hSrc[size_t(m) * K + k] = bf16(0.0f); // all-zero row
+                    } else if (m == 1) {
+                        hSrc[size_t(m) * K + k] = bf16(-0.0f); // negative-zero row
+                    } else {
+                        float v = std::sin(float((m * 131 + k * 17) % 1009) * 0.031f) * (0.25f + 2.5f * float(m % 7));
+                        hSrc[size_t(m) * K + k] = bf16(v);
+                    }
+                }
+            }
+            auto dSrc = TensorView::make_2d(arena.allocate(hSrc.size() * 2, 256), M, K, DType::BF16);
+            auto dDst = TensorView::make_2d(arena.allocate(hSrc.size(), 256), M, K, DType::I8);
+            auto dSc  = TensorView::make_1d(arena.allocate(size_t(M) * 4, 256), M, DType::F32);
+            ctx.copy_sync(dSrc.data, hSrc.data(), dSrc.nbytes());
+
+            if (!use_l0) {
+                quantize_bf16_to_s8_per_row(ctx, dSrc, dDst, dSc);
+                ctx.sync_compute();
+            } else {
+                ze_command_list_desc_t cld{};
+                cld.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+                cld.commandQueueGroupOrdinal = ctx.compute_ordinal();
+                ze_command_list_handle_t cl = nullptr;
+                ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cld, &cl), "w4a8_q_cl");
+                std::string kname = l0::append_quantize_bf16_to_s8_per_row_l0(ctx, cl, dSrc, dDst, dSc);
+                check_true(!kname.empty(), "append_quantize_bf16_to_s8_per_row_l0 returned key");
+                ze_check(zeCommandListClose(cl), "w4a8_q_close");
+                ze_check(zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr), "w4a8_q_exec");
+                ze_check(zeCommandQueueSynchronize(ctx.ze_compute_queue(), UINT64_MAX), "w4a8_q_sync");
+                zeCommandListDestroy(cl);
+            }
+
+            std::vector<int8_t> hDst(size_t(M) * K);
+            std::vector<float> hSc(M);
+            ctx.copy_sync(hDst.data(), dDst.data, dDst.nbytes());
+            ctx.copy_sync(hSc.data(), dSc.data, dSc.nbytes());
+
+            int errs = 0;
+            for (int m = 0; m < M; ++m) {
+                float rmax = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    float a = std::fabs(static_cast<float>(hSrc[size_t(m) * K + k]));
+                    if (a > rmax) rmax = a;
+                }
+                float ref_sc = (rmax > 0.0f) ? (rmax / 127.0f) : 1.0f;
+                float inv_sc = (rmax > 0.0f) ? (127.0f / rmax) : 0.0f;
+                if (std::fabs(hSc[m] - ref_sc) > std::max(1e-6f, ref_sc * 1e-5f)) ++errs;
+                for (int k = 0; k < K; ++k) {
+                    float x = static_cast<float>(hSrc[size_t(m) * K + k]);
+                    float qf = std::nearbyint(x * inv_sc);
+                    qf = std::max(-127.0f, std::min(127.0f, qf));
+                    int8_t ref_q = static_cast<int8_t>(static_cast<int>(qf));
+                    if (std::abs(int(hDst[size_t(m) * K + k]) - int(ref_q)) > 1) ++errs;
+                }
+            }
+            check_true(errs == 0, "quantize_bf16_to_s8_per_row exact match");
+        };
+
+        for (int K : {64, 72, 1664, 6656, 14336, 26624}) {
+            run_quant_case(4, K, false);
+            run_quant_case(4, K, true);
+        }
+
+        // 2. gemm_w4a8_int4_bf16 + gemm_w4a8_int4_gate_up_swiglu_bf16 exact CPU reference
+        auto run_w4a8_case = [&](int M, int N, int K, bool s4_ba, bool scale_bf16, bool fused_swiglu, bool use_l0) {
+            arena.reset();
+            const int Nw = fused_swiglu ? (2 * N) : N;
+            const int ng = K / 64;
+            std::vector<int8_t> hA(size_t(M) * K);
+            std::vector<float> hAs(M);
+            std::vector<uint8_t> hW(size_t(Nw) * (K / 2));
+            std::vector<float> hWs_f32(size_t(Nw) * ng);
+            std::vector<bf16> hWs_bf16(size_t(Nw) * ng);
+
+            for (size_t i = 0; i < hA.size(); ++i)
+                hA[i] = static_cast<int8_t>(((i * 37 + 13) % 255) - 127);
+            for (int m = 0; m < M; ++m)
+                hAs[m] = 0.008f + 0.0015f * float(m % 13);
+            for (int n = 0; n < Nw; ++n) {
+                for (int g = 0; g < ng; ++g) {
+                    float s = 0.02f + 0.007f * float((n * 5 + g * 3) % 11);
+                    if (scale_bf16) {
+                        hWs_bf16[size_t(n) * ng + g] = bf16(s);
+                        hWs_f32[size_t(n) * ng + g] = static_cast<float>(hWs_bf16[size_t(n) * ng + g]);
+                    } else {
+                        hWs_f32[size_t(n) * ng + g] = s;
+                    }
+                }
+                for (int k = 0; k < K; k += 2) {
+                    int q0 = ((n * 13 + k * 7 + 3) % 15) - 7;       // -7..7
+                    int q1 = ((n * 17 + (k + 1) * 5 + 1) % 16) - 8; // -8..7
+                    if (s4_ba) {
+                        hW[size_t(n) * (K / 2) + k / 2] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+                    } else {
+                        hW[size_t(n) * (K / 2) + k / 2] = static_cast<uint8_t>(((q0 + 8) << 4) | (q1 + 8));
+                    }
+                }
+            }
+
+            auto dA  = TensorView::make_2d(arena.allocate(hA.size(), 256), M, K, DType::I8);
+            auto dAs = TensorView::make_1d(arena.allocate(size_t(M) * 4, 256), M, DType::F32);
+            auto dW  = TensorView::make_2d(arena.allocate(hW.size(), 256), Nw, K / 2, DType::U8);
+            auto dWs = scale_bf16
+                ? TensorView::make_2d(arena.allocate(hWs_bf16.size() * 2, 256), Nw, ng, DType::BF16)
+                : TensorView::make_2d(arena.allocate(hWs_f32.size() * 4, 256), Nw, ng, DType::F32);
+            auto dC  = TensorView::make_2d(arena.allocate(size_t(M) * N * 2, 256), M, N, DType::BF16);
+
+            ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+            ctx.copy_sync(dAs.data, hAs.data(), dAs.nbytes());
+            ctx.copy_sync(dW.data, hW.data(), dW.nbytes());
+            if (scale_bf16) ctx.copy_sync(dWs.data, hWs_bf16.data(), dWs.nbytes());
+            else ctx.copy_sync(dWs.data, hWs_f32.data(), dWs.nbytes());
+
+            if (!use_l0) {
+                if (fused_swiglu) gemm_w4a8_int4_gate_up_swiglu_bf16(ctx, dA, dAs, dW, dWs, dC, 64, s4_ba);
+                else gemm_w4a8_int4_bf16(ctx, dA, dAs, dW, dWs, dC, 64, s4_ba);
+                ctx.sync_compute();
+            } else {
+                ze_command_list_desc_t cld{};
+                cld.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+                cld.commandQueueGroupOrdinal = ctx.compute_ordinal();
+                ze_command_list_handle_t cl = nullptr;
+                ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cld, &cl), "w4a8_g_cl");
+                std::string kname = fused_swiglu
+                    ? l0::append_gemm_w4a8_int4_gate_up_swiglu_bf16_l0(ctx, cl, dA, dAs, dW, dWs, dC, 64, s4_ba)
+                    : l0::append_gemm_w4a8_int4_bf16_l0(ctx, cl, dA, dAs, dW, dWs, dC, 64, s4_ba);
+                check_true(!kname.empty(), "w4a8 L0 appender returned key");
+                ze_check(zeCommandListClose(cl), "w4a8_g_close");
+                ze_check(zeCommandQueueExecuteCommandLists(ctx.ze_compute_queue(), 1, &cl, nullptr), "w4a8_g_exec");
+                ze_check(zeCommandQueueSynchronize(ctx.ze_compute_queue(), UINT64_MAX), "w4a8_g_sync");
+                zeCommandListDestroy(cl);
+            }
+
+            std::vector<bf16> hC(size_t(M) * N);
+            ctx.copy_sync(hC.data(), dC.data, dC.nbytes());
+
+            auto dot_row = [&](int m, int wn) -> float {
+                float sum = 0.0f;
+                for (int g = 0; g < ng; ++g) {
+                    int32_t acc = 0;
+                    for (int kk = 0; kk < 64; ++kk) {
+                        int k = g * 64 + kk;
+                        uint8_t b = hW[size_t(wn) * (K / 2) + k / 2];
+                        int8_t w = 0;
+                        if (s4_ba) {
+                            w = (k & 1) ? (static_cast<int8_t>(b) >> 4)
+                                        : (static_cast<int8_t>(b << 4) >> 4);
+                        } else {
+                            w = static_cast<int8_t>(((k & 1) ? (b & 0xF) : (b >> 4)) - 8);
+                        }
+                        acc += int32_t(hA[size_t(m) * K + k]) * int32_t(w);
+                    }
+                    sum += static_cast<float>(acc) * hWs_f32[size_t(wn) * ng + g];
+                }
+                return sum * hAs[m];
+            };
+
+            int errs = 0;
+            // Sample all elements for small/medium cases, stride check for large K=6656 case
+            const int step_m = (M * N > 65536) ? 7 : 1;
+            const int step_n = (M * N > 65536) ? 13 : 1;
+            for (int m = 0; m < M; m += step_m) {
+                for (int n = 0; n < N; n += step_n) {
+                    float ref = 0.0f;
+                    if (fused_swiglu) {
+                        float g = dot_row(m, n);
+                        float u = dot_row(m, N + n);
+                        ref = (g / (1.0f + std::exp(-g))) * u;
+                    } else {
+                        ref = dot_row(m, n);
+                    }
+                    float got = static_cast<float>(hC[size_t(m) * N + n]);
+                    float ref_bf = static_cast<float>(bf16(ref));
+                    float tol = std::max(2e-2f, std::fabs(ref_bf) * 0.015f);
+                    if (!std::isfinite(got) || std::fabs(got - ref_bf) > tol) {
+                        if (errs < 3) {
+                            std::printf("  [W4A8 MISMATCH] M=%d N=%d K=%d s4ba=%d bf16=%d sw=%d l0=%d (%d,%d) got=%f ref=%f\n",
+                                        M, N, K, int(s4_ba), int(scale_bf16), int(fused_swiglu), int(use_l0), m, n, got, ref_bf);
+                        }
+                        ++errs;
+                    }
+                }
+            }
+            check_true(errs == 0, "W4A8 GEMM/SwiGLU CPU reference 0 errors");
+        };
+
+        // Low-M (16x64): M=1, M=17 odd, M=32 DFlash-2 conv_p (K=6656, N=1664)
+        for (bool s4_ba : {false, true}) {
+            for (bool bf16_sc : {false, true}) {
+                run_w4a8_case(17, 77, 192, s4_ba, bf16_sc, false, false);
+                run_w4a8_case(17, 77, 192, s4_ba, bf16_sc, false, true);
+                run_w4a8_case(17, 70, 192, s4_ba, bf16_sc, true, false);
+                run_w4a8_case(17, 70, 192, s4_ba, bf16_sc, true, true);
+                // Low-M 16x32 K-Split=2 (K=256, nk=4)
+                run_w4a8_case(32, 77, 256, s4_ba, bf16_sc, false, false);
+                run_w4a8_case(32, 77, 256, s4_ba, bf16_sc, false, true);
+                // Large-M fast aligned 128x128 (GEMM) & 128x64 (SwiGLU), nk=4 (fast unguarded path)
+                run_w4a8_case(256, 256, 256, s4_ba, bf16_sc, false, false);
+                run_w4a8_case(256, 256, 256, s4_ba, bf16_sc, false, true);
+                run_w4a8_case(256, 128, 256, s4_ba, bf16_sc, true, false);
+                run_w4a8_case(256, 128, 256, s4_ba, bf16_sc, true, true);
+                // Large-M nk=5 (tests nk%4!=0 guarded tail!)
+                run_w4a8_case(256, 256, 320, s4_ba, bf16_sc, false, false);
+                run_w4a8_case(256, 256, 320, s4_ba, bf16_sc, false, true);
+                run_w4a8_case(256, 128, 320, s4_ba, bf16_sc, true, false);
+                run_w4a8_case(256, 128, 320, s4_ba, bf16_sc, true, true);
+                // Large-M odd guarded 128x128_g / 128x64_g
+                run_w4a8_case(131, 140, 192, s4_ba, bf16_sc, false, false);
+                run_w4a8_case(131, 140, 192, s4_ba, bf16_sc, false, true);
+                run_w4a8_case(131, 70, 192, s4_ba, bf16_sc, true, false);
+                run_w4a8_case(131, 70, 192, s4_ba, bf16_sc, true, true);
+            }
+        }
+        // DFlash-2 conv_p real shape (M=32, K=6656, N=1664) + M=1 corner
+        run_w4a8_case(1, 64, 128, true, true, false, false);
+        run_w4a8_case(32, 1664, 6656, true, true, false, true);
+        run_w4a8_case(32, 1664, 6656, false, false, false, false);
+
+        // Negative validation guards
+        arena.reset();
+        auto dBadA = TensorView::make_2d(arena.allocate(256, 256), 2, 64, DType::I8);
+        auto dBadAs = TensorView::make_1d(arena.allocate(64, 256), 2, DType::F32);
+        auto dBadW = TensorView::make_2d(arena.allocate(1024, 256), 8, 32, DType::U8);
+        auto dBadWs = TensorView::make_2d(arena.allocate(64, 256), 8, 1, DType::F32);
+        auto dBadC = TensorView::make_2d(arena.allocate(256, 256), 2, 8, DType::BF16);
+        {
+            bool threw = false;
+            try { gemm_w4a8_int4_bf16(ctx, dBadA, dBadAs, dBadW, dBadWs, dBadC, 32, false); }
+            catch (const AurexException&) { threw = true; }
+            check_true(threw, "gemm_w4a8_int4_bf16 must reject group_size != 64");
+        }
+        auto dBadQSrc = TensorView::make_2d(arena.allocate(64, 256), 2, 12, DType::BF16);
+        auto dBadQDst = TensorView::make_2d(arena.allocate(64, 256), 2, 12, DType::I8);
+        {
+            bool threw = false;
+            try { quantize_bf16_to_s8_per_row(ctx, dBadQSrc, dBadQDst, dBadAs); }
+            catch (const AurexException&) { threw = true; }
+            check_true(threw, "quantize_bf16_to_s8_per_row must reject K % 8 != 0");
+        }
+    }
+
     std::printf("  [PASS] Test A4 (NF4 + INT4Sym GEMV & ESIMD XMX GEMM aligned + odd: 0 errors)\n");
 }
 
