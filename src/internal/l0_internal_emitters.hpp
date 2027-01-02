@@ -113,10 +113,6 @@ std::string append_rope_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                 int head_dim, int rotary_dim,
                                 int start_pos, float theta);
 
-std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
-                                     const TensorView& W_packed, const TensorView& scales,
-                                     const TensorView& x, const TensorView& y,
-                                     int group_size);
 
 std::string append_gemm_nf4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
                                     const TensorView& A, const TensorView& W_packed,
@@ -201,6 +197,20 @@ std::string append_dynamic_scale_step_f32_l0(Context& ctx,
                                              const GraphControl* d_ctrl,
                                              int32_t step_idx);
 
+bool try_esimd_int4_gemm_bf16(Context& ctx, const TensorView& A,
+                              const TensorView& W_packed, const TensorView& scales,
+                              const TensorView& C, int group_size);
+
+bool try_append_esimd_int4_gemm_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                        const TensorView& A, const TensorView& W_packed,
+                                        const TensorView& scales, const TensorView& C,
+                                        int group_size, std::string& label_out);
+
+std::string append_gemm_int4_gate_up_swiglu_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                                    const TensorView& A, const TensorView& W_packed,
+                                                    const TensorView& scales, const TensorView& Out,
+                                                    int group_size);
+
 } // namespace detail
 
 namespace l0 {
@@ -275,6 +285,11 @@ std::string append_residual_add_bf16_l0(Context& ctx, ze_command_list_handle_t c
                                         const TensorView& x, const TensorView& residual,
                                         const TensorView& out);
 
+std::string append_gemv_int4_bf16_l0(Context& ctx, ze_command_list_handle_t cmd_list,
+                                     const TensorView& W_packed, const TensorView& scales,
+                                     const TensorView& x, const TensorView& y,
+                                     int group_size);
+
 } // namespace l0
 
 #ifndef AUREX_DISABLE_LEGACY_DETAIL_L0_ALIASES
@@ -291,6 +306,7 @@ using ::aurex::l0::append_gemv_mlx_affine_bf16_l0;
 using ::aurex::l0::append_gemv_mlx_affine_gate_up_swiglu_bf16_l0;
 using ::aurex::l0::append_gemm_mlx_affine_bf16_l0;
 using ::aurex::l0::append_residual_add_bf16_l0;
+using ::aurex::l0::append_gemv_int4_bf16_l0;
 } // namespace detail
 #endif
 

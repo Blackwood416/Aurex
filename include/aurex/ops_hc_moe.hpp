@@ -216,6 +216,17 @@ void quantize_bf16_to_nf4_64(
     int rows,
     int cols);
 
+// Quantize row-major BF16 [rows, cols] (cols % 64 == 0) into symmetric INT4 (q in [-8,7], stored as q+8)
+// packed [rows, cols/2] U8 (high nibble = even index, low nibble = odd index) + scale [rows, cols/64] (BF16 or F32).
+void quantize_bf16_to_int4_sym_64(
+    Context& ctx,
+    const bf16* src,
+    uint8_t* packed_out,
+    void* scale_out,
+    DType scale_dtype,
+    int rows,
+    int cols);
+
 // --- 2. Nested256 NF4 Grouped MoE Decode Ops (ESIMD) ---
 
 // Grouped NF4 (blocksize=64, nested_blocksize=256) Gate+Up+SwiGLU for active experts.
@@ -801,11 +812,51 @@ std::string append_gemv_nf4_bf16_l0(
     const TensorView& x, const TensorView& y,
     int group_size, const TensorView* quant_map);
 
+// Single-pass ESIMD 16x128 NF4 GEMM for M in [5..16], group_size==64, K%128==0, N%8==0.
+// Returns true if appended to cmd_list; false if caller should fall back to 4-row GEMV chunks.
+bool append_gemm_nf4_16x128_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& absmax,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
+bool append_gemm_nf4_gate_up_swiglu_16x128_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& absmax,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
+// Single-pass ESIMD scale-factored INT4Sym 16x128 dpas GEMM for M in [5..16],
+// group_size==64, K%128==0, N%8==0. Returns true if appended to cmd_list.
+bool append_gemm_int4_16x128_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
+bool append_gemm_int4_gate_up_swiglu_16x128_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
 std::string append_gemv_nf4_gate_up_swiglu_bf16_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
     const TensorView& W_packed, const TensorView& absmax,
     const TensorView& x, const TensorView& y,
     int group_size, const TensorView* quant_map);
+
+std::string append_gemv_int4_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y,
+    int group_size);
+
+std::string append_gemv_int4_gate_up_swiglu_bf16_l0(
+    Context& ctx, ze_command_list_handle_t cmd_list,
+    const TensorView& W_packed, const TensorView& scales,
+    const TensorView& x, const TensorView& y,
+    int group_size);
 
 std::string append_decode_prepare_qgkv_partial_bf16_ctrl_l0(
     Context& ctx, ze_command_list_handle_t cmd_list,
@@ -946,6 +997,12 @@ using ::aurex::l0::append_qsa_score_and_select_blocks_ctrl_l0;
 using ::aurex::l0::append_qsa_kv_stream_resolve_ctrl_l0;
 using ::aurex::l0::append_argmax_bf16_l0;
 using ::aurex::l0::append_argmax_margin_rows_bf16_l0;
+using ::aurex::l0::append_gemm_nf4_16x128_l0;
+using ::aurex::l0::append_gemm_nf4_gate_up_swiglu_16x128_l0;
+using ::aurex::l0::append_gemm_int4_16x128_l0;
+using ::aurex::l0::append_gemm_int4_gate_up_swiglu_16x128_l0;
+using ::aurex::l0::append_gemv_int4_bf16_l0;
+using ::aurex::l0::append_gemv_int4_gate_up_swiglu_bf16_l0;
 } // namespace detail
 #endif
 } // namespace aurex

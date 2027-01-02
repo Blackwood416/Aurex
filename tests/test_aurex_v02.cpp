@@ -656,8 +656,10 @@ void test_a4_int4_nf4(Context& ctx) {
                     out[static_cast<size_t>(n) * K + k0] = static_cast<float>(bf16(kDefaultNf4QuantMap[c0] * s0));
                     out[static_cast<size_t>(n) * K + k1] = static_cast<float>(bf16(kDefaultNf4QuantMap[c1] * s1));
                 } else {
-                    out[static_cast<size_t>(n) * K + k0] = static_cast<float>(bf16(static_cast<float>(static_cast<int>(c0) - 8) * s0));
-                    out[static_cast<size_t>(n) * K + k1] = static_cast<float>(bf16(static_cast<float>(static_cast<int>(c1) - 8) * s1));
+                    // Compare against exact FP32 dequantization (q - 8) * scale; ESIMD INT4Sym GEMV
+                    // accumulates in FP32 without intermediate BF16 weight rounding.
+                    out[static_cast<size_t>(n) * K + k0] = static_cast<float>(static_cast<int>(c0) - 8) * s0;
+                    out[static_cast<size_t>(n) * K + k1] = static_cast<float>(static_cast<int>(c1) - 8) * s1;
                 }
             }
         }
@@ -667,7 +669,8 @@ void test_a4_int4_nf4(Context& ctx) {
     for (QuantKind kind : {QuantKind::NF4, QuantKind::INT4Sym}) {
         // GEMV (rows=1 & rows=4, aligned + odd N)
         for (auto [rows, N, K, gs] : std::vector<std::tuple<int, int, int, int>>{
-                 {1, 512, 1024, 64}, {4, 137, 192, 64}, {1, 129, 130, 32}}) {
+                 {1, 512, 1024, 64}, {4, 137, 192, 64}, {1, 129, 130, 32},
+                 {2, 129, 192, 64}, {3, 137, 192, 64}}) {
             arena.reset();
             std::vector<float> hWf(N * K);
             fill_f32(hWf, 801 + N);
@@ -754,6 +757,106 @@ void test_a4_int4_nf4(Context& ctx) {
             check_true(errs == 0, "4-bit ESIMD XMX GEMM 0 errors");
         }
     }
+
+    // A3: misaligned base pointers must bypass Gemm4BitFastEsimdKernel (overaligned<64>/<16>
+    // loads are UB there) and take the generic dpasw fallback for eager and L0 paths.
+    for (QuantKind kind : {QuantKind::NF4, QuantKind::INT4Sym}) {
+        const int M = 64, N = 64, K = 128, gs = 64;
+        arena.reset();
+        std::vector<float> hWf(N * K);
+        fill_f32(hWf, 1101 + M);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hSc;
+        if (kind == QuantKind::NF4) quantize_nf4_host(hWf.data(), N, K, gs, hWp, hSc);
+        else quantize_int4_sym_host(hWf.data(), N, K, gs, hWp, hSc);
+        std::vector<float> hWdq = dequant_ref(kind, hWp, hSc, N, K, gs);
+        std::vector<bf16> hA(M * K), hCe(M * N), hCg(M * N);
+        fill_bf16(hA, 1102 + N);
+
+        // +4B offsets: still 4B-aligned for the generic kernel's scalar/uint32 loads,
+        // but neither 64B-aligned (A) nor 16B-aligned (W_packed).
+        uint8_t* raw_a = static_cast<uint8_t*>(arena.allocate(hA.size() * 2 + 64, 256));
+        uint8_t* raw_w = static_cast<uint8_t*>(arena.allocate(hWp.size() + 64, 256));
+        auto dA = TensorView::make_2d(raw_a + 4, M, K, DType::BF16);
+        auto dWp = TensorView::make_2d(raw_w + 4, N, K / 2, DType::U8);
+        auto dSc = TensorView::make_2d(arena.allocate(hSc.size() * 4, 256), N, (K + gs - 1) / gs, DType::F32);
+        auto dCe = TensorView::make_2d(arena.allocate(hCe.size() * 2, 256), M, N, DType::BF16);
+        auto dCg = TensorView::make_2d(arena.allocate(hCg.size() * 2, 256), M, N, DType::BF16);
+        ctx.copy_sync(dA.data, hA.data(), dA.nbytes());
+        ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+        ctx.copy_sync(dSc.data, hSc.data(), dSc.nbytes());
+
+        if (kind == QuantKind::NF4) gemm_nf4_bf16(ctx, dA, dWp, dSc, dCe, gs);
+        else gemm_int4_bf16(ctx, dA, dWp, dSc, dCe, gs);
+        ctx.sync_compute();
+        ctx.copy_sync(hCe.data(), dCe.data, dCe.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tA = gb.bind_external(dA), tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tC = gb.bind_external(dCg);
+        if (kind == QuantKind::NF4) gb.gemm_nf4_bf16(tA, tW, tS, gs, {}, tC);
+        else gb.gemm_int4_bf16(tA, tW, tS, gs, tC);
+        ExecutableGraph g = gb.compile(true);
+        g.replay(true);
+        ctx.copy_sync(hCg.data(), dCg.data, dCg.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < M; ++r) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k)
+                    acc += static_cast<double>(static_cast<float>(hA[r * K + k])) * hWdq[n * K + k];
+                float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                const float tol = 3e-2f + 3e-2f * std::abs(ref);
+                if (!(std::abs(static_cast<float>(hCe[r * N + n]) - ref) <= tol)) ++errs;
+                if (!(std::abs(static_cast<float>(hCg[r * N + n]) - ref) <= tol)) ++errs;
+            }
+        }
+        check_true(errs == 0, "A3: misaligned A/W inputs take generic GEMM fallback (eager + L0)");
+    }
+
+    // A4: rows == 3 dispatch for the INT4Sym GEMV L0 fallback (K % 256 != 0 forces the
+    // generic Gemv4BitKernel path instead of the ESIMD kernels).
+    {
+        const int rows = 3, N = 137, K = 192, gs = 64;
+        arena.reset();
+        std::vector<float> hWf(N * K);
+        fill_f32(hWf, 1201 + N);
+        std::vector<uint8_t> hWp;
+        std::vector<float> hSc;
+        quantize_int4_sym_host(hWf.data(), N, K, gs, hWp, hSc);
+        std::vector<float> hWdq = dequant_ref(QuantKind::INT4Sym, hWp, hSc, N, K, gs);
+        std::vector<bf16> hX(rows * K), hY(rows * N);
+        fill_bf16(hX, 1202 + rows);
+        auto dWp = TensorView::make_2d(arena.allocate(hWp.size(), 256), N, K / 2, DType::U8);
+        auto dSc = TensorView::make_2d(arena.allocate(hSc.size() * 4, 256), N, (K + gs - 1) / gs, DType::F32);
+        auto dX = TensorView::make_2d(arena.allocate(hX.size() * 2, 256), rows, K, DType::BF16);
+        auto dY = TensorView::make_2d(arena.allocate(hY.size() * 2, 256), rows, N, DType::BF16);
+        ctx.copy_sync(dWp.data, hWp.data(), dWp.nbytes());
+        ctx.copy_sync(dSc.data, hSc.data(), dSc.nbytes());
+        ctx.copy_sync(dX.data, hX.data(), dX.nbytes());
+
+        DeviceArena work(ctx, 4 * 1024 * 1024);
+        GraphBuilder gb(ctx, work);
+        auto tW = gb.bind_external(dWp), tS = gb.bind_external(dSc), tX = gb.bind_external(dX), tY = gb.bind_external(dY);
+        gb.gemv_int4_bf16(tW, tS, tX, gs, tY);
+        ExecutableGraph g = gb.compile(true);
+        g.replay(true);
+        ctx.copy_sync(hY.data(), dY.data, dY.nbytes());
+
+        int errs = 0;
+        for (int r = 0; r < rows; ++r) {
+            for (int n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k)
+                    acc += static_cast<double>(static_cast<float>(hX[r * K + k])) * hWdq[n * K + k];
+                float ref = static_cast<float>(bf16(static_cast<float>(acc)));
+                if (!(std::abs(static_cast<float>(hY[r * N + n]) - ref) <= 2e-2f + 2e-2f * std::abs(ref))) ++errs;
+            }
+        }
+        check_true(errs == 0, "A4: INT4Sym L0 GEMV rows==3 dispatch 0 errors");
+    }
+
     std::printf("  [PASS] Test A4 (NF4 + INT4Sym GEMV & ESIMD XMX GEMM aligned + odd: 0 errors)\n");
 }
 
@@ -2540,7 +2643,9 @@ void test_f5_esimd_nf4_gdn_argmax(Context& ctx) {
     // 2. ESIMD NF4 GateUpSwiGLU GEMV (regular fused, custom LUT KSplit=2 unaligned tail, wide FFN ff_dim=4096)
     for (auto [ff_dim, K, rows, scale_bf16, use_custom] : std::vector<std::tuple<int, int, int, bool, bool>>{
              {512, 512, 1, true, false}, {512, 512, 2, false, false}, {4096, 512, 1, true, false},
-             {33, 4096, 1, false, true}, {33, 4096, 1, true, true}}) {
+             {33, 4096, 1, false, true}, {33, 4096, 1, true, true},
+             // A4: F32-absmax fallback path (K % 256 != 0) with multi-row batches
+             {512, 128, 2, false, false}, {512, 128, 3, false, false}}) {
         arena.reset();
         const int N2 = 2 * ff_dim;
         const float* lut = use_custom ? custom_lut : kDefaultNf4QuantMap.data();

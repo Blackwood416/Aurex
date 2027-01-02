@@ -182,7 +182,7 @@ std::string GraphBuilder::lower_op_node(const OpNode& op, ze_command_list_handle
                 break;
             }
             case OpKind::GemvINT4BF16:
-                label = detail::append_gemv_int4_bf16_l0(
+                label = l0::append_gemv_int4_bf16_l0(
                     ctx_, cmd_list, tensors_[op.in0.id].view,
                     tensors_[op.in1.id].view, tensors_[op.in2.id].view,
                     tensors_[op.out.id].view, op.iarg0);
