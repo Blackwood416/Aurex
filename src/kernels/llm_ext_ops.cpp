@@ -1936,6 +1936,954 @@ sycl::event fused_gate_up_swiglu_f32_to_16(Context& ctx, const float* gate_up_f3
                  gate_up_f32, static_cast<bf16*>(out), rows, intermediate});
 }
 
+// =========================================================================
+// 10b. O(1)-Scratch Zero-Atomic Wide BF16 Top-K / Top-P Sampling
+//      Supports top_k == 0 (full vocab) or top_k > 64 when out_topk_* == nullptr.
+//      Exact descending-logit / lowest-id tie-breaking using 16-bit BF16 ord16
+//      2-level (256 x 256) histograms and Neumaier float32 compensated sums (no FP64).
+// =========================================================================
+constexpr int kWideWgs     = 64;
+constexpr int kWideThreads = 32;
+constexpr int kWideBins    = 256;
+
+constexpr size_t kWideCoarseCntOff  = 0;        // 64 * 256 * 4 = 65536 B
+constexpr size_t kWideFineCntOff    = 65536;    // 64 * 256 * 4 = 65536 B
+constexpr size_t kWideCoarseMassOff = 131072;   // 64 * 256 * 4 = 65536 B
+constexpr size_t kWideWgMaxOff      = 196608;   // 64 * 4       = 256 B
+constexpr size_t kWideMetaOff       = 196864;   // 24 * 4       = 96 B (pad to 128 B)
+constexpr size_t kWideWgHitOff      = 196992;   // 64 * 4       = 256 B
+constexpr size_t kWideTotFineOff    = 197248;   // 256 * 4      = 1024 B
+constexpr size_t kWideTotMassOff    = 198272;   // 256 * 4      = 1024 B
+constexpr size_t kWideRowScratch    = 199424;   // 256B-aligned (~195 KB/row)
+
+// Meta indices (uint32_t array at rbuf + kWideMetaOff):
+constexpr int kWmMaxOrd       = 0;
+constexpr int kWmTotalValid   = 1;
+constexpr int kWmEffK         = 2;
+constexpr int kWmHiK          = 3;
+constexpr int kWmLoK          = 4;
+constexpr int kWmThK          = 5;
+constexpr int kWmRemK         = 6;
+constexpr int kWmPHi          = 7;
+constexpr int kWmThP          = 8;
+constexpr int kWmTakeEqP      = 9;
+constexpr int kWmDrawHi       = 10;
+constexpr int kWmDrawOrd      = 11;
+constexpr int kWmDrawRank     = 12;
+constexpr int kWmRawTotBits   = 13;
+constexpr int kWmEffMassBits  = 14;
+constexpr int kWmDrawMassBits = 15;
+constexpr int kWmMassAbovePHi = 16;
+constexpr int kWmMassAboveDHi = 17;
+constexpr int kWmFlags        = 18; // b0=has_valid, b1=need_p_fine, b2=need_draw_fine, b3=draw_done
+constexpr int kWmGtHiK        = 19;
+
+constexpr uint32_t kWfHasValid     = 1u << 0;
+constexpr uint32_t kWfNeedPFine    = 1u << 1;
+constexpr uint32_t kWfNeedDrawFine = 1u << 2;
+constexpr uint32_t kWfDrawDone     = 1u << 3;
+
+SYCL_ESIMD_FUNCTION __forceinline uint32_t wide_f32_to_u32(float x) {
+    esimd_simd<float, 1> v(x);
+    return v.bit_cast_view<uint32_t>()[0];
+}
+
+SYCL_ESIMD_FUNCTION __forceinline float wide_u32_to_f32(uint32_t x) {
+    esimd_simd<uint32_t, 1> v(x);
+    return v.bit_cast_view<float>()[0];
+}
+
+SYCL_ESIMD_FUNCTION __forceinline float wide_clamp_f32(float x, float lo, float hi) {
+    return (x < lo) ? lo : ((x > hi) ? hi : x);
+}
+
+SYCL_ESIMD_FUNCTION __forceinline uint32_t wide_clamp_u32(uint32_t x, uint32_t lo, uint32_t hi) {
+    return (x < lo) ? lo : ((x > hi) ? hi : x);
+}
+
+SYCL_ESIMD_FUNCTION __forceinline uint32_t wide_ceil_ratio_u32(float num, float den) {
+    if (!(den > 0.0f) || !(num > 0.0f)) return 1u;
+    const float q = num / den;
+    uint32_t k = static_cast<uint32_t>(q);
+    if (static_cast<float>(k) < q) ++k;
+    return (k > 0u) ? k : 1u;
+}
+
+SYCL_ESIMD_FUNCTION __forceinline float wide_ord16_to_f32(uint32_t ord) {
+    const uint16_t o = static_cast<uint16_t>(ord);
+    const uint16_t raw = (o & 0x8000u) ? static_cast<uint16_t>(o ^ 0x8000u)
+                                       : static_cast<uint16_t>(~o);
+    return wide_u32_to_f32(static_cast<uint32_t>(raw) << 16);
+}
+
+SYCL_ESIMD_FUNCTION __forceinline float wide_prob_from_ord(uint32_t ord, float max_val, float inv_temp) {
+    const float x = wide_ord16_to_f32(ord);
+    float diff = (x - max_val) * inv_temp;
+    if (diff > 0.0f) diff = 0.0f;
+    if (diff < -100.0f) return 0.0f;
+    return esimd::exp2(diff * 1.4426950408889634f);
+}
+
+SYCL_ESIMD_FUNCTION __forceinline void wide_neumaier_add(float& sum, float& comp, float val) {
+    const float t = sum + val;
+    const float abs_sum = (sum >= 0.0f) ? sum : -sum;
+    const float abs_val = (val >= 0.0f) ? val : -val;
+    if (abs_sum >= abs_val) comp += (sum - t) + val;
+    else comp += (val - t) + sum;
+    sum = t;
+}
+
+SYCL_ESIMD_FUNCTION __forceinline void wide_chunk_bounds(int vocab_size, int wg, int tid,
+                                                         int& g_start, int& g_end,
+                                                         int& t_start, int& t_end) {
+    const int wg_chunk = (((vocab_size + kWideWgs - 1) / kWideWgs) + 31) & ~31;
+    g_start = wg * wg_chunk;
+    g_end = (vocab_size < g_start + wg_chunk) ? vocab_size : (g_start + wg_chunk);
+    if (g_start >= g_end) {
+        t_start = g_start;
+        t_end = g_start;
+        return;
+    }
+    const int wg_len = g_end - g_start;
+    const int t_chunk = (((wg_len + kWideThreads - 1) / kWideThreads) + 31) & ~31;
+    t_start = g_start + tid * t_chunk;
+    t_end = (g_end < t_start + t_chunk) ? g_end : (t_start + t_chunk);
+}
+
+struct WideDrawRes {
+    uint32_t draw_hi;
+    uint32_t draw_ord;
+    uint32_t draw_rank;
+    float mass_above_dhi;
+    bool draw_done;
+};
+
+// K1: Build wg_coarse_cnt[64][256] and wg_max_ord[64] in 32 KB SLM (zero atomics).
+struct EsimdSampleWideCoarseKernel {
+    static constexpr int kSlmBytes = kWideBins * kWideThreads * 4; // 32768 B
+    const uint16_t* logits_u16;
+    uint8_t* scratch;
+    int vocab_size;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int g = static_cast<int>(it.get_group(0));
+        const int row = g / kWideWgs;
+        const int wg = g % kWideWgs;
+        const int tid = static_cast<int>(it.get_local_linear_id());
+
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        uint32_t* wg_coarse = reinterpret_cast<uint32_t*>(rbuf + kWideCoarseCntOff) + wg * kWideBins;
+        uint32_t* wg_max = reinterpret_cast<uint32_t*>(rbuf + kWideWgMaxOff);
+
+        int g_start, g_end, t_start, t_end;
+        wide_chunk_bounds(vocab_size, wg, tid, g_start, g_end, t_start, t_end);
+        if (g_start >= g_end) {
+            for (int b = tid; b < kWideBins; b += kWideThreads) wg_coarse[b] = 0u;
+            if (tid == 0) wg_max[wg] = 0u;
+            return;
+        }
+
+        // Zero SLM histogram (strided bank-conflict-free: bin * 32 + tid).
+        for (int b = 0; b < kWideBins; ++b) {
+            esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>((b * kWideThreads + tid) * 4), 0u);
+        }
+        const uint16_t* row_u16 = logits_u16 + static_cast<size_t>(row) * vocab_size;
+        const bool aligned4 = ((reinterpret_cast<uintptr_t>(row_u16) & 3u) == 0);
+        uint32_t my_max = 0u;
+        bool my_any = false;
+
+        int idx = t_start;
+        for (; idx + 32 <= t_end; idx += 32) {
+            esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u));
+            if (aligned4) {
+                raw = esimd::block_load<uint16_t, 32>(row_u16 + idx);
+            } else {
+                for (int i = 0; i < 32; ++i) raw[i] = row_u16[idx + i];
+            }
+            esimd_simd<uint16_t, 32> ord;
+            esimd::simd_mask<32> valid;
+            bf16_raw_to_ord16_v32(raw, ord, valid);
+            uint32_t vm = esimd::pack_mask(valid);
+            if (vm == 0u) continue;
+            for (int l = 0; l < 32; ++l) {
+                if ((vm & (1u << l)) == 0u) continue;
+                const uint32_t o = static_cast<uint32_t>(ord[l]);
+                if (!my_any || o > my_max) { my_max = o; my_any = true; }
+                const uint32_t off = (((o >> 8) * kWideThreads) + static_cast<uint32_t>(tid)) * 4u;
+                const uint32_t c = esimd::slm_scalar_load<uint32_t>(off);
+                esimd::slm_scalar_store<uint32_t>(off, c + 1u);
+            }
+        }
+        for (; idx < t_end; ++idx) {
+            bool ok = false;
+            const uint32_t o = static_cast<uint32_t>(bf16_raw_to_ord16_scalar(row_u16[idx], ok));
+            if (!ok) continue;
+            if (!my_any || o > my_max) { my_max = o; my_any = true; }
+            const uint32_t off = (((o >> 8) * kWideThreads) + static_cast<uint32_t>(tid)) * 4u;
+            const uint32_t c = esimd::slm_scalar_load<uint32_t>(off);
+            esimd::slm_scalar_store<uint32_t>(off, c + 1u);
+        }
+
+        // Store per-thread max in first 32 slots? Reuse barrier + meta area via SLM?
+        // Actually reuse bin 0..255 after reading? Just use a second barrier with SLM[tid*4].
+        esimd::barrier();
+        for (int b = tid; b < kWideBins; b += kWideThreads) {
+            uint32_t sum = 0u;
+            const uint32_t base = static_cast<uint32_t>(b * kWideThreads * 4);
+            for (int t = 0; t < kWideThreads; ++t) {
+                sum += esimd::slm_scalar_load<uint32_t>(base + static_cast<uint32_t>(t * 4));
+            }
+            wg_coarse[b] = sum;
+        }
+        esimd::barrier();
+        esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(tid * 4), my_any ? (my_max | 0x10000u) : 0u);
+        esimd::barrier();
+        if (tid == 0) {
+            uint32_t gm = 0u;
+            for (int t = 0; t < kWideThreads; ++t) {
+                const uint32_t v = esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(t * 4));
+                if (v > gm) gm = v;
+            }
+            wg_max[wg] = gm;
+        }
+    }
+};
+
+// Host+SYCL scalar helpers (for 1-thread-per-row wide control kernels K2, K4, K6, K8, K10).
+inline float wide_sycl_ord16_to_f32(uint32_t ord) {
+    const uint16_t o = static_cast<uint16_t>(ord);
+    const uint16_t raw = (o & 0x8000u) ? static_cast<uint16_t>(o ^ 0x8000u)
+                                       : static_cast<uint16_t>(~o);
+    return sycl::bit_cast<float>(static_cast<uint32_t>(raw) << 16);
+}
+
+inline float wide_sycl_prob_from_ord(uint32_t ord, float max_val, float inv_temp) {
+    const float x = wide_sycl_ord16_to_f32(ord);
+    float diff = (x - max_val) * inv_temp;
+    if (diff > 0.0f) diff = 0.0f;
+    if (diff < -100.0f) return 0.0f;
+    return sycl::exp(diff);
+}
+
+inline void wide_sycl_neumaier_add(float& sum, float& comp, float val) {
+    const float t = sum + val;
+    const float abs_sum = (sum >= 0.0f) ? sum : -sum;
+    const float abs_val = (val >= 0.0f) ? val : -val;
+    if (abs_sum >= abs_val) comp += (sum - t) + val;
+    else comp += (val - t) + sum;
+    sum = t;
+}
+
+inline WideDrawRes wide_sycl_resolve_draw(
+    const uint32_t* tot_fine,
+    const float* tot_coarse_mass,
+    uint32_t bucket,
+    uint32_t min_lo,
+    uint32_t max_avail_at_min_lo,
+    float mass_above_bucket,
+    float max_val,
+    float inv_temp,
+    float draw_mass,
+    uint32_t th_p_fallback,
+    uint32_t take_eq_p_fallback) {
+    WideDrawRes res{bucket, th_p_fallback, 0u, 0.0f, false};
+    if (draw_mass < mass_above_bucket) {
+        float cum = 0.0f, comp = 0.0f;
+        for (int b = 255; b > static_cast<int>(bucket); --b) {
+            const float mb = tot_coarse_mass[b];
+            const float prev = cum + comp;
+            if (mb > 0.0f && prev + mb > draw_mass) {
+                res.draw_hi = static_cast<uint32_t>(b);
+                res.mass_above_dhi = prev;
+                res.draw_done = false;
+                return res;
+            }
+            wide_sycl_neumaier_add(cum, comp, mb);
+        }
+    }
+    float cum = mass_above_bucket, comp = 0.0f;
+    for (int lo = 255; lo >= static_cast<int>(min_lo); --lo) {
+        const uint32_t cnt = (lo == static_cast<int>(min_lo)) ? max_avail_at_min_lo : tot_fine[lo];
+        if (cnt == 0u) continue;
+        const uint32_t ord = (bucket << 8) | static_cast<uint32_t>(lo);
+        const float p_one = wide_sycl_prob_from_ord(ord, max_val, inv_temp);
+        const float m_lo = static_cast<float>(cnt) * p_one;
+        const float prev = cum + comp;
+        if (m_lo > 0.0f && prev + m_lo >= draw_mass) {
+            const float rem = (draw_mass > prev) ? (draw_mass - prev) : 0.0f;
+            uint32_t r = (p_one > 0.0f) ? static_cast<uint32_t>(rem / p_one) : 0u;
+            if (r >= cnt) r = cnt - 1u;
+            res.draw_hi = bucket;
+            res.draw_ord = ord;
+            res.draw_rank = r;
+            res.draw_done = true;
+            return res;
+        }
+        wide_sycl_neumaier_add(cum, comp, m_lo);
+    }
+    res.draw_hi = th_p_fallback >> 8;
+    res.draw_ord = th_p_fallback;
+    res.draw_rank = (take_eq_p_fallback > 0u) ? (take_eq_p_fallback - 1u) : 0u;
+    res.draw_done = true;
+    return res;
+}
+
+inline uint32_t wide_sycl_ceil_ratio_u32(float num, float den) {
+    if (!(den > 0.0f) || !(num > 0.0f)) return 1u;
+    const float q = num / den;
+    uint32_t k = static_cast<uint32_t>(q);
+    if (static_cast<float>(k) < q) ++k;
+    return (k > 0u) ? k : 1u;
+}
+
+inline uint32_t wide_sycl_bf16_ord(uint16_t raw, bool& valid) {
+    valid = (raw & 0x7FFFu) < 0x7F80u;
+    uint16_t bits = (raw == 0x8000u) ? 0x0000u : raw;
+    return static_cast<uint32_t>((bits & 0x8000u) ? static_cast<uint16_t>(~bits)
+                                                  : static_cast<uint16_t>(bits ^ 0x8000u));
+}
+
+// K2 (SYCL): Reduce wg_max_ord[64] and wg_coarse_cnt[64][256] -> meta[0..3], flags, gt_hi_k.
+struct SampleWideCoarseReduceKernel {
+    uint8_t* scratch;
+    int top_k;
+
+    void operator()(sycl::id<1> id) const {
+        const int row = static_cast<int>(id[0]);
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        const uint32_t* wg_coarse = reinterpret_cast<const uint32_t*>(rbuf + kWideCoarseCntOff);
+        const uint32_t* wg_max = reinterpret_cast<const uint32_t*>(rbuf + kWideWgMaxOff);
+        uint32_t* meta = reinterpret_cast<uint32_t*>(rbuf + kWideMetaOff);
+        uint32_t* tot_c = reinterpret_cast<uint32_t*>(rbuf + kWideTotFineOff);
+
+        uint32_t max_tagged = 0u;
+        for (int w = 0; w < kWideWgs; ++w) {
+            if (wg_max[w] > max_tagged) max_tagged = wg_max[w];
+        }
+        uint32_t total_valid = 0u;
+        for (int b = 0; b < kWideBins; ++b) {
+            uint32_t s = 0u;
+            for (int w = 0; w < kWideWgs; ++w) s += wg_coarse[w * kWideBins + b];
+            tot_c[b] = s;
+            total_valid += s;
+        }
+        if (total_valid == 0u || max_tagged == 0u) {
+            meta[kWmFlags] = 0u;
+            return;
+        }
+        const uint32_t max_ord = max_tagged & 0xFFFFu;
+        const uint32_t eff_k = (top_k <= 0 || static_cast<uint32_t>(top_k) > total_valid)
+                                   ? total_valid
+                                   : static_cast<uint32_t>(top_k);
+        uint32_t gt_hi = 0u;
+        uint32_t hi_k = 0u;
+        for (int b = 255; b >= 0; --b) {
+            const uint32_t cb = tot_c[b];
+            if (gt_hi + cb >= eff_k) {
+                hi_k = static_cast<uint32_t>(b);
+                break;
+            }
+            gt_hi += cb;
+        }
+        meta[kWmMaxOrd] = max_ord;
+        meta[kWmTotalValid] = total_valid;
+        meta[kWmEffK] = eff_k;
+        meta[kWmHiK] = hi_k;
+        meta[kWmGtHiK] = gt_hi;
+        meta[kWmFlags] = kWfHasValid;
+    }
+};
+
+// K3: Build wg_fine_cnt[64][256] for (ord >> 8) == hi_k AND wg_coarse_mass[64][256] for b > hi_k.
+struct EsimdSampleWideFineAndMassKernel {
+    static constexpr int kSlmBytes = kWideBins * kWideThreads * 4; // 32768 B
+    const uint16_t* logits_u16;
+    uint8_t* scratch;
+    int vocab_size;
+    float inv_temp;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int g = static_cast<int>(it.get_group(0));
+        const int row = g / kWideWgs;
+        const int wg = g % kWideWgs;
+        const int tid = static_cast<int>(it.get_local_linear_id());
+
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        const uint32_t* meta = reinterpret_cast<const uint32_t*>(rbuf + kWideMetaOff);
+        if ((meta[kWmFlags] & kWfHasValid) == 0u) return;
+
+        const uint32_t hi_k = meta[kWmHiK];
+        const float max_val = wide_ord16_to_f32(meta[kWmMaxOrd]);
+        uint32_t* wg_fine = reinterpret_cast<uint32_t*>(rbuf + kWideFineCntOff) + wg * kWideBins;
+        float* wg_mass = reinterpret_cast<float*>(rbuf + kWideCoarseMassOff) + wg * kWideBins;
+
+        int g_start, g_end, t_start, t_end;
+        wide_chunk_bounds(vocab_size, wg, tid, g_start, g_end, t_start, t_end);
+        if (g_start >= g_end) {
+            for (int b = tid; b < kWideBins; b += kWideThreads) {
+                wg_fine[b] = 0u;
+                wg_mass[b] = 0.0f;
+            }
+            return;
+        }
+
+        const uint16_t* row_u16 = logits_u16 + static_cast<size_t>(row) * vocab_size;
+        const bool aligned4 = ((reinterpret_cast<uintptr_t>(row_u16) & 3u) == 0);
+
+        // Pass A: fine histogram for bucket hi_k.
+        for (int b = 0; b < kWideBins; ++b) {
+            esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>((b * kWideThreads + tid) * 4), 0u);
+        }
+        int idx = t_start;
+        for (; idx + 32 <= t_end; idx += 32) {
+            esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u));
+            if (aligned4) {
+                raw = esimd::block_load<uint16_t, 32>(row_u16 + idx);
+            } else {
+                for (int i = 0; i < 32; ++i) raw[i] = row_u16[idx + i];
+            }
+            esimd_simd<uint16_t, 32> ord;
+            esimd::simd_mask<32> valid;
+            bf16_raw_to_ord16_v32(raw, ord, valid);
+            uint32_t hm = esimd::pack_mask(valid & ((ord >> uint16_t(8)) == static_cast<uint16_t>(hi_k)));
+            if (hm == 0u) continue;
+            for (int l = 0; l < 32; ++l) {
+                if ((hm & (1u << l)) == 0u) continue;
+                const uint32_t off = (((static_cast<uint32_t>(ord[l]) & 0xFFu) * kWideThreads) +
+                                      static_cast<uint32_t>(tid)) * 4u;
+                const uint32_t c = esimd::slm_scalar_load<uint32_t>(off);
+                esimd::slm_scalar_store<uint32_t>(off, c + 1u);
+            }
+        }
+        for (; idx < t_end; ++idx) {
+            bool ok = false;
+            const uint32_t o = static_cast<uint32_t>(bf16_raw_to_ord16_scalar(row_u16[idx], ok));
+            if (!ok || (o >> 8) != hi_k) continue;
+            const uint32_t off = (((o & 0xFFu) * kWideThreads) + static_cast<uint32_t>(tid)) * 4u;
+            const uint32_t c = esimd::slm_scalar_load<uint32_t>(off);
+            esimd::slm_scalar_store<uint32_t>(off, c + 1u);
+        }
+        esimd::barrier();
+        for (int b = tid; b < kWideBins; b += kWideThreads) {
+            uint32_t sum = 0u;
+            const uint32_t base = static_cast<uint32_t>(b * kWideThreads * 4);
+            for (int t = 0; t < kWideThreads; ++t) {
+                sum += esimd::slm_scalar_load<uint32_t>(base + static_cast<uint32_t>(t * 4));
+            }
+            wg_fine[b] = sum;
+        }
+        esimd::barrier();
+
+        // Pass B: coarse probability mass for all buckets b > hi_k (reuse 32 KB SLM).
+        for (int b = 0; b < kWideBins; ++b) {
+            esimd::slm_scalar_store<float>(static_cast<uint32_t>((b * kWideThreads + tid) * 4), 0.0f);
+        }
+        idx = t_start;
+        for (; idx + 32 <= t_end; idx += 32) {
+            esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u));
+            if (aligned4) {
+                raw = esimd::block_load<uint16_t, 32>(row_u16 + idx);
+            } else {
+                for (int i = 0; i < 32; ++i) raw[i] = row_u16[idx + i];
+            }
+            esimd_simd<uint16_t, 32> ord;
+            esimd::simd_mask<32> valid;
+            bf16_raw_to_ord16_v32(raw, ord, valid);
+            uint32_t gm = esimd::pack_mask(valid & ((ord >> uint16_t(8)) > static_cast<uint16_t>(hi_k)));
+            if (gm == 0u) continue;
+            for (int l = 0; l < 32; ++l) {
+                if ((gm & (1u << l)) == 0u) continue;
+                const uint32_t o = static_cast<uint32_t>(ord[l]);
+                const float p = wide_prob_from_ord(o, max_val, inv_temp);
+                const uint32_t off = (((o >> 8) * kWideThreads) + static_cast<uint32_t>(tid)) * 4u;
+                const float s = esimd::slm_scalar_load<float>(off);
+                esimd::slm_scalar_store<float>(off, s + p);
+            }
+        }
+        for (; idx < t_end; ++idx) {
+            bool ok = false;
+            const uint32_t o = static_cast<uint32_t>(bf16_raw_to_ord16_scalar(row_u16[idx], ok));
+            if (!ok || (o >> 8) <= hi_k) continue;
+            const float p = wide_prob_from_ord(o, max_val, inv_temp);
+            const uint32_t off = (((o >> 8) * kWideThreads) + static_cast<uint32_t>(tid)) * 4u;
+            const float s = esimd::slm_scalar_load<float>(off);
+            esimd::slm_scalar_store<float>(off, s + p);
+        }
+        esimd::barrier();
+        for (int b = tid; b < kWideBins; b += kWideThreads) {
+            if (static_cast<uint32_t>(b) <= hi_k) {
+                wg_mass[b] = 0.0f;
+                continue;
+            }
+            float sum = 0.0f, comp = 0.0f;
+            const uint32_t base = static_cast<uint32_t>(b * kWideThreads * 4);
+            for (int t = 0; t < kWideThreads; ++t) {
+                wide_neumaier_add(sum, comp, esimd::slm_scalar_load<float>(base + static_cast<uint32_t>(t * 4)));
+            }
+            wg_mass[b] = sum + comp;
+        }
+    }
+};
+
+// K4 (SYCL): Reduce fine_cnt (hi_k) + coarse_mass, resolve top_k cutoff & top_p bucket.
+struct SampleWideSelectKernel {
+    uint8_t* scratch;
+    int32_t* d_result;
+    float inv_temp;
+    float top_p;
+    SampleRandomU4 rand_u;
+
+    void operator()(sycl::id<1> id) const {
+        const int row = static_cast<int>(id[0]);
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        uint32_t* meta = reinterpret_cast<uint32_t*>(rbuf + kWideMetaOff);
+        uint32_t flags = meta[kWmFlags];
+        if ((flags & kWfHasValid) == 0u) {
+            d_result[row] = -1;
+            return;
+        }
+
+        const uint32_t* wg_fine = reinterpret_cast<const uint32_t*>(rbuf + kWideFineCntOff);
+        const float* wg_mass = reinterpret_cast<const float*>(rbuf + kWideCoarseMassOff);
+        uint32_t* tot_fine = reinterpret_cast<uint32_t*>(rbuf + kWideTotFineOff);
+        float* tot_mass = reinterpret_cast<float*>(rbuf + kWideTotMassOff);
+
+        const uint32_t hi_k = meta[kWmHiK];
+        const uint32_t eff_k = meta[kWmEffK];
+        const uint32_t gt_hi = meta[kWmGtHiK];
+        const float max_val = wide_sycl_ord16_to_f32(meta[kWmMaxOrd]);
+
+        for (int lo = 0; lo < kWideBins; ++lo) {
+            uint32_t s = 0u;
+            for (int w = 0; w < kWideWgs; ++w) s += wg_fine[w * kWideBins + lo];
+            tot_fine[lo] = s;
+        }
+        uint32_t cum_k = gt_hi;
+        uint32_t lo_k = 0u;
+        uint32_t rem_k = 0u;
+        for (int lo = 255; lo >= 0; --lo) {
+            if (cum_k + tot_fine[lo] >= eff_k) {
+                lo_k = static_cast<uint32_t>(lo);
+                rem_k = eff_k - cum_k;
+                break;
+            }
+            cum_k += tot_fine[lo];
+        }
+        const uint32_t th_k = (hi_k << 8) | lo_k;
+
+        float mass_hi_k = 0.0f, comp_hi = 0.0f;
+        for (int lo = 255; lo >= static_cast<int>(lo_k); --lo) {
+            const uint32_t cnt = (lo == static_cast<int>(lo_k)) ? rem_k : tot_fine[lo];
+            if (cnt == 0u) continue;
+            const float p = wide_sycl_prob_from_ord((hi_k << 8) | static_cast<uint32_t>(lo), max_val, inv_temp);
+            wide_sycl_neumaier_add(mass_hi_k, comp_hi, static_cast<float>(cnt) * p);
+        }
+        mass_hi_k += comp_hi;
+
+        float mass_above_hi = 0.0f, comp_above = 0.0f;
+        for (int b = 255; b > static_cast<int>(hi_k); --b) {
+            float mb = 0.0f, cb = 0.0f;
+            for (int w = 0; w < kWideWgs; ++w) wide_sycl_neumaier_add(mb, cb, wg_mass[w * kWideBins + b]);
+            mb += cb;
+            tot_mass[b] = mb;
+            wide_sycl_neumaier_add(mass_above_hi, comp_above, mb);
+        }
+        mass_above_hi += comp_above;
+        tot_mass[hi_k] = mass_hi_k;
+        float raw_tot = mass_above_hi, comp_tot = 0.0f;
+        wide_sycl_neumaier_add(raw_tot, comp_tot, mass_hi_k);
+        raw_tot += comp_tot;
+
+        meta[kWmLoK] = lo_k;
+        meta[kWmThK] = th_k;
+        meta[kWmRemK] = rem_k;
+        meta[kWmRawTotBits] = sycl::bit_cast<uint32_t>(raw_tot);
+
+        if (raw_tot <= 0.0f || !(raw_tot == raw_tot) || raw_tot >= 3.4e38f) {
+            meta[kWmDrawOrd] = meta[kWmMaxOrd];
+            meta[kWmDrawRank] = 0u;
+            meta[kWmFlags] = flags | kWfDrawDone;
+            return;
+        }
+
+        if (top_p >= 0.999999f) {
+            const float draw_mass = std::clamp(rand_u.u[row], 0.0f, 1.0f) * raw_tot;
+            const WideDrawRes dr = wide_sycl_resolve_draw(
+                tot_fine, tot_mass, hi_k, lo_k, rem_k, mass_above_hi,
+                max_val, inv_temp, draw_mass, th_k, rem_k);
+            meta[kWmPHi] = hi_k;
+            meta[kWmThP] = th_k;
+            meta[kWmTakeEqP] = rem_k;
+            meta[kWmEffMassBits] = sycl::bit_cast<uint32_t>(raw_tot);
+            meta[kWmDrawMassBits] = sycl::bit_cast<uint32_t>(draw_mass);
+            meta[kWmDrawHi] = dr.draw_hi;
+            meta[kWmDrawOrd] = dr.draw_ord;
+            meta[kWmDrawRank] = dr.draw_rank;
+            meta[kWmMassAboveDHi] = sycl::bit_cast<uint32_t>(dr.mass_above_dhi);
+            meta[kWmFlags] = flags | (dr.draw_done ? kWfDrawDone : kWfNeedDrawFine);
+            return;
+        }
+
+        const float p_cutoff = top_p * raw_tot;
+        float cum = 0.0f, comp = 0.0f;
+        uint32_t p_hi = hi_k;
+        float mass_above_p_hi = 0.0f;
+        for (int b = 255; b >= static_cast<int>(hi_k); --b) {
+            const float mb = tot_mass[b];
+            const float prev = cum + comp;
+            if (prev + mb >= p_cutoff || b == static_cast<int>(hi_k)) {
+                p_hi = static_cast<uint32_t>(b);
+                mass_above_p_hi = prev;
+                break;
+            }
+            wide_sycl_neumaier_add(cum, comp, mb);
+        }
+
+        if (p_hi == hi_k) {
+            float c2 = mass_above_p_hi, cmp2 = 0.0f;
+            uint32_t lo_p = lo_k;
+            uint32_t take_eq_p = rem_k;
+            for (int lo = 255; lo >= static_cast<int>(lo_k); --lo) {
+                const uint32_t avail = (lo == static_cast<int>(lo_k)) ? rem_k : tot_fine[lo];
+                if (avail == 0u) continue;
+                const float p_one = wide_sycl_prob_from_ord((hi_k << 8) | static_cast<uint32_t>(lo), max_val, inv_temp);
+                const float m_lo = static_cast<float>(avail) * p_one;
+                const float prev = c2 + cmp2;
+                if (prev + m_lo >= p_cutoff || lo == static_cast<int>(lo_k)) {
+                    lo_p = static_cast<uint32_t>(lo);
+                    const float need = std::max(0.0f, p_cutoff - prev);
+                    uint32_t take = wide_sycl_ceil_ratio_u32(need, p_one);
+                    take = std::clamp(take, 1u, avail);
+                    take_eq_p = take;
+                    wide_sycl_neumaier_add(c2, cmp2, static_cast<float>(take) * p_one);
+                    break;
+                }
+                wide_sycl_neumaier_add(c2, cmp2, m_lo);
+            }
+            const float eff_mass = c2 + cmp2;
+            const uint32_t th_p = (hi_k << 8) | lo_p;
+            const float draw_mass = std::clamp(rand_u.u[row], 0.0f, 1.0f) * eff_mass;
+            const WideDrawRes dr = wide_sycl_resolve_draw(
+                tot_fine, tot_mass, hi_k, lo_p, take_eq_p, mass_above_p_hi,
+                max_val, inv_temp, draw_mass, th_p, take_eq_p);
+            meta[kWmPHi] = hi_k;
+            meta[kWmThP] = th_p;
+            meta[kWmTakeEqP] = take_eq_p;
+            meta[kWmEffMassBits] = sycl::bit_cast<uint32_t>(eff_mass);
+            meta[kWmDrawMassBits] = sycl::bit_cast<uint32_t>(draw_mass);
+            meta[kWmDrawHi] = dr.draw_hi;
+            meta[kWmDrawOrd] = dr.draw_ord;
+            meta[kWmDrawRank] = dr.draw_rank;
+            meta[kWmMassAboveDHi] = sycl::bit_cast<uint32_t>(dr.mass_above_dhi);
+            meta[kWmFlags] = flags | (dr.draw_done ? kWfDrawDone : kWfNeedDrawFine);
+        } else {
+            meta[kWmPHi] = p_hi;
+            meta[kWmMassAbovePHi] = sycl::bit_cast<uint32_t>(mass_above_p_hi);
+            meta[kWmFlags] = flags | kWfNeedPFine;
+        }
+    }
+};
+
+// Reusable fine bucket scanner: Mode=0 scans p_hi, Mode=1 scans draw_hi.
+template <int Mode>
+struct EsimdSampleWideScanBucketKernel {
+    static constexpr int kSlmBytes = kWideBins * kWideThreads * 4; // 32768 B
+    const uint16_t* logits_u16;
+    uint8_t* scratch;
+    int vocab_size;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int g = static_cast<int>(it.get_group(0));
+        const int row = g / kWideWgs;
+        const int wg = g % kWideWgs;
+        const int tid = static_cast<int>(it.get_local_linear_id());
+
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        const uint32_t* meta = reinterpret_cast<const uint32_t*>(rbuf + kWideMetaOff);
+        const uint32_t flags = meta[kWmFlags];
+        constexpr uint32_t kNeedBit = (Mode == 0) ? kWfNeedPFine : kWfNeedDrawFine;
+        if ((flags & kWfHasValid) == 0u || (flags & kNeedBit) == 0u) return;
+
+        const uint32_t target_hi = (Mode == 0) ? meta[kWmPHi] : meta[kWmDrawHi];
+        uint32_t* wg_fine = reinterpret_cast<uint32_t*>(rbuf + kWideFineCntOff) + wg * kWideBins;
+
+        int g_start, g_end, t_start, t_end;
+        wide_chunk_bounds(vocab_size, wg, tid, g_start, g_end, t_start, t_end);
+        if (g_start >= g_end) {
+            for (int b = tid; b < kWideBins; b += kWideThreads) wg_fine[b] = 0u;
+            return;
+        }
+        for (int b = 0; b < kWideBins; ++b) {
+            esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>((b * kWideThreads + tid) * 4), 0u);
+        }
+        const uint16_t* row_u16 = logits_u16 + static_cast<size_t>(row) * vocab_size;
+        const bool aligned4 = ((reinterpret_cast<uintptr_t>(row_u16) & 3u) == 0);
+        int idx = t_start;
+        for (; idx + 32 <= t_end; idx += 32) {
+            esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u));
+            if (aligned4) {
+                raw = esimd::block_load<uint16_t, 32>(row_u16 + idx);
+            } else {
+                for (int i = 0; i < 32; ++i) raw[i] = row_u16[idx + i];
+            }
+            esimd_simd<uint16_t, 32> ord;
+            esimd::simd_mask<32> valid;
+            bf16_raw_to_ord16_v32(raw, ord, valid);
+            uint32_t hm = esimd::pack_mask(valid & ((ord >> uint16_t(8)) == static_cast<uint16_t>(target_hi)));
+            if (hm == 0u) continue;
+            for (int l = 0; l < 32; ++l) {
+                if ((hm & (1u << l)) == 0u) continue;
+                const uint32_t off = (((static_cast<uint32_t>(ord[l]) & 0xFFu) * kWideThreads) +
+                                      static_cast<uint32_t>(tid)) * 4u;
+                const uint32_t c = esimd::slm_scalar_load<uint32_t>(off);
+                esimd::slm_scalar_store<uint32_t>(off, c + 1u);
+            }
+        }
+        for (; idx < t_end; ++idx) {
+            bool ok = false;
+            const uint32_t o = static_cast<uint32_t>(bf16_raw_to_ord16_scalar(row_u16[idx], ok));
+            if (!ok || (o >> 8) != target_hi) continue;
+            const uint32_t off = (((o & 0xFFu) * kWideThreads) + static_cast<uint32_t>(tid)) * 4u;
+            const uint32_t c = esimd::slm_scalar_load<uint32_t>(off);
+            esimd::slm_scalar_store<uint32_t>(off, c + 1u);
+        }
+        esimd::barrier();
+        for (int b = tid; b < kWideBins; b += kWideThreads) {
+            uint32_t sum = 0u;
+            const uint32_t base = static_cast<uint32_t>(b * kWideThreads * 4);
+            for (int t = 0; t < kWideThreads; ++t) {
+                sum += esimd::slm_scalar_load<uint32_t>(base + static_cast<uint32_t>(t * 4));
+            }
+            wg_fine[b] = sum;
+        }
+    }
+};
+
+// K6 (SYCL): Reduce p_hi fine histogram, resolve exact th_p, eff_mass, draw_mass, and draw_hi/draw_ord.
+struct SampleWideResolvePKernel {
+    uint8_t* scratch;
+    float inv_temp;
+    float top_p;
+    SampleRandomU4 rand_u;
+
+    void operator()(sycl::id<1> id) const {
+        const int row = static_cast<int>(id[0]);
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        uint32_t* meta = reinterpret_cast<uint32_t*>(rbuf + kWideMetaOff);
+        uint32_t flags = meta[kWmFlags];
+        if ((flags & kWfHasValid) == 0u || (flags & kWfNeedPFine) == 0u) return;
+
+        const uint32_t* wg_fine = reinterpret_cast<const uint32_t*>(rbuf + kWideFineCntOff);
+        const float* tot_mass = reinterpret_cast<const float*>(rbuf + kWideTotMassOff);
+        uint32_t* tot_fine = reinterpret_cast<uint32_t*>(rbuf + kWideTotFineOff);
+        for (int lo = 0; lo < kWideBins; ++lo) {
+            uint32_t s = 0u;
+            for (int w = 0; w < kWideWgs; ++w) s += wg_fine[w * kWideBins + lo];
+            tot_fine[lo] = s;
+        }
+
+        const uint32_t p_hi = meta[kWmPHi];
+        const float max_val = wide_sycl_ord16_to_f32(meta[kWmMaxOrd]);
+        const float raw_tot = sycl::bit_cast<float>(meta[kWmRawTotBits]);
+        const float mass_above_p_hi = sycl::bit_cast<float>(meta[kWmMassAbovePHi]);
+        const float p_cutoff = top_p * raw_tot;
+
+        float cum = mass_above_p_hi, comp = 0.0f;
+        uint32_t lo_p = 0u;
+        uint32_t take_eq_p = 1u;
+        for (int lo = 255; lo >= 0; --lo) {
+            const uint32_t avail = tot_fine[lo];
+            if (avail == 0u) continue;
+            const float p_one = wide_sycl_prob_from_ord((p_hi << 8) | static_cast<uint32_t>(lo), max_val, inv_temp);
+            const float m_lo = static_cast<float>(avail) * p_one;
+            const float prev = cum + comp;
+            if (prev + m_lo >= p_cutoff) {
+                lo_p = static_cast<uint32_t>(lo);
+                const float need = std::max(0.0f, p_cutoff - prev);
+                uint32_t take = wide_sycl_ceil_ratio_u32(need, p_one);
+                take = std::clamp(take, 1u, avail);
+                take_eq_p = take;
+                wide_sycl_neumaier_add(cum, comp, static_cast<float>(take) * p_one);
+                break;
+            }
+            lo_p = static_cast<uint32_t>(lo);
+            take_eq_p = avail;
+            wide_sycl_neumaier_add(cum, comp, m_lo);
+        }
+        const float eff_mass = cum + comp;
+        const uint32_t th_p = (p_hi << 8) | lo_p;
+        const float draw_mass = std::clamp(rand_u.u[row], 0.0f, 1.0f) * eff_mass;
+
+        const WideDrawRes dr = wide_sycl_resolve_draw(
+            tot_fine, tot_mass, p_hi, lo_p, take_eq_p, mass_above_p_hi,
+            max_val, inv_temp, draw_mass, th_p, take_eq_p);
+
+        meta[kWmThP] = th_p;
+        meta[kWmTakeEqP] = take_eq_p;
+        meta[kWmEffMassBits] = sycl::bit_cast<uint32_t>(eff_mass);
+        meta[kWmDrawMassBits] = sycl::bit_cast<uint32_t>(draw_mass);
+        meta[kWmDrawHi] = dr.draw_hi;
+        meta[kWmDrawOrd] = dr.draw_ord;
+        meta[kWmDrawRank] = dr.draw_rank;
+        meta[kWmMassAboveDHi] = sycl::bit_cast<uint32_t>(dr.mass_above_dhi);
+        meta[kWmFlags] = (flags & ~kWfNeedPFine) | (dr.draw_done ? kWfDrawDone : kWfNeedDrawFine);
+    }
+};
+
+// K8 (SYCL): Reduce draw_hi fine histogram to exact (draw_ord, draw_rank).
+struct SampleWidePickOrdKernel {
+    uint8_t* scratch;
+    float inv_temp;
+
+    void operator()(sycl::id<1> id) const {
+        const int row = static_cast<int>(id[0]);
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        uint32_t* meta = reinterpret_cast<uint32_t*>(rbuf + kWideMetaOff);
+        uint32_t flags = meta[kWmFlags];
+        if ((flags & kWfHasValid) == 0u || (flags & kWfNeedDrawFine) == 0u) return;
+
+        const uint32_t* wg_fine = reinterpret_cast<const uint32_t*>(rbuf + kWideFineCntOff);
+        const float* tot_mass = reinterpret_cast<const float*>(rbuf + kWideTotMassOff);
+        uint32_t* tot_fine = reinterpret_cast<uint32_t*>(rbuf + kWideTotFineOff);
+        for (int lo = 0; lo < kWideBins; ++lo) {
+            uint32_t s = 0u;
+            for (int w = 0; w < kWideWgs; ++w) s += wg_fine[w * kWideBins + lo];
+            tot_fine[lo] = s;
+        }
+        const uint32_t draw_hi_in = meta[kWmDrawHi];
+        const float max_val = wide_sycl_ord16_to_f32(meta[kWmMaxOrd]);
+        const float draw_mass = sycl::bit_cast<float>(meta[kWmDrawMassBits]);
+        const float mass_above_dhi = sycl::bit_cast<float>(meta[kWmMassAboveDHi]);
+        const WideDrawRes dr = wide_sycl_resolve_draw(
+            tot_fine, tot_mass, draw_hi_in, 0u, tot_fine[0], mass_above_dhi,
+            max_val, inv_temp, draw_mass,
+            meta[kWmThP], meta[kWmTakeEqP]);
+        meta[kWmDrawOrd] = dr.draw_ord;
+        meta[kWmDrawRank] = dr.draw_rank;
+        meta[kWmFlags] = (flags & ~kWfNeedDrawFine) | kWfDrawDone;
+    }
+};
+
+// K9: Count matches of draw_ord per WG.
+struct EsimdSampleWideCountHitKernel {
+    static constexpr int kSlmBytes = kWideThreads * 4;
+    const uint16_t* logits_u16;
+    uint8_t* scratch;
+    int vocab_size;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<kSlmBytes>();
+        const int g = static_cast<int>(it.get_group(0));
+        const int row = g / kWideWgs;
+        const int wg = g % kWideWgs;
+        const int tid = static_cast<int>(it.get_local_linear_id());
+
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        const uint32_t* meta = reinterpret_cast<const uint32_t*>(rbuf + kWideMetaOff);
+        if ((meta[kWmFlags] & kWfHasValid) == 0u) return;
+
+        const uint32_t draw_ord = meta[kWmDrawOrd];
+        uint32_t* wg_hit = reinterpret_cast<uint32_t*>(rbuf + kWideWgHitOff);
+        int g_start, g_end, t_start, t_end;
+        wide_chunk_bounds(vocab_size, wg, tid, g_start, g_end, t_start, t_end);
+        uint32_t my_cnt = 0u;
+        if (g_start < g_end) {
+            const uint16_t* row_u16 = logits_u16 + static_cast<size_t>(row) * vocab_size;
+            const bool aligned4 = ((reinterpret_cast<uintptr_t>(row_u16) & 3u) == 0);
+            int idx = t_start;
+            for (; idx + 32 <= t_end; idx += 32) {
+                esimd_simd<uint16_t, 32> raw(uint16_t(0x7FC0u));
+                if (aligned4) {
+                    raw = esimd::block_load<uint16_t, 32>(row_u16 + idx);
+                } else {
+                    for (int i = 0; i < 32; ++i) raw[i] = row_u16[idx + i];
+                }
+                esimd_simd<uint16_t, 32> ord;
+                esimd::simd_mask<32> valid;
+                bf16_raw_to_ord16_v32(raw, ord, valid);
+                const uint32_t m = esimd::pack_mask(valid & (ord == static_cast<uint16_t>(draw_ord)));
+                my_cnt += static_cast<uint32_t>(esimd::cbit(m));
+            }
+            for (; idx < t_end; ++idx) {
+                bool ok = false;
+                const uint32_t o = static_cast<uint32_t>(bf16_raw_to_ord16_scalar(row_u16[idx], ok));
+                if (ok && o == draw_ord) ++my_cnt;
+            }
+        }
+        esimd::slm_scalar_store<uint32_t>(static_cast<uint32_t>(tid * 4), my_cnt);
+        esimd::barrier();
+        if (tid == 0) {
+            uint32_t sum = 0u;
+            for (int t = 0; t < kWideThreads; ++t) {
+                sum += esimd::slm_scalar_load<uint32_t>(static_cast<uint32_t>(t * 4));
+            }
+            wg_hit[wg] = sum;
+        }
+    }
+};
+
+// K10 (SYCL): Return the exact token ID at (draw_ord, draw_rank) in ascending ID order.
+struct SampleWideSelectTokenKernel {
+    const uint16_t* logits_u16;
+    uint8_t* scratch;
+    int32_t* d_result;
+    int vocab_size;
+
+    void operator()(sycl::id<1> id) const {
+        const int row = static_cast<int>(id[0]);
+        uint8_t* rbuf = scratch + static_cast<size_t>(row) * kWideRowScratch;
+        const uint32_t* meta = reinterpret_cast<const uint32_t*>(rbuf + kWideMetaOff);
+        if ((meta[kWmFlags] & kWfHasValid) == 0u) {
+            d_result[row] = -1;
+            return;
+        }
+        const uint32_t draw_ord = meta[kWmDrawOrd];
+        uint32_t rank = meta[kWmDrawRank];
+        const uint32_t* wg_hit = reinterpret_cast<const uint32_t*>(rbuf + kWideWgHitOff);
+        int target_wg = -1;
+        int last_nonempty_wg = -1;
+        for (int w = 0; w < kWideWgs; ++w) {
+            const uint32_t c = wg_hit[w];
+            if (c > 0u) last_nonempty_wg = w;
+            if (rank < c) {
+                target_wg = w;
+                break;
+            }
+            rank -= c;
+        }
+        if (target_wg < 0) {
+            target_wg = last_nonempty_wg;
+            rank = (target_wg >= 0 && wg_hit[target_wg] > 0u) ? (wg_hit[target_wg] - 1u) : 0u;
+        }
+        if (target_wg < 0) {
+            d_result[row] = -1;
+            return;
+        }
+        const int wg_chunk = (((vocab_size + kWideWgs - 1) / kWideWgs) + 31) & ~31;
+        const int g_start = target_wg * wg_chunk;
+        const int g_end = (vocab_size < g_start + wg_chunk) ? vocab_size : (g_start + wg_chunk);
+        const uint16_t* row_u16 = logits_u16 + static_cast<size_t>(row) * vocab_size;
+        int32_t last_id = -1;
+        uint32_t seen = 0u;
+        for (int idx = g_start; idx < g_end; ++idx) {
+            bool ok = false;
+            const uint32_t o = wide_sycl_bf16_ord(row_u16[idx], ok);
+            if (ok && o == draw_ord) {
+                last_id = idx;
+                if (seen == rank) {
+                    d_result[row] = idx;
+                    return;
+                }
+                ++seen;
+            }
+        }
+        d_result[row] = last_id;
+    }
+};
+
 sycl::event sample_topk_topp_rows_bf16(Context& ctx,
                                        const bf16* logits,
                                        int rows,
@@ -1947,22 +2895,45 @@ sycl::event sample_topk_topp_rows_bf16(Context& ctx,
                                        int32_t* d_result,
                                        int32_t* out_topk_ids,
                                        float* out_topk_probs) {
-    if (!logits || rows < 1 || rows > 4 || vocab_size <= 0 ||
-        top_k < 1 || top_k > kSampleTopKMaxK) {
+    if (!logits || !d_result || rows < 1 || rows > 4 || vocab_size <= 0 || top_k < 0) {
         throw AurexException("sample_topk_topp_rows_bf16: invalid args");
     }
-    const int eff_k = std::min(top_k, vocab_size);
+    const bool wide_mode = (top_k == 0 || top_k > kSampleTopKMaxK);
+    if (wide_mode && (out_topk_ids != nullptr || out_topk_probs != nullptr)) {
+        throw AurexException("sample_topk_topp_rows_bf16: out_topk_* only supported for top_k in 1..64");
+    }
     const float eff_top_p = std::clamp(top_p, 1e-6f, 1.0f);
     SampleRandomU4 ru{};
     for (int r = 0; r < rows; ++r) {
         ru.u[r] = random_u_host ? random_u_host[r] : 0.5f;
     }
 
+    auto& q = ctx.sycl_queue();
+    const uint16_t* logits_u16 = reinterpret_cast<const uint16_t*>(logits);
+
+    if (wide_mode) {
+        const size_t scratch_bytes = static_cast<size_t>(rows) * kWideRowScratch;
+        uint8_t* scratch = static_cast<uint8_t*>(ctx.scratch_buffer(scratch_bytes));
+        const sycl::nd_range<1> wide_nd(
+            sycl::range<1>(static_cast<size_t>(rows) * kWideWgs * kWideThreads),
+            sycl::range<1>(kWideThreads));
+        const sycl::range<1> row_r(static_cast<size_t>(rows));
+        const int eff_k_arg = (top_k == 0 || top_k > vocab_size) ? vocab_size : top_k;
+        q.parallel_for(wide_nd, EsimdSampleWideCoarseKernel{logits_u16, scratch, vocab_size});
+        q.parallel_for(row_r, SampleWideCoarseReduceKernel{scratch, eff_k_arg});
+        q.parallel_for(wide_nd, EsimdSampleWideFineAndMassKernel{logits_u16, scratch, vocab_size, inv_temperature});
+        q.parallel_for(row_r, SampleWideSelectKernel{scratch, d_result, inv_temperature, eff_top_p, ru});
+        q.parallel_for(wide_nd, EsimdSampleWideScanBucketKernel<0>{logits_u16, scratch, vocab_size});
+        q.parallel_for(row_r, SampleWideResolvePKernel{scratch, inv_temperature, eff_top_p, ru});
+        q.parallel_for(wide_nd, EsimdSampleWideScanBucketKernel<1>{logits_u16, scratch, vocab_size});
+        q.parallel_for(row_r, SampleWidePickOrdKernel{scratch, inv_temperature});
+        q.parallel_for(wide_nd, EsimdSampleWideCountHitKernel{logits_u16, scratch, vocab_size});
+        return q.parallel_for(row_r, SampleWideSelectTokenKernel{logits_u16, scratch, d_result, vocab_size});
+    }
+
+    const int eff_k = std::min(top_k, vocab_size);
     const size_t scratch_bytes = static_cast<size_t>(rows) * kSampleRowScratch;
     uint8_t* scratch = static_cast<uint8_t*>(ctx.scratch_buffer(scratch_bytes));
-    auto& q = ctx.sycl_queue();
-
-    const uint16_t* logits_u16 = reinterpret_cast<const uint16_t*>(logits);
     const size_t total_wgs = static_cast<size_t>(rows) * kSampleTopKGroups;
     q.parallel_for(
         sycl::nd_range<1>(sycl::range<1>(total_wgs * EsimdSampleTopKLocalKernel::kWg),
