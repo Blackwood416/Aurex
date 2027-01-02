@@ -1005,7 +1005,7 @@ void test_a4_int4_nf4(Context& ctx) {
         ze_command_list_desc_t cl_desc{ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC, nullptr, ctx.compute_ordinal(), 0};
         ze_command_list_handle_t cl = nullptr;
         ze_check(zeCommandListCreate(ctx.ze_context(), ctx.ze_device(), &cl_desc, &cl), "cl create s4ba");
-        bool ok_sk = append_gemm_int4_16x128_splitk_l0(ctx, cl, dWp, dSc, dA, dCs, dPart, sk_bytes, gs, /*s4_ba=*/true);
+        bool ok_sk = l0::append_gemm_int4_16x128_splitk_l0(ctx, cl, dWp, dSc, dA, dCs, dPart, sk_bytes, gs, /*s4_ba=*/true);
         check_true(ok_sk, "s4_ba SplitK L0 append succeeded");
         ze_check(zeCommandListClose(cl), "cl close s4ba");
         ctx.execute_command_list(cl, true);
@@ -1032,6 +1032,42 @@ void test_a4_int4_nf4(Context& ctx) {
         check_true(errs_s4 == 0, "s4_ba GEMV + GEMM + BK=256 SplitK L0 0 errors");
     }
 
+
+    // Verify PR #17 eager APIs: quantize_bf16_to_int4_sym_64 + gemv_int4_gate_up_swiglu_bf16 + gemm_int4_gate_up_swiglu_bf16
+    {
+        arena.reset();
+        const int ff_dim = 128, N_gu = 2 * ff_dim, K = 256, M = 4, gs = 64;
+        std::vector<bf16> hW_bf16(N_gu * K, bf16(0.5f));
+        std::vector<bf16> hX(M * K, bf16(0.25f));
+        auto dW_src = TensorView::make_2d(arena.allocate(hW_bf16.size() * 2, 256), N_gu, K, DType::BF16);
+        auto dW_q = TensorView::make_2d(arena.allocate(N_gu * (K / 2), 256), N_gu, K / 2, DType::U8);
+        auto dS_q = TensorView::make_2d(arena.allocate(N_gu * (K / gs) * 4, 256), N_gu, K / gs, DType::F32);
+        auto dX1 = TensorView::make_1d(arena.allocate(K * 2, 256), K, DType::BF16);
+        auto dY1 = TensorView::make_1d(arena.allocate(ff_dim * 2, 256), ff_dim, DType::BF16);
+        auto dXm = TensorView::make_2d(arena.allocate(M * K * 2, 256), M, K, DType::BF16);
+        auto dYm = TensorView::make_2d(arena.allocate(M * ff_dim * 2, 256), M, ff_dim, DType::BF16);
+
+        ctx.copy_sync(dW_src.data, hW_bf16.data(), dW_src.nbytes());
+        ctx.copy_sync(dX1.data, hX.data(), K * 2);
+        ctx.copy_sync(dXm.data, hX.data(), dXm.nbytes());
+
+        quantize_bf16_to_int4_sym_64(ctx, dW_src.ptr<bf16>(), dW_q.ptr<uint8_t>(),
+                                     dS_q.data, DType::F32, N_gu, K);
+        gemv_int4_gate_up_swiglu_bf16(ctx, dW_q, dS_q, dX1, dY1, gs);
+        gemm_int4_gate_up_swiglu_bf16(ctx, dXm, dW_q, dS_q, dYm, gs);
+        ctx.sync_compute();
+
+        std::vector<bf16> hY1(ff_dim), hYm(M * ff_dim);
+        ctx.copy_sync(hY1.data(), dY1.data, dY1.nbytes());
+        ctx.copy_sync(hYm.data(), dYm.data, dYm.nbytes());
+        // dot(0.25, 0.5) over K=256 -> 32.0; SiLU(32.0) * 32.0 ~= 1024.0
+        const float y1 = static_cast<float>(hY1[0]);
+        const float ym = static_cast<float>(hYm[0]);
+        check_true(std::isfinite(y1) && std::isfinite(ym) &&
+                       std::abs(y1 - 1024.0f) < 64.0f &&
+                       std::abs(y1 - ym) < 16.0f,
+                   "quantize_bf16_to_int4_sym_64 + gemv/gemm_int4_gate_up_swiglu_bf16 match");
+    }
     std::printf("  [PASS] Test A4 (NF4 + INT4Sym GEMV & ESIMD XMX GEMM aligned + odd: 0 errors)\n");
 }
 
