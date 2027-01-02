@@ -2006,6 +2006,109 @@ struct GemvW8A16FastZpU8Kernel {
     }
 };
 
+// Single-pass multi-row I8 W8A16 GEMV (group_size=64, K%256==0) for DFlash-2 lm_head/verify (rows=8/15/16).
+// Streams X one row at a time from L1 cache with GRF=256 so all StaticRows accumulators stay in registers (spill=0).
+template <bool ScaleBf16, int StaticRows>
+struct GemvW8A16WideI8NoZpKernel {
+    const int8_t* W_q;
+    const void* scales;
+    const bf16* X;
+    bf16* Y;
+    int N;
+    int K;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<256>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        const int n = static_cast<int>(it.get_global_linear_id());
+        if (n >= N) return;
+
+        const int num_groups = K >> 6;
+        const int8_t* w_row = W_q + static_cast<size_t>(n) * static_cast<size_t>(K);
+        const size_t s_off = static_cast<size_t>(n) * static_cast<size_t>(num_groups);
+
+        constexpr esimd::properties props_w64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::uncached>};
+        constexpr esimd::properties props_x64{
+            esimd::alignment<64>,
+            esimd::cache_hint_L1<esimd::cache_hint::cached>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s16{
+            esimd::alignment<16>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+        constexpr esimd::properties props_s8{
+            esimd::alignment<8>,
+            esimd::cache_hint_L1<esimd::cache_hint::streaming>,
+            esimd::cache_hint_L2<esimd::cache_hint::cached>};
+
+        esimd_simd<float, 32> acc[StaticRows];
+#pragma unroll
+        for (int r = 0; r < StaticRows; ++r) acc[r] = 0.0f;
+
+        auto load_w256 = [&](int k) SYCL_ESIMD_FUNCTION -> esimd_simd<int8_t, 256> {
+            auto u = esimd::block_load<uint32_t, 64>(
+                reinterpret_cast<const uint32_t*>(w_row + k), props_w64);
+            return u.template bit_cast_view<int8_t>().read();
+        };
+        auto load_s4 = [&](int g) SYCL_ESIMD_FUNCTION -> esimd_simd<float, 4> {
+            if constexpr (ScaleBf16) {
+                return esimd::convert<float>(esimd::block_load<bf16, 4>(
+                    static_cast<const bf16*>(scales) + s_off + g, props_s8));
+            } else {
+                return esimd::block_load<float, 4>(
+                    static_cast<const float*>(scales) + s_off + g, props_s16);
+            }
+        };
+
+        auto process_256 = [&](esimd_simd<int8_t, 256>& w256, int k_base,
+                               const esimd_simd<float, 4>& sc4) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                const int k = k_base + (sub << 6);
+                const float s0 = sc4[sub];
+                esimd_simd<float, 32> w_lo = esimd::convert<float>(w256.template select<32, 1>(sub * 64).read()) * s0;
+                esimd_simd<float, 32> w_hi = esimd::convert<float>(w256.template select<32, 1>(sub * 64 + 32).read()) * s0;
+#pragma unroll
+                for (int r = 0; r < StaticRows; ++r) {
+                    esimd_simd<bf16, 64> xr = esimd::block_load<bf16, 64>(
+                        X + static_cast<size_t>(r) * static_cast<size_t>(K) + k, props_x64);
+                    esimd_simd<float, 32> xl = esimd::convert<float>(xr.template select<32, 1>(0).read());
+                    esimd_simd<float, 32> xh = esimd::convert<float>(xr.template select<32, 1>(32).read());
+                    acc[r] += w_lo * xl;
+                    acc[r] += w_hi * xh;
+                }
+            }
+        };
+
+        const int n256 = K >> 8;
+        esimd_simd<int8_t, 256> w_cur = load_w256(0);
+        esimd_simd<float, 4> s_cur = load_s4(0);
+        for (int b = 0; b < n256 - 1; ++b) {
+            esimd_simd<int8_t, 256> w_nxt = load_w256((b + 1) << 8);
+            esimd_simd<float, 4> s_nxt = load_s4((b + 1) << 2);
+            process_256(w_cur, b << 8, s_cur);
+            w_cur = w_nxt;
+            s_cur = s_nxt;
+        }
+        process_256(w_cur, (n256 - 1) << 8, s_cur);
+
+#pragma unroll
+        for (int r = 0; r < StaticRows; ++r) {
+            esimd_simd<float, 16> s16 = acc[r].template select<16, 1>(0) + acc[r].template select<16, 1>(16);
+            esimd_simd<float, 8> s8 = s16.template select<8, 1>(0) + s16.template select<8, 1>(8);
+            esimd_simd<float, 4> s4 = s8.template select<4, 1>(0) + s8.template select<4, 1>(4);
+            esimd_simd<float, 2> s2 = s4.template select<2, 1>(0) + s4.template select<2, 1>(2);
+            Y[static_cast<size_t>(r) * static_cast<size_t>(N) + n] = bf16(s2[0] + s2[1]);
+        }
+    }
+};
+
 constexpr int kGemvQ8GenWG = 128;
 
 template <int StaticRows>
@@ -5104,6 +5207,35 @@ void gemv_w8a16_bf16(Context& ctx,
                          (group_size == 32 || group_size == 64 || group_size == 128) &&
                          (y.dtype == DType::BF16) && !(bias && bias->valid()) &&
                          (!has_zp || zp_is_u8) && (rows >= 1 && rows <= 4);
+
+    const bool wide_i8_ok = (N >= 512) && ((K & 255) == 0) && (group_size == 64) &&
+                            !is_u8 && !has_zp && (y.dtype == DType::BF16) &&
+                            !(bias && bias->valid()) &&
+                            (rows == 8 || rows == 15 || rows == 16) &&
+                            ((reinterpret_cast<std::uintptr_t>(W_q.data) & 63u) == 0) &&
+                            ((reinterpret_cast<std::uintptr_t>(x.data) & 63u) == 0) &&
+                            ((reinterpret_cast<std::uintptr_t>(scales.data) & (scale_bf16 ? 7u : 15u)) == 0);
+    if (wide_i8_ok) {
+        const size_t wgs = static_cast<size_t>((N + kGemvQ8FastWG - 1) / kGemvQ8FastWG);
+        auto ndr = sycl::nd_range<1>(sycl::range<1>(wgs * kGemvQ8FastWG), sycl::range<1>(kGemvQ8FastWG));
+        auto launch_wide = [&]<int SR>() {
+            if (scale_bf16) {
+                ctx.sycl_queue().parallel_for(
+                    ndr, GemvW8A16WideI8NoZpKernel<true, SR>{
+                             static_cast<const int8_t*>(W_q.data), scales.data,
+                             x.ptr<bf16>(), y.ptr<bf16>(), N, K});
+            } else {
+                ctx.sycl_queue().parallel_for(
+                    ndr, GemvW8A16WideI8NoZpKernel<false, SR>{
+                             static_cast<const int8_t*>(W_q.data), scales.data,
+                             x.ptr<bf16>(), y.ptr<bf16>(), N, K});
+            }
+        };
+        if (rows == 8) launch_wide.template operator()<8>();
+        else if (rows == 15) launch_wide.template operator()<15>();
+        else launch_wide.template operator()<16>();
+        return;
+    }
 
     if (fast_ok) {
         const size_t wgs = static_cast<size_t>((N + kGemvQ8FastWG - 1) / kGemvQ8FastWG);

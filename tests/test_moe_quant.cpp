@@ -188,7 +188,7 @@ void test_grouped_gemm_bf16(Context& ctx) {
 // Test 2: W8A16 Grouped GEMV + Host Quantization Helpers
 // =========================================================================
 void test_gemv_w8a16(Context& ctx) {
-    std::printf("[Test 2] W8A16 Grouped GEMV (rows=1..4, I8 sym & U8 asym/def128, gs=32/64/128, F32/BF16 scales, odd, Eager & L0)...\n");
+    std::printf("[Test 2] W8A16 Grouped GEMV (rows=1..4,8,15,16, I8 sym & U8 asym/def128, gs=32/64/128, F32/BF16 scales, odd, Eager & L0)...\n");
     DeviceArena arena(ctx, 64 * 1024 * 1024);
 
     // Quick sanity check of host quantize helpers
@@ -242,6 +242,10 @@ void test_gemv_w8a16(Context& ctx) {
         {"gen_u8_zpi32_r1_gs32",    1,  192, 256,  32, true,  2, false, false, true},
         {"gen_u8_zpf32_r4_odd",     4,   77, 133,  64, true,  3, true,  false, true},
         {"gen_i8_r2_odd_gs32",      2,   93, 145,  32, false, 0, false, true,  false},
+        {"wide_i8_r8_gs64_sf32",    8,  512, 512,  64, false, 0, false, false, false},
+        {"wide_i8_r15_gs64_sbf16", 15,  512, 512,  64, false, 0, true,  false, false},
+        {"wide_i8_r16_gs64_sf32",  16,  512, 512,  64, false, 0, false, false, false},
+        {"wide_i8_r16_gs64_sbf16", 16,  512, 512,  64, false, 0, true,  false, false},
     };
 
     for (const auto& tc : cases) {
