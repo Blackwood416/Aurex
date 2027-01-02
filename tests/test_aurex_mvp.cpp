@@ -300,6 +300,7 @@ void test_4_domain1_ops(Context& ctx) {
     DeviceArena arena(ctx, 64 * 1024 * 1024);
 
     for (auto [rows, cols] : std::vector<std::pair<int, int>>{{64, 4096}, {17, 333}}) {
+        const int total = rows * cols;
         arena.reset();
         std::vector<float> hx(rows * cols), hr(rows * cols), hw(cols), hy(rows * cols), ho(rows * cols);
         fill_f32(hx, 51);
@@ -331,7 +332,7 @@ void test_4_domain1_ops(Context& ctx) {
             double inv = 1.0 / std::sqrt(s / cols + eps);
             for (int c = 0; c < cols; ++c) {
                 double ref = hx[r * cols + c] * inv * hw[c];
-                if (std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+                if (!std::isfinite(ho[r * cols + c]) || std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
             }
         }
         check_true(errs == 0, "rmsnorm_f32 0 errors");
@@ -352,7 +353,7 @@ void test_4_domain1_ops(Context& ctx) {
             for (int c = 0; c < cols; ++c) {
                 double sum = static_cast<double>(hx[r * cols + c]) + hr[r * cols + c];
                 double ref = sum * inv * hw[c];
-                if (std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+                if (!std::isfinite(ho[r * cols + c]) || std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
             }
         }
         check_true(errs == 0, "fused_add_rmsnorm_f32 0 errors");
@@ -387,6 +388,51 @@ void test_4_domain1_ops(Context& ctx) {
             if (std::abs(hgemv[r] - acc) > 1e-3 + 1e-3 * std::abs(acc)) ++errs;
         }
         check_true(errs == 0, "gemv_f32 0 errors");
+
+        // Eager mul_f32
+        mul_f32(ctx, dx, dr, dout);
+        ctx.sync_compute();
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        for (int i = 0; i < total; ++i) {
+            const double ref = static_cast<double>(hx[i]) * static_cast<double>(hr[i]);
+            if (!std::isfinite(ho[i]) || std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+        }
+        check_true(errs == 0, "mul_f32 0 errors");
+
+        // Eager bias_add_f32
+        bias_add_f32(ctx, dx, dw, dout);
+        ctx.sync_compute();
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < cols; ++c) {
+                const double ref = static_cast<double>(hx[r * cols + c]) + static_cast<double>(hw[c]);
+                if (!std::isfinite(ho[r * cols + c]) || std::abs(ho[r * cols + c] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+            }
+        }
+        check_true(errs == 0, "bias_add_f32 0 errors");
+
+        // Eager silu_f32
+        silu_f32(ctx, dx, dout);
+        ctx.sync_compute();
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        for (int i = 0; i < total; ++i) {
+            const double v = static_cast<double>(hx[i]);
+            const double ref = v / (1.0 + std::exp(-v));
+            if (!std::isfinite(ho[i]) || std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+        }
+        check_true(errs == 0, "silu_f32 0 errors");
+
+        // Eager gelu_f32 (tanh approximation matching GELUF32Kernel)
+        gelu_f32(ctx, dx, dout);
+        ctx.sync_compute();
+        ctx.copy_sync(ho.data(), dout.data, dout.nbytes());
+        for (int i = 0; i < total; ++i) {
+            const double v = static_cast<double>(hx[i]);
+            constexpr double kSqrt2OverPi = 0.7978845608028654;
+            const double ref = 0.5 * v * (1.0 + std::tanh(kSqrt2OverPi * (v + 0.044715 * v * v * v)));
+            if (!std::isfinite(ho[i]) || std::abs(ho[i] - ref) > 1e-4 + 1e-4 * std::abs(ref)) ++errs;
+        }
+        check_true(errs == 0, "gelu_f32 0 errors");
     }
     std::printf("  [PASS] Test 4 (aligned + odd Domain-I ops: 0 errors)\n");
 }
@@ -927,8 +973,8 @@ void test_8_external_queue_wrapper(Context& primary_ctx) {
                 std::vector<bf16> h_gu(seq * 2 * ff);
                 for (int s = 0; s < seq; ++s) {
                     for (int i = 0; i < ff; ++i) {
-                        h_gu[s * 2 * ff + i] = bf16(1.0f);
-                        h_gu[s * 2 * ff + ff + i] = bf16(2.0f);
+                        h_gu[s * 2 * ff + i] = bf16(1.0f + 0.02f * static_cast<float>(i) + 0.5f * static_cast<float>(s));
+                        h_gu[s * 2 * ff + ff + i] = bf16(-2.0f - 0.02f * static_cast<float>(i) - 0.5f * static_cast<float>(s));
                     }
                 }
                 d_gu.upload(h_gu);
@@ -938,46 +984,136 @@ void test_8_external_queue_wrapper(Context& primary_ctx) {
                                    TensorView::make_2d(d_u.data(), seq, ff, DType::BF16), seq, ff);
 
                 aurex::test::ScopedDeviceBuffer<bf16> d_qg(primary_ctx, seq * nh * 2 * hd), d_q(primary_ctx, seq * nh * hd), d_gt(primary_ctx, seq * nh * hd);
-                d_qg.upload(std::vector<bf16>(seq * nh * 2 * hd, bf16(3.0f)));
+                std::vector<bf16> h_qg(seq * nh * 2 * hd);
+                for (int sh = 0; sh < seq * nh; ++sh) {
+                    for (int d = 0; d < hd; ++d) {
+                        h_qg[sh * 2 * hd + d] = bf16(0.5f + 0.03f * static_cast<float>(d) + 0.25f * static_cast<float>(sh));
+                        h_qg[sh * 2 * hd + hd + d] = bf16(-1.5f - 0.02f * static_cast<float>(d) - 0.25f * static_cast<float>(sh));
+                    }
+                }
+                d_qg.upload(h_qg);
                 split_q_gate_bf16(primary_ctx,
                                   TensorView::make_2d(d_qg.data(), seq, nh * 2 * hd, DType::BF16),
                                   TensorView::make_2d(d_q.data(), seq, nh * hd, DType::BF16),
                                   TensorView::make_2d(d_gt.data(), seq, nh * hd, DType::BF16), seq, nh, hd);
                 primary_ctx.sync_compute();
-                auto hg = d_g.download(), hu = d_u.download(), hq = d_q.download();
-                runner.check(std::abs(static_cast<float>(hg[0]) - 1.0f) < 1e-2f &&
-                                 std::abs(static_cast<float>(hu[0]) - 2.0f) < 1e-2f,
-                             "Eager split_gate_up_bf16");
-                runner.check(std::abs(static_cast<float>(hq[0]) - 3.0f) < 1e-2f,
-                             "Eager split_q_gate_bf16");
+                auto hg = d_g.download(), hu = d_u.download();
+                auto hq = d_q.download(), hgt = d_gt.download();
+                int gu_errs = 0;
+                for (int s = 0; s < seq; ++s) {
+                    for (int i = 0; i < ff; ++i) {
+                        if (!(static_cast<float>(hg[s * ff + i]) == static_cast<float>(h_gu[s * 2 * ff + i]))) ++gu_errs;
+                        if (!(static_cast<float>(hu[s * ff + i]) == static_cast<float>(h_gu[s * 2 * ff + ff + i]))) ++gu_errs;
+                    }
+                }
+                int qg_errs = 0;
+                for (int sh = 0; sh < seq * nh; ++sh) {
+                    for (int d = 0; d < hd; ++d) {
+                        if (!(static_cast<float>(hq[sh * hd + d]) == static_cast<float>(h_qg[sh * 2 * hd + d]))) ++qg_errs;
+                        if (!(static_cast<float>(hgt[sh * hd + d]) == static_cast<float>(h_qg[sh * 2 * hd + hd + d]))) ++qg_errs;
+                    }
+                }
+                runner.check(gu_errs == 0, "Eager split_gate_up_bf16 (full gate + up buffer)");
+                runner.check(qg_errs == 0, "Eager split_q_gate_bf16 (full query + gate buffer)");
             }
 
             // 2. Eager decode_prepare_qkv_bf16
             {
-                const int nq = 2, nkv = 2, hd = 64, max_seq = 8;
+                const int nq = 2, nkv = 2, hd = 64, max_seq = 8, start_pos = 3;
+                const float eps = 1e-6f;
+                const int half_dim = hd / 2;
                 aurex::test::ScopedDeviceBuffer<bf16> d_qkv(primary_ctx, (nq + 2 * nkv) * hd);
                 aurex::test::ScopedDeviceBuffer<bf16> d_qn(primary_ctx, hd), d_kn(primary_ctx, hd);
-                aurex::test::ScopedDeviceBuffer<float> d_freq(primary_ctx, hd / 2);
+                aurex::test::ScopedDeviceBuffer<float> d_freq(primary_ctx, half_dim);
                 aurex::test::ScopedDeviceBuffer<bf16> d_kc(primary_ctx, nkv * max_seq * hd), d_vc(primary_ctx, nkv * max_seq * hd);
                 aurex::test::ScopedDeviceBuffer<bf16> d_qout(primary_ctx, nq * hd);
-                d_qkv.upload(std::vector<bf16>((nq + 2 * nkv) * hd, bf16(1.0f)));
-                d_qn.upload(std::vector<bf16>(hd, bf16(1.0f)));
-                d_kn.upload(std::vector<bf16>(hd, bf16(1.0f)));
-                d_freq.upload(std::vector<float>(hd / 2, 1.0f));
+                std::vector<bf16> h_qkv((nq + 2 * nkv) * hd), h_qn(hd), h_kn(hd);
+                fill_bf16(h_qkv, 801, -1.0f, 1.0f);
+                fill_bf16(h_qn, 802, 0.5f, 1.5f);
+                fill_bf16(h_kn, 803, 0.5f, 1.5f);
+                std::vector<float> h_freq(half_dim);
+                for (int d = 0; d < half_dim; ++d) {
+                    h_freq[d] = 1.0f / std::pow(10000.0f, (2.0f * static_cast<float>(d)) / static_cast<float>(hd));
+                }
+                d_qkv.upload(h_qkv);
+                d_qn.upload(h_qn);
+                d_kn.upload(h_kn);
+                d_freq.upload(h_freq);
                 d_kc.upload(std::vector<bf16>(nkv * max_seq * hd, bf16(0.0f)));
                 d_vc.upload(std::vector<bf16>(nkv * max_seq * hd, bf16(0.0f)));
                 decode_prepare_qkv_bf16(primary_ctx,
                                         TensorView::make_1d(d_qkv.data(), (nq + 2 * nkv) * hd, DType::BF16),
                                         TensorView::make_1d(d_qn.data(), hd, DType::BF16),
                                         TensorView::make_1d(d_kn.data(), hd, DType::BF16),
-                                        TensorView::make_1d(d_freq.data(), hd / 2, DType::F32),
+                                        TensorView::make_1d(d_freq.data(), half_dim, DType::F32),
                                         TensorView::make_3d(d_kc.data(), nkv, max_seq, hd, DType::BF16),
                                         TensorView::make_3d(d_vc.data(), nkv, max_seq, hd, DType::BF16),
                                         TensorView::make_1d(d_qout.data(), nq * hd, DType::BF16),
-                                        0, nq, nkv, hd, 1e-6f);
+                                        start_pos, nq, nkv, hd, eps);
                 primary_ctx.sync_compute();
                 auto hqo = d_qout.download();
-                runner.check(std::isfinite(static_cast<float>(hqo[0])), "Eager decode_prepare_qkv_bf16");
+                auto hkc = d_kc.download();
+                auto hvc = d_vc.download();
+
+                // CPU reference matching DecodePrepareQkvBf16Kernel
+                std::vector<bf16> ref_qo(nq * hd);
+                std::vector<bf16> ref_kc(nkv * max_seq * hd, bf16(0.0f));
+                std::vector<bf16> ref_vc(nkv * max_seq * hd, bf16(0.0f));
+                for (int h = 0; h < nq; ++h) {
+                    const bf16* q_in = h_qkv.data() + static_cast<size_t>(h) * hd;
+                    double sum_sq = 0.0;
+                    for (int d = 0; d < hd; ++d) {
+                        const double v = static_cast<double>(static_cast<float>(q_in[d]));
+                        sum_sq += v * v;
+                    }
+                    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq / hd) + eps);
+                    for (int d = 0; d < half_dim; ++d) {
+                        const float v0 = static_cast<float>(bf16(static_cast<float>(q_in[d]) * inv_rms * static_cast<float>(h_qn[d])));
+                        const float v1 = static_cast<float>(bf16(static_cast<float>(q_in[d + half_dim]) * inv_rms * static_cast<float>(h_qn[d + half_dim])));
+                        const float angle = static_cast<float>(start_pos) * h_freq[d];
+                        const float c = std::cos(angle), s = std::sin(angle);
+                        ref_qo[h * hd + d] = bf16(v0 * c - v1 * s);
+                        ref_qo[h * hd + d + half_dim] = bf16(v1 * c + v0 * s);
+                    }
+                }
+                const size_t q_dim = static_cast<size_t>(nq) * hd;
+                const size_t kv_dim = static_cast<size_t>(nkv) * hd;
+                for (int h = 0; h < nkv; ++h) {
+                    const bf16* k_in = h_qkv.data() + q_dim + static_cast<size_t>(h) * hd;
+                    const bf16* v_in = h_qkv.data() + q_dim + kv_dim + static_cast<size_t>(h) * hd;
+                    const size_t cache_base = (static_cast<size_t>(h) * max_seq + start_pos) * hd;
+                    double sum_sq = 0.0;
+                    for (int d = 0; d < hd; ++d) {
+                        const double v = static_cast<double>(static_cast<float>(k_in[d]));
+                        sum_sq += v * v;
+                    }
+                    const float inv_rms = 1.0f / std::sqrt(static_cast<float>(sum_sq / hd) + eps);
+                    for (int d = 0; d < half_dim; ++d) {
+                        const float v0 = static_cast<float>(bf16(static_cast<float>(k_in[d]) * inv_rms * static_cast<float>(h_kn[d])));
+                        const float v1 = static_cast<float>(bf16(static_cast<float>(k_in[d + half_dim]) * inv_rms * static_cast<float>(h_kn[d + half_dim])));
+                        const float angle = static_cast<float>(start_pos) * h_freq[d];
+                        const float c = std::cos(angle), s = std::sin(angle);
+                        ref_kc[cache_base + d] = bf16(v0 * c - v1 * s);
+                        ref_kc[cache_base + d + half_dim] = bf16(v1 * c + v0 * s);
+                        ref_vc[cache_base + d] = v_in[d];
+                        ref_vc[cache_base + d + half_dim] = v_in[d + half_dim];
+                    }
+                }
+                int q_errs = 0, k_errs = 0, v_errs = 0;
+                for (size_t i = 0; i < hqo.size(); ++i) {
+                    const float g = static_cast<float>(hqo[i]), r = static_cast<float>(ref_qo[i]);
+                    if (!std::isfinite(g) || std::abs(g - r) > 3e-2f + 2e-2f * std::abs(r)) ++q_errs;
+                }
+                for (size_t i = 0; i < hkc.size(); ++i) {
+                    const float g = static_cast<float>(hkc[i]), r = static_cast<float>(ref_kc[i]);
+                    if (!std::isfinite(g) || std::abs(g - r) > 3e-2f + 2e-2f * std::abs(r)) ++k_errs;
+                }
+                for (size_t i = 0; i < hvc.size(); ++i) {
+                    if (!(static_cast<float>(hvc[i]) == static_cast<float>(ref_vc[i]))) ++v_errs;
+                }
+                runner.check(q_errs == 0, "Eager decode_prepare_qkv_bf16 q_out reference");
+                runner.check(k_errs == 0, "Eager decode_prepare_qkv_bf16 k_cache reference");
+                runner.check(v_errs == 0, "Eager decode_prepare_qkv_bf16 v_cache reference");
             }
 
             // 3. Eager swiglu_gemm_bf16 + GraphBuilder (swiglu_gemm_bf16, gemm_int8, sdpa_prefill_bf16, gemv_int4_bf16, gemv_f32)

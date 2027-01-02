@@ -981,14 +981,24 @@ int main() {
                 aurex::test::ScopedDeviceBuffer<float> d_out_ct2_f32(ctx, 1 * 4 * 4 * 4);
                 aurex::test::ScopedDeviceBuffer<bf16> d_out_ct1_bf16(ctx, 1 * 4 * 8);
                 aurex::test::ScopedDeviceBuffer<float> d_out_ct1_f32(ctx, 1 * 4 * 8);
-                d_x4_f32.upload(std::vector<float>(64, 1.0f));
-                d_w4_f32.upload(std::vector<float>(144, 0.1f));
-                d_x4_bf16.upload(std::vector<bf16>(64, bf16(1.0f)));
-                d_w4_bf16.upload(std::vector<bf16>(144, bf16(0.1f)));
-                d_x3_f32.upload(std::vector<float>(32, 1.0f));
-                d_w3_f32.upload(std::vector<float>(48, 0.1f));
-                d_x3_bf16.upload(std::vector<bf16>(32, bf16(1.0f)));
-                d_w3_bf16.upload(std::vector<bf16>(48, bf16(0.1f)));
+                std::vector<float> h_x4_f32(64), h_w4_f32(144), h_x3_f32(32), h_w3_f32(48);
+                std::vector<bf16> h_x4_bf16(64), h_w4_bf16(144), h_x3_bf16(32), h_w3_bf16(48);
+                fill_f32(h_x4_f32, 701, -0.8f, 0.8f);
+                fill_f32(h_w4_f32, 702, -0.3f, 0.3f);
+                fill_bf16(h_x4_bf16, 703, -0.8f, 0.8f);
+                fill_bf16(h_w4_bf16, 704, -0.3f, 0.3f);
+                fill_f32(h_x3_f32, 705, -0.8f, 0.8f);
+                fill_f32(h_w3_f32, 706, -0.3f, 0.3f);
+                fill_bf16(h_x3_bf16, 707, -0.8f, 0.8f);
+                fill_bf16(h_w3_bf16, 708, -0.3f, 0.3f);
+                d_x4_f32.upload(h_x4_f32);
+                d_w4_f32.upload(h_w4_f32);
+                d_x4_bf16.upload(h_x4_bf16);
+                d_w4_bf16.upload(h_w4_bf16);
+                d_x3_f32.upload(h_x3_f32);
+                d_w3_f32.upload(h_w3_f32);
+                d_x3_bf16.upload(h_x3_bf16);
+                d_w3_bf16.upload(h_w3_bf16);
 
                 GraphBuilder gb(ctx, gb_arena);
                 auto x4_f32 = gb.bind_external(TensorView::make_4d(d_x4_f32.data(), 1, 4, 4, 4, DType::F32));
@@ -1025,11 +1035,51 @@ int main() {
                 ExecutableGraph g = gb.compile(false, false);
                 g.replay(true);
                 auto h_rs = d_out_rs_f32.download();
-                auto h_ct2f = d_out_ct2_f32.download();
+                auto h_ct1b = d_out_ct1_bf16.download();
                 auto h_ct1f = d_out_ct1_f32.download();
-                runner.check(std::isfinite(h_rs[0]) && h_rs[0] > 0.0f, "conv2d_f32->pool2d_f32->resample2d_f32");
-                runner.check(std::isfinite(h_ct2f[0]) && h_ct2f[0] > 0.0f, "conv_transpose2d_f32");
-                runner.check(std::isfinite(h_ct1f[0]) && h_ct1f[0] > 0.0f, "conv1d_f32->conv_transpose1d_f32");
+                auto h_ct2b = d_out_ct2_bf16.download();
+                auto h_ct2f = d_out_ct2_f32.download();
+
+                // CPU reference: conv2d_f32 -> pool2d_f32 -> resample2d_f32
+                auto ref_c2 = ref_conv2d(h_x4_f32, h_w4_f32, static_cast<const std::vector<float>*>(nullptr),
+                                         1, 4, 4, 4, 4, 3, 3, c2p);
+                std::vector<float> ref_c2_f(ref_c2.begin(), ref_c2.end());
+                auto ref_p2 = ref_pool2d(ref_c2_f, 1, 4, 4, 4, p2p.kind, p2p.kh, p2p.kw,
+                                         p2p.stride_h, p2p.stride_w, p2p.pad_h, p2p.pad_w);
+                std::vector<float> ref_p2_f(ref_p2.begin(), ref_p2.end());
+                auto ref_rs = ref_resample2d(ref_p2_f, 1, 4, 2, 2, 4, 4, ResampleMode::Nearest, false);
+
+                // CPU reference: conv1d_bf16 -> conv_transpose1d_bf16
+                auto ref_c1b = ref_conv1d(h_x3_bf16, h_w3_bf16, static_cast<const std::vector<bf16>*>(nullptr),
+                                          1, 4, 8, 4, 3, c1p);
+                std::vector<bf16> ref_c1b_q(ref_c1b.size());
+                for (size_t i = 0; i < ref_c1b.size(); ++i) ref_c1b_q[i] = bf16(static_cast<float>(ref_c1b[i]));
+                auto ref_ct1b = ref_conv_transpose1d(ref_c1b_q, h_w3_bf16, static_cast<const std::vector<bf16>*>(nullptr),
+                                                     1, 4, 8, 4, 3, ct1p);
+
+                // CPU reference: conv1d_f32 -> conv_transpose1d_f32
+                auto ref_c1f = ref_conv1d(h_x3_f32, h_w3_f32, static_cast<const std::vector<float>*>(nullptr),
+                                          1, 4, 8, 4, 3, c1p);
+                std::vector<float> ref_c1f_f(ref_c1f.begin(), ref_c1f.end());
+                auto ref_ct1f = ref_conv_transpose1d(ref_c1f_f, h_w3_f32, static_cast<const std::vector<float>*>(nullptr),
+                                                     1, 4, 8, 4, 3, ct1p);
+
+                // CPU reference: conv_transpose2d_bf16 & conv_transpose2d_f32
+                auto ref_ct2b = ref_conv_transpose2d(h_x4_bf16, h_w4_bf16, static_cast<const std::vector<bf16>*>(nullptr),
+                                                     1, 4, 4, 4, 4, 3, 3, ct2p);
+                auto ref_ct2f = ref_conv_transpose2d(h_x4_f32, h_w4_f32, static_cast<const std::vector<float>*>(nullptr),
+                                                     1, 4, 4, 4, 4, 3, 3, ct2p);
+
+                runner.check(compare_vecs(h_rs, ref_rs, "gb_conv2d_pool2d_resample2d_f32", false) == 0,
+                             "conv2d_f32->pool2d_f32->resample2d_f32 reference");
+                runner.check(compare_vecs(h_ct1b, ref_ct1b, "gb_conv1d_ct1d_bf16", true) == 0,
+                             "conv1d_bf16->conv_transpose1d_bf16 reference");
+                runner.check(compare_vecs(h_ct1f, ref_ct1f, "gb_conv1d_ct1d_f32", false) == 0,
+                             "conv1d_f32->conv_transpose1d_f32 reference");
+                runner.check(compare_vecs(h_ct2b, ref_ct2b, "gb_ct2d_bf16", true) == 0,
+                             "conv_transpose2d_bf16 reference");
+                runner.check(compare_vecs(h_ct2f, ref_ct2f, "gb_ct2d_f32", false) == 0,
+                             "conv_transpose2d_f32 reference");
             });
             if (runner.summarize() != 0) return 1;
         }

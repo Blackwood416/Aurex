@@ -956,33 +956,114 @@ int main() {
             aurex::test::TestRunner runner("norm_tensor_graph_lowering");
             runner.run_case("GraphBuilder groupnorm/softmax/reduce_f32/transpose_2d/permute", [&]() {
                 DeviceArena gb_arena(ctx, 8u << 20);
-                aurex::test::ScopedDeviceBuffer<bf16> d_gn16(ctx, 1 * 4 * 4 * 4), d_sm16(ctx, 2 * 32), d_sm16_out(ctx, 2 * 32);
-                aurex::test::ScopedDeviceBuffer<bf16> d_t2_out(ctx, 32 * 2), d_p_out(ctx, 1 * 4 * 4 * 4);
-                aurex::test::ScopedDeviceBuffer<float> d_gn32(ctx, 1 * 4 * 4 * 4), d_r32_out(ctx, 1 * 4 * 4);
-                d_gn16.upload(std::vector<bf16>(64, bf16(1.0f)));
-                d_gn32.upload(std::vector<float>(64, 1.0f));
-                d_sm16.upload(std::vector<bf16>(64, bf16(0.5f)));
+                const int C = 4, H = 4, W = 4, num_groups = 2, sm_rows = 2, sm_cols = 32;
+                const float eps = 1e-5f;
+                aurex::test::ScopedDeviceBuffer<bf16> d_gn16(ctx, C * H * W), d_sm16(ctx, sm_rows * sm_cols), d_sm16_out(ctx, sm_rows * sm_cols);
+                aurex::test::ScopedDeviceBuffer<bf16> d_t2_out(ctx, sm_cols * sm_rows), d_p_out(ctx, C * H * W);
+                aurex::test::ScopedDeviceBuffer<float> d_gn32(ctx, C * H * W), d_r32_out(ctx, C * H);
+                auto h_gn16 = to_bf16(rand_f32(C * H * W, 901, -1.5f, 1.5f));
+                auto h_gn32 = rand_f32(C * H * W, 902, -1.5f, 1.5f);
+                auto h_sm16 = to_bf16(rand_f32(sm_rows * sm_cols, 903, -2.0f, 2.0f));
+                d_gn16.upload(h_gn16);
+                d_gn32.upload(h_gn32);
+                d_sm16.upload(h_sm16);
 
                 GraphBuilder gb(ctx, gb_arena);
-                auto tid_g16 = gb.bind_external(TensorView::make_4d(d_gn16.data(), 1, 4, 4, 4, DType::BF16));
-                auto tid_g32 = gb.bind_external(TensorView::make_4d(d_gn32.data(), 1, 4, 4, 4, DType::F32));
-                auto tid_s16 = gb.bind_external(TensorView::make_2d(d_sm16.data(), 2, 32, DType::BF16));
-                auto y_g16 = gb.groupnorm_bf16(tid_g16, 2);
-                gb.permute(y_g16, {0, 2, 3, 1}, gb.bind_external(TensorView::make_4d(d_p_out.data(), 1, 4, 4, 4, DType::BF16)));
-                auto y_g32 = gb.groupnorm_f32(tid_g32, 2);
+                auto tid_g16 = gb.bind_external(TensorView::make_4d(d_gn16.data(), 1, C, H, W, DType::BF16));
+                auto tid_g32 = gb.bind_external(TensorView::make_4d(d_gn32.data(), 1, C, H, W, DType::F32));
+                auto tid_s16 = gb.bind_external(TensorView::make_2d(d_sm16.data(), sm_rows, sm_cols, DType::BF16));
+                auto y_g16 = gb.groupnorm_bf16(tid_g16, num_groups);
+                gb.permute(y_g16, {0, 2, 3, 1}, gb.bind_external(TensorView::make_4d(d_p_out.data(), 1, H, W, C, DType::BF16)));
+                auto y_g32 = gb.groupnorm_f32(tid_g32, num_groups);
                 gb.reduce_f32(y_g32, 3, ReduceOp::Sum, false,
-                              gb.bind_external(TensorView::make_3d(d_r32_out.data(), 1, 4, 4, DType::F32)));
-                auto y_sm = gb.softmax_bf16(tid_s16, gb.bind_external(TensorView::make_2d(d_sm16_out.data(), 2, 32, DType::BF16)));
-                gb.transpose_2d(y_sm, gb.bind_external(TensorView::make_2d(d_t2_out.data(), 32, 2, DType::BF16)));
+                              gb.bind_external(TensorView::make_3d(d_r32_out.data(), 1, C, H, DType::F32)));
+                auto y_sm = gb.softmax_bf16(tid_s16, gb.bind_external(TensorView::make_2d(d_sm16_out.data(), sm_rows, sm_cols, DType::BF16)));
+                gb.transpose_2d(y_sm, gb.bind_external(TensorView::make_2d(d_t2_out.data(), sm_cols, sm_rows, DType::BF16)));
 
                 ExecutableGraph g = gb.compile(false, false);
                 g.replay(true);
+                auto h_p = d_p_out.download();
                 auto h_sm = d_sm16_out.download();
                 auto h_t2 = d_t2_out.download();
                 auto h_r32 = d_r32_out.download();
-                runner.check(std::abs(static_cast<float>(h_sm[0]) - (1.0f / 32.0f)) < 1e-2f, "GraphBuilder::softmax_bf16");
-                runner.check(std::abs(static_cast<float>(h_t2[0]) - (1.0f / 32.0f)) < 1e-2f, "GraphBuilder::transpose_2d");
-                runner.check(std::isfinite(h_r32[0]) && std::abs(h_r32[0]) < 1e-3f, "GraphBuilder::groupnorm_f32 + reduce_f32");
+
+                // 1. CPU reference: groupnorm_bf16 -> permute({0, 2, 3, 1})
+                std::vector<bf16> ref_gn16(C * H * W);
+                const int cpg = C / num_groups;
+                const int gsize = cpg * H * W;
+                for (int grp = 0; grp < num_groups; ++grp) {
+                    const int base = grp * gsize;
+                    double mean = 0.0;
+                    for (int i = 0; i < gsize; ++i) mean += static_cast<double>(static_cast<float>(h_gn16[base + i]));
+                    mean /= gsize;
+                    double var = 0.0;
+                    for (int i = 0; i < gsize; ++i) {
+                        const double d = static_cast<double>(static_cast<float>(h_gn16[base + i])) - mean;
+                        var += d * d;
+                    }
+                    const double inv_std = 1.0 / std::sqrt(var / gsize + eps);
+                    for (int i = 0; i < gsize; ++i) {
+                        const double v = (static_cast<double>(static_cast<float>(h_gn16[base + i])) - mean) * inv_std;
+                        ref_gn16[base + i] = bf16(static_cast<float>(v));
+                    }
+                }
+                int p_errs = 0;
+                for (int h_i = 0; h_i < H; ++h_i) {
+                    for (int w_i = 0; w_i < W; ++w_i) {
+                        for (int c_i = 0; c_i < C; ++c_i) {
+                            const float got = static_cast<float>(h_p[(h_i * W + w_i) * C + c_i]);
+                            const float ref = static_cast<float>(ref_gn16[(c_i * H + h_i) * W + w_i]);
+                            if (!std::isfinite(got) || std::abs(got - ref) > 3e-2f + 2e-2f * std::abs(ref)) ++p_errs;
+                        }
+                    }
+                }
+
+                // 2. CPU reference: groupnorm_f32 -> reduce_f32(axis=3, Sum)
+                std::vector<double> ref_gn32(C * H * W);
+                for (int grp = 0; grp < num_groups; ++grp) {
+                    const int base = grp * gsize;
+                    double mean = 0.0;
+                    for (int i = 0; i < gsize; ++i) mean += static_cast<double>(h_gn32[base + i]);
+                    mean /= gsize;
+                    double var = 0.0;
+                    for (int i = 0; i < gsize; ++i) {
+                        const double d = static_cast<double>(h_gn32[base + i]) - mean;
+                        var += d * d;
+                    }
+                    const double inv_std = 1.0 / std::sqrt(var / gsize + eps);
+                    for (int i = 0; i < gsize; ++i) {
+                        ref_gn32[base + i] = (static_cast<double>(h_gn32[base + i]) - mean) * inv_std;
+                    }
+                }
+                int r32_errs = 0;
+                for (int c_i = 0; c_i < C; ++c_i) {
+                    for (int h_i = 0; h_i < H; ++h_i) {
+                        double ref_sum = 0.0;
+                        for (int w_i = 0; w_i < W; ++w_i) ref_sum += ref_gn32[(c_i * H + h_i) * W + w_i];
+                        const float got = h_r32[c_i * H + h_i];
+                        if (!std::isfinite(got) || std::abs(got - ref_sum) > 1e-4 + 1e-4 * std::abs(ref_sum)) ++r32_errs;
+                    }
+                }
+
+                // 3. CPU reference: softmax_bf16 & transpose_2d
+                int sm_errs = 0, t2_errs = 0;
+                for (int r = 0; r < sm_rows; ++r) {
+                    double mx = static_cast<float>(h_sm16[r * sm_cols]);
+                    for (int c = 1; c < sm_cols; ++c) mx = std::max(mx, static_cast<double>(static_cast<float>(h_sm16[r * sm_cols + c])));
+                    double denom = 0.0;
+                    for (int c = 0; c < sm_cols; ++c) denom += std::exp(static_cast<double>(static_cast<float>(h_sm16[r * sm_cols + c])) - mx);
+                    for (int c = 0; c < sm_cols; ++c) {
+                        const double ref = std::exp(static_cast<double>(static_cast<float>(h_sm16[r * sm_cols + c])) - mx) / denom;
+                        const double got = static_cast<double>(static_cast<float>(h_sm[r * sm_cols + c]));
+                        if (!std::isfinite(got) || std::abs(got - ref) > 1e-2) ++sm_errs;
+                        if (!(static_cast<float>(h_t2[c * sm_rows + r]) == static_cast<float>(h_sm[r * sm_cols + c]))) ++t2_errs;
+                    }
+                }
+
+                runner.check(p_errs == 0, "GraphBuilder::groupnorm_bf16 + permute full-buffer reference");
+                runner.check(r32_errs == 0, "GraphBuilder::groupnorm_f32 + reduce_f32 full-buffer reference");
+                runner.check(sm_errs == 0, "GraphBuilder::softmax_bf16 full-buffer reference");
+                runner.check(t2_errs == 0, "GraphBuilder::transpose_2d full-buffer reference");
             });
             if (runner.summarize() == 0) {
                 ++g_pass;

@@ -796,19 +796,35 @@ int main() {
             runner.run_case("GraphBuilder FP16 gemv/rms/ln/softmax/rope/sdpa/add/mul/silu", [&]() {
                 DeviceArena gb_arena(ctx, 16u << 20);
                 const int rows = 2, cols = 64;
+                const int nh = 4, hd = 64, seq_kv = 4, max_seq = 8;
+                const float eps = 1e-5f;
+                const float sdpa_scale = 0.125f;
                 aurex::test::ScopedDeviceBuffer<f16> d_x(ctx, rows * cols), d_res(ctx, rows * cols), d_w(ctx, cols);
                 aurex::test::ScopedDeviceBuffer<f16> d_wgemv(ctx, 64 * 64), d_xgemv(ctx, 64), d_ygemv(ctx, 64);
                 aurex::test::ScopedDeviceBuffer<f16> d_out_sm(ctx, rows * cols);
-                aurex::test::ScopedDeviceBuffer<f16> d_q(ctx, 4 * 64), d_k(ctx, 4 * 64), d_kc(ctx, 4 * 8 * 64), d_vc(ctx, 4 * 8 * 64), d_sdpa(ctx, 4 * 64);
-                d_x.upload(std::vector<f16>(rows * cols, f16(1.0f)));
-                d_res.upload(std::vector<f16>(rows * cols, f16(0.5f)));
-                d_w.upload(std::vector<f16>(cols, f16(1.0f)));
-                d_wgemv.upload(std::vector<f16>(64 * 64, f16(0.25f)));
-                d_xgemv.upload(std::vector<f16>(64, f16(1.0f)));
-                d_q.upload(std::vector<f16>(4 * 64, f16(0.5f)));
-                d_k.upload(std::vector<f16>(4 * 64, f16(0.5f)));
-                d_kc.upload(std::vector<f16>(4 * 8 * 64, f16(0.5f)));
-                d_vc.upload(std::vector<f16>(4 * 8 * 64, f16(0.25f)));
+                aurex::test::ScopedDeviceBuffer<f16> d_q(ctx, nh * hd), d_k(ctx, nh * hd), d_kc(ctx, nh * max_seq * hd), d_vc(ctx, nh * max_seq * hd), d_sdpa(ctx, nh * hd);
+
+                std::vector<f16> h_x(rows * cols), h_res(rows * cols), h_w(cols);
+                std::vector<f16> h_wgemv(64 * 64), h_xgemv(64);
+                std::vector<f16> h_q(nh * hd), h_k(nh * hd), h_kc(nh * max_seq * hd), h_vc(nh * max_seq * hd);
+                fill_f16(h_x, 601, -1.0f, 1.0f);
+                fill_f16(h_res, 602, -0.75f, 0.75f);
+                fill_f16(h_w, 603, 0.5f, 1.5f);
+                fill_f16(h_wgemv, 604, -0.5f, 0.5f);
+                fill_f16(h_xgemv, 605, -1.0f, 1.0f);
+                fill_f16(h_q, 606, -1.0f, 1.0f);
+                fill_f16(h_k, 607, -1.0f, 1.0f);
+                fill_f16(h_kc, 608, -1.0f, 1.0f);
+                fill_f16(h_vc, 609, -1.0f, 1.0f);
+                d_x.upload(h_x);
+                d_res.upload(h_res);
+                d_w.upload(h_w);
+                d_wgemv.upload(h_wgemv);
+                d_xgemv.upload(h_xgemv);
+                d_q.upload(h_q);
+                d_k.upload(h_k);
+                d_kc.upload(h_kc);
+                d_vc.upload(h_vc);
 
                 GraphBuilder gb(ctx, gb_arena);
                 auto tid_x = gb.bind_external(TensorView::make_2d(d_x.data(), rows, cols, DType::F16));
@@ -818,8 +834,8 @@ int main() {
                 auto h = gb.residual_add_f16(tid_x, tid_r);
                 h = gb.silu_f16(h);
                 h = gb.mul_f16(h, tid_x);
-                h = gb.rmsnorm_f16(h, tid_w, 1e-5f);
-                h = gb.layernorm_f16(h, tid_w, {}, 1e-5f);
+                h = gb.rmsnorm_f16(h, tid_w, eps);
+                h = gb.layernorm_f16(h, tid_w, {}, eps);
                 gb.softmax_f16(h, tid_sm);
 
                 auto tid_wg = gb.bind_external(TensorView::make_2d(d_wgemv.data(), 64, 64, DType::F16));
@@ -827,22 +843,139 @@ int main() {
                 auto tid_yg = gb.bind_external(TensorView::make_1d(d_ygemv.data(), 64, DType::F16));
                 gb.gemv_f16(tid_wg, tid_xg, tid_yg);
 
-                auto tid_q = gb.bind_external(TensorView::make_2d(d_q.data(), 4, 64, DType::F16));
-                auto tid_k = gb.bind_external(TensorView::make_2d(d_k.data(), 4, 64, DType::F16));
-                auto tid_kc = gb.bind_external(TensorView::make_3d(d_kc.data(), 4, 8, 64, DType::F16));
-                auto tid_vc = gb.bind_external(TensorView::make_3d(d_vc.data(), 4, 8, 64, DType::F16));
-                auto tid_so = gb.bind_external(TensorView::make_2d(d_sdpa.data(), 4, 64, DType::F16));
-                gb.rope_f16(tid_q, tid_k, 4, 4, 64, 64, 1, 10000.0f);
-                gb.sdpa_decode_f16(tid_q, tid_kc, tid_vc, 4, 4, 4, 8, 0.125f, tid_so);
+                // Shape [1, nh * hd]: seq_len=1 for rope_f16 and B=1, head_dim=hd for sdpa_decode_f16.
+                auto tid_q = gb.bind_external(TensorView::make_2d(d_q.data(), 1, nh * hd, DType::F16));
+                auto tid_k = gb.bind_external(TensorView::make_2d(d_k.data(), 1, nh * hd, DType::F16));
+                auto tid_kc = gb.bind_external(TensorView::make_3d(d_kc.data(), nh, max_seq, hd, DType::F16));
+                auto tid_vc = gb.bind_external(TensorView::make_3d(d_vc.data(), nh, max_seq, hd, DType::F16));
+                auto tid_so = gb.bind_external(TensorView::make_2d(d_sdpa.data(), 1, nh * hd, DType::F16));
+                gb.rope_f16(tid_q, tid_k, nh, nh, hd, hd, 1, 10000.0f);
+                gb.sdpa_decode_f16(tid_q, tid_kc, tid_vc, nh, nh, seq_kv, max_seq, sdpa_scale, tid_so);
 
                 ExecutableGraph g = gb.compile(false, false);
                 g.replay(true);
                 auto h_yg = d_ygemv.download();
                 auto h_sm = d_out_sm.download();
+                auto h_q_out = d_q.download();
+                auto h_k_out = d_k.download();
                 auto h_so = d_sdpa.download();
-                runner.check(std::abs(static_cast<float>(h_yg[0]) - 16.0f) < 0.25f, "GraphBuilder::gemv_f16");
-                runner.check(std::abs(static_cast<float>(h_sm[0]) - (1.0f / cols)) < 1e-2f, "GraphBuilder FP16 norm/softmax chain");
-                runner.check(std::abs(static_cast<float>(h_so[0]) - 0.25f) < 1e-2f, "GraphBuilder::rope_f16 + sdpa_decode_f16");
+
+                // 1. CPU reference for gemv_f16 (full 64 outputs)
+                int gemv_errs = 0;
+                for (int r = 0; r < 64; ++r) {
+                    double acc = 0.0;
+                    for (int c = 0; c < 64; ++c) {
+                        acc += static_cast<double>(static_cast<float>(h_wgemv[r * 64 + c])) *
+                               static_cast<double>(static_cast<float>(h_xgemv[c]));
+                    }
+                    const float ref = static_cast<float>(static_cast<f16>(static_cast<float>(acc)));
+                    const float got = static_cast<float>(h_yg[r]);
+                    if (!std::isfinite(got) || std::abs(got - ref) > 5e-2f + 1e-2f * std::abs(ref)) ++gemv_errs;
+                }
+
+                // 2. CPU reference for residual_add -> silu -> mul -> rmsnorm -> layernorm -> softmax (full rows*cols)
+                auto rnd_f16 = [](double v) -> double {
+                    return static_cast<double>(static_cast<float>(static_cast<f16>(static_cast<float>(v))));
+                };
+                int sm_errs = 0;
+                for (int r = 0; r < rows; ++r) {
+                    std::vector<double> row(cols);
+                    for (int c = 0; c < cols; ++c) {
+                        const double xv = static_cast<float>(h_x[r * cols + c]);
+                        const double rv = static_cast<float>(h_res[r * cols + c]);
+                        double v = rnd_f16(xv + rv);
+                        v = rnd_f16(v / (1.0 + std::exp(-v)));
+                        v = rnd_f16(v * xv);
+                        row[c] = v;
+                    }
+                    double sum_sq = 0.0;
+                    for (int c = 0; c < cols; ++c) sum_sq += row[c] * row[c];
+                    const double inv_rms = 1.0 / std::sqrt(sum_sq / cols + eps);
+                    for (int c = 0; c < cols; ++c) {
+                        row[c] = rnd_f16(row[c] * inv_rms * static_cast<double>(static_cast<float>(h_w[c])));
+                    }
+                    double mean = 0.0;
+                    for (int c = 0; c < cols; ++c) mean += row[c];
+                    mean /= cols;
+                    double var = 0.0;
+                    for (int c = 0; c < cols; ++c) {
+                        const double d = row[c] - mean;
+                        var += d * d;
+                    }
+                    const double inv_std = 1.0 / std::sqrt(var / cols + eps);
+                    for (int c = 0; c < cols; ++c) {
+                        row[c] = rnd_f16((row[c] - mean) * inv_std * static_cast<double>(static_cast<float>(h_w[c])));
+                    }
+                    double mx = row[0];
+                    for (int c = 1; c < cols; ++c) mx = std::max(mx, row[c]);
+                    double denom = 0.0;
+                    for (int c = 0; c < cols; ++c) denom += std::exp(row[c] - mx);
+                    for (int c = 0; c < cols; ++c) {
+                        const double ref = std::exp(row[c] - mx) / denom;
+                        const double got = static_cast<double>(static_cast<float>(h_sm[r * cols + c]));
+                        if (!std::isfinite(got) || std::abs(got - ref) > 1e-2) ++sm_errs;
+                    }
+                }
+
+                // 3. CPU reference for rope_f16 (in-place on Q and K) + sdpa_decode_f16 (full buffers)
+                auto apply_rope_ref = [&](std::vector<f16>& arr) {
+                    const int half = hd / 2;
+                    for (int h_idx = 0; h_idx < nh; ++h_idx) {
+                        f16* p = arr.data() + static_cast<size_t>(h_idx) * hd;
+                        for (int d = 0; d < half; ++d) {
+                            const double angle = 1.0 / std::pow(10000.0, (2.0 * d) / hd);
+                            const double c = std::cos(angle), sn = std::sin(angle);
+                            const double x0 = static_cast<float>(p[d]), x1 = static_cast<float>(p[d + half]);
+                            p[d] = static_cast<f16>(static_cast<float>(x0 * c - x1 * sn));
+                            p[d + half] = static_cast<f16>(static_cast<float>(x1 * c + x0 * sn));
+                        }
+                    }
+                };
+                std::vector<f16> h_q_ref = h_q, h_k_ref = h_k;
+                apply_rope_ref(h_q_ref);
+                apply_rope_ref(h_k_ref);
+                int rope_errs = 0;
+                for (size_t i = 0; i < h_q_out.size(); ++i) {
+                    const float gq = static_cast<float>(h_q_out[i]), rq = static_cast<float>(h_q_ref[i]);
+                    const float gk = static_cast<float>(h_k_out[i]), rk = static_cast<float>(h_k_ref[i]);
+                    if (!std::isfinite(gq) || std::abs(gq - rq) > 1e-2f) ++rope_errs;
+                    if (!std::isfinite(gk) || std::abs(gk - rk) > 1e-2f) ++rope_errs;
+                }
+
+                int sdpa_errs = 0;
+                for (int h_idx = 0; h_idx < nh; ++h_idx) {
+                    std::vector<double> scores(seq_kv);
+                    double mx = -1e30;
+                    for (int s = 0; s < seq_kv; ++s) {
+                        double dot = 0.0;
+                        for (int d = 0; d < hd; ++d) {
+                            dot += static_cast<double>(static_cast<float>(h_q_ref[h_idx * hd + d])) *
+                                   static_cast<double>(static_cast<float>(h_kc[(h_idx * max_seq + s) * hd + d]));
+                        }
+                        scores[s] = dot * sdpa_scale;
+                        mx = std::max(mx, scores[s]);
+                    }
+                    double denom = 0.0;
+                    for (int s = 0; s < seq_kv; ++s) {
+                        scores[s] = std::exp(scores[s] - mx);
+                        denom += scores[s];
+                    }
+                    for (int d = 0; d < hd; ++d) {
+                        double acc = 0.0;
+                        for (int s = 0; s < seq_kv; ++s) {
+                            acc += (scores[s] / denom) *
+                                   static_cast<double>(static_cast<float>(h_vc[(h_idx * max_seq + s) * hd + d]));
+                        }
+                        const float ref = static_cast<float>(static_cast<f16>(static_cast<float>(acc)));
+                        const float got = static_cast<float>(h_so[h_idx * hd + d]);
+                        if (!std::isfinite(got) || std::abs(got - ref) > 1e-2f + 1e-2f * std::abs(ref)) ++sdpa_errs;
+                    }
+                }
+
+                runner.check(gemv_errs == 0, "GraphBuilder::gemv_f16 full-buffer reference");
+                runner.check(sm_errs == 0, "GraphBuilder FP16 norm/softmax chain full-buffer reference");
+                runner.check(rope_errs == 0, "GraphBuilder::rope_f16 full-buffer Q/K reference");
+                runner.check(sdpa_errs == 0, "GraphBuilder::sdpa_decode_f16 full-buffer reference");
             });
             if (runner.summarize() != 0) return 1;
         }

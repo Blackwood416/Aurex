@@ -1197,10 +1197,22 @@ int main() {
                 const int R = 4, C = 64, N = R * C;
                 aurex::test::ScopedDeviceBuffer<bf16> d_a16(ctx, N), d_b16(ctx, N), d_out16(ctx, N);
                 aurex::test::ScopedDeviceBuffer<float> d_a32(ctx, N), d_b32(ctx, N), d_out32(ctx, N);
-                d_a16.upload(std::vector<bf16>(N, bf16(1.5f)));
-                d_b16.upload(std::vector<bf16>(N, bf16(0.5f)));
-                d_a32.upload(std::vector<float>(N, 1.5f));
-                d_b32.upload(std::vector<float>(N, 0.5f));
+                // Choose non-uniform inputs in [2.4, 3.4] and [1.55, 1.75] so every intermediate stays
+                // strictly inside the non-saturated domain of clamp(0.25, 4.0), max(x, b), and min(x, a).
+                std::vector<float> h_a32(N), h_b32(N);
+                std::vector<bf16> h_a16(N), h_b16(N);
+                for (int i = 0; i < N; ++i) {
+                    const float fa = 2.4f + static_cast<float>(i) / static_cast<float>(N - 1);
+                    const float fb = 1.55f + 0.20f * static_cast<float>((i * 37) % N) / static_cast<float>(N - 1);
+                    h_a32[i] = fa;
+                    h_b32[i] = fb;
+                    h_a16[i] = bf16(fa);
+                    h_b16[i] = bf16(fb);
+                }
+                d_a16.upload(h_a16);
+                d_b16.upload(h_b16);
+                d_a32.upload(h_a32);
+                d_b32.upload(h_b32);
 
                 GraphBuilder gb(ctx, gb_arena);
                 auto a16 = gb.bind_external(TensorView::make_2d(d_a16.data(), R, C, DType::BF16));
@@ -1243,10 +1255,42 @@ int main() {
                 g.replay(true);
                 auto h16 = d_out16.download();
                 auto h32 = d_out32.download();
-                runner.check(std::isfinite(static_cast<float>(h16[0])) && std::abs(static_cast<float>(h16[0]) - 1.5f) < 0.1f,
-                             "BF16 14-op eltwise graph chain output");
-                runner.check(std::isfinite(h32[0]) && std::abs(h32[0] - 1.5f) < 1e-3f,
-                             "F32 14-op eltwise graph chain output");
+
+                auto eval_chain = [](double a, double b, bool round_bf16) -> double {
+                    auto rnd = [&](double v) -> double {
+                        return round_bf16 ? static_cast<double>(static_cast<float>(bf16(static_cast<float>(v)))) : v;
+                    };
+                    double x = rnd(ref_gelu_erf(a));
+                    x = rnd(ref_sigmoid(x));
+                    x = rnd(std::tanh(x));
+                    x = rnd(std::exp(x));
+                    x = rnd(std::log(x));
+                    x = rnd(std::abs(x));
+                    x = rnd(std::clamp(x, 0.25, 4.0));
+                    x = rnd(std::sqrt(x));
+                    x = rnd(1.0 / std::sqrt(x));
+                    x = rnd(-x);
+                    x = rnd(a - x);
+                    x = rnd(x / b);
+                    x = rnd(std::max(x, b));
+                    x = rnd(std::min(x, a));
+                    return x;
+                };
+
+                int errs16 = 0, errs32 = 0;
+                for (int i = 0; i < N; ++i) {
+                    const double ref16 = eval_chain(static_cast<double>(static_cast<float>(h_a16[i])),
+                                                    static_cast<double>(static_cast<float>(h_b16[i])), true);
+                    const double got16 = static_cast<double>(static_cast<float>(h16[i]));
+                    if (!std::isfinite(got16) || std::abs(got16 - ref16) > 5e-2 + 3e-2 * std::abs(ref16)) ++errs16;
+
+                    const double ref32 = eval_chain(static_cast<double>(h_a32[i]),
+                                                    static_cast<double>(h_b32[i]), false);
+                    const double got32 = static_cast<double>(h32[i]);
+                    if (!std::isfinite(got32) || std::abs(got32 - ref32) > 1e-4 + 1e-4 * std::abs(ref32)) ++errs32;
+                }
+                runner.check(errs16 == 0, "BF16 14-op eltwise graph chain full-buffer reference");
+                runner.check(errs32 == 0, "F32 14-op eltwise graph chain full-buffer reference");
             });
             if (runner.summarize() != 0) return 1;
         }
